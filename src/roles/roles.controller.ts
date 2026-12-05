@@ -1,22 +1,17 @@
 /**
  * File: src/roles/roles.controller.ts
  * Purpose: Role routes.
- *          GET    /roles       → list                 (roles.view)
- *          POST   /roles       → create               (roles.create)
- *          PATCH  /roles/:id   → enable / disable     (roles.edit)
- *          DELETE /roles/:id   → delete               (roles.delete)
+ *          GET    /roles       → list                              (roles.view)
+ *          POST   /roles       → create                            (roles.create)
+ *          PATCH  /roles/:id   → edit, or enable / disable         (roles.edit)
+ *          DELETE /roles/:id   → delete                            (roles.delete)
  */
 import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post } from "@nestjs/common";
-import { z } from "zod";
 import { RequirePermission } from "../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../common/zod-validation.pipe.js";
-import { createRoleSchema, type CreateRoleDto } from "./role.schema.js";
+import { createRoleSchema, updateRoleSchema, type CreateRoleDto, type UpdateRoleDto } from "./role.schema.js";
 import { RolesService } from "./roles.service.js";
-
-// Body of PATCH /roles/:id (more fields come with "Edit role")
-const updateRoleSchema = z.object({ enabled: z.boolean() });
-type UpdateRoleDto = z.infer<typeof updateRoleSchema>;
 
 @Controller("roles")
 export class RolesController {
@@ -30,10 +25,7 @@ export class RolesController {
 
     @RequirePermission("roles.create")
     @Post()
-    create(
-        @CurrentCompany() companyCode: string,
-        @Body(new ZodValidationPipe(createRoleSchema)) dto: CreateRoleDto,
-    ) {
+    create(@CurrentCompany() companyCode: string, @Body(new ZodValidationPipe(createRoleSchema)) dto: CreateRoleDto) {
         return this.roles.create(companyCode, dto);
     }
 
@@ -44,7 +36,7 @@ export class RolesController {
         @Param("id", ParseUUIDPipe) id: string,
         @Body(new ZodValidationPipe(updateRoleSchema)) dto: UpdateRoleDto,
     ) {
-        return this.roles.setEnabled(companyCode, id, dto.enabled);
+        return this.roles.update(companyCode, id, dto);
     }
 
     @RequirePermission("roles.delete")

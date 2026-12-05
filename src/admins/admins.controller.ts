@@ -3,6 +3,7 @@
  * Purpose: Admin routes.
  *          GET    /admins                           → list                (admins.view)
  *          POST   /admins                           → create (pending)    (admins.create)
+ *          PATCH  /admins/:id                       → edit                (admins.edit)
  *          PATCH  /admins/:id/status                → activate/deactivate (admins.edit)
  *          POST   /admins/:id/resend-activation     → new link            (admins.edit)
  *          DELETE /admins/:id                       → delete              (admins.delete)
@@ -14,7 +15,7 @@ import { CurrentUser } from "../auth/current-user.decorator.js";
 import { RequirePermission } from "../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../common/zod-validation.pipe.js";
-import { createAdminSchema, type CreateAdminDto } from "./admin.schema.js";
+import { adminSchema, type AdminDto } from "./admin.schema.js";
 import { AdminsService } from "./admins.service.js";
 
 // Body of PATCH /admins/:id/status
@@ -33,11 +34,20 @@ export class AdminsController {
 
     @RequirePermission("admins.create")
     @Post()
-    create(
-        @CurrentCompany() companyCode: string,
-        @Body(new ZodValidationPipe(createAdminSchema)) dto: CreateAdminDto,
-    ) {
+    create(@CurrentCompany() companyCode: string, @Body(new ZodValidationPipe(adminSchema)) dto: AdminDto) {
         return this.admins.create(companyCode, dto);
+    }
+
+    // Edit: same body as create
+    @RequirePermission("admins.edit")
+    @Patch(":id")
+    update(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Body(new ZodValidationPipe(adminSchema)) dto: AdminDto,
+    ) {
+        return this.admins.update(companyCode, user.sub, id, dto);
     }
 
     @RequirePermission("admins.edit")

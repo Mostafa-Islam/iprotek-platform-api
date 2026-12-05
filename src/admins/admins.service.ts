@@ -1,13 +1,13 @@
 /**
  * File: src/admins/admins.service.ts
  * Purpose: Admins (users) of the logged-in user's company:
- *          list, create (pending + activation link), change status, resend link, delete.
+ *          list, create (pending + activation link), edit, change status, resend link, delete.
  *          Never returns passwordHash.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { hashToken, newToken } from "../auth/token.util.js";
 import { PrismaService } from "../prisma/prisma.service.js";
-import type { CreateAdminDto } from "./admin.schema.js";
+import type { AdminDto } from "./admin.schema.js";
 
 // Activation links work for 7 days
 const LINK_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -43,27 +43,12 @@ export class AdminsService {
 
     // ---------- Create ----------
 
-    async create(companyCode: string, dto: CreateAdminDto) {
+    async create(companyCode: string, dto: AdminDto) {
         const { roleId, buildingIds, ...data } = dto;
         const email = dto.email.toLowerCase();
 
-        // Email is the login name → unique across the whole platform
-        if (await this.prisma.user.findUnique({ where: { email }, select: { id: true } })) {
-            throw new ConflictException(`Email "${email}" is already used`);
-        }
-
-        // The role must belong to this company
-        const role = await this.prisma.role.findFirst({
-            where: { id: roleId, company: { code: companyCode } },
-            select: { id: true },
-        });
-        if (!role) throw new BadRequestException("Role not found");
-
-        // Every building must belong to this company
-        const owned = await this.prisma.building.count({
-            where: { id: { in: buildingIds }, company: { code: companyCode } },
-        });
-        if (owned !== buildingIds.length) throw new BadRequestException("Unknown building selected");
+        await this.assertEmailFree(email);
+        await this.assertCompanyRelations(companyCode, roleId, buildingIds);
 
         // One-time activation link
         const token = newToken();
@@ -84,6 +69,35 @@ export class AdminsService {
 
         // The plain token is returned only this once (to build the link)
         return { id: user.id, activationToken: token };
+    }
+
+    // ---------- Edit ----------
+
+    async update(companyCode: string, currentUserId: string, id: string, dto: AdminDto) {
+        const admin = await this.findInCompany(companyCode, id);
+        const { roleId, buildingIds, ...data } = dto;
+        const email = dto.email.toLowerCase();
+
+        // Changing your own role could remove your own access by mistake
+        if (id === currentUserId && roleId !== admin.roleId) {
+            throw new BadRequestException("You can't change your own role");
+        }
+
+        await this.assertEmailFree(email, id);
+        await this.assertCompanyRelations(companyCode, roleId, buildingIds);
+
+        await this.prisma.user.update({
+            where: { id },
+            data: {
+                ...data,
+                email,
+                role: { connect: { id: roleId } },
+                // "set" replaces the whole building list with the new one
+                buildings: { set: buildingIds.map((buildingId) => ({ id: buildingId })) },
+            },
+        });
+
+        return { ok: true };
     }
 
     // ---------- Row actions ----------
@@ -129,13 +143,35 @@ export class AdminsService {
         return { ok: true };
     }
 
+    // ---------- Checks shared by create / edit ----------
+
     // 404 unless the admin exists AND belongs to this company
     private async findInCompany(companyCode: string, id: string) {
         const admin = await this.prisma.user.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true, status: true, passwordHash: true },
+            select: { id: true, roleId: true, status: true, passwordHash: true },
         });
         if (!admin) throw new NotFoundException("Admin not found");
         return admin;
+    }
+
+    // Email is the login name → unique across the whole platform (except this admin when editing)
+    private async assertEmailFree(email: string, exceptId?: string) {
+        const other = await this.prisma.user.findUnique({ where: { email }, select: { id: true } });
+        if (other && other.id !== exceptId) throw new ConflictException(`Email "${email}" is already used`);
+    }
+
+    // The role and every building must belong to this company
+    private async assertCompanyRelations(companyCode: string, roleId: string, buildingIds: string[]) {
+        const role = await this.prisma.role.findFirst({
+            where: { id: roleId, company: { code: companyCode } },
+            select: { id: true },
+        });
+        if (!role) throw new BadRequestException("Role not found");
+
+        const owned = await this.prisma.building.count({
+            where: { id: { in: buildingIds }, company: { code: companyCode } },
+        });
+        if (owned !== buildingIds.length) throw new BadRequestException("Unknown building selected");
     }
 }

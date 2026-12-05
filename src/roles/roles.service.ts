@@ -1,11 +1,11 @@
 /**
  * File: src/roles/roles.service.ts
- * Purpose: Roles of the logged-in user's company: list, create, enable/disable, delete.
+ * Purpose: Roles of the logged-in user's company: list, create, edit, delete.
  *          Locked (system) roles can't be changed; roles in use can't be deleted.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
-import type { CreateRoleDto } from "./role.schema.js";
+import type { CreateRoleDto, UpdateRoleDto } from "./role.schema.js";
 
 @Injectable()
 export class RolesService {
@@ -23,12 +23,7 @@ export class RolesService {
     }
 
     async create(companyCode: string, dto: CreateRoleDto) {
-        // Role names are unique per company
-        const exists = await this.prisma.role.findFirst({
-            where: { name: dto.name, company: { code: companyCode } },
-            select: { id: true },
-        });
-        if (exists) throw new ConflictException(`Role "${dto.name}" already exists`);
+        await this.assertNameFree(companyCode, dto.name);
 
         return this.prisma.role.create({
             // connect by the unique company code → no extra query for the company id
@@ -37,10 +32,12 @@ export class RolesService {
         });
     }
 
-    // Disabled role = its admins have no permissions (checked by PermissionsGuard)
-    async setEnabled(companyCode: string, id: string, enabled: boolean) {
+    // Edit any fields (Edit form) or only "enabled" (Enable / Disable menu)
+    async update(companyCode: string, id: string, dto: UpdateRoleDto) {
         await this.findEditable(companyCode, id);
-        await this.prisma.role.update({ where: { id }, data: { enabled } });
+        if (dto.name) await this.assertNameFree(companyCode, dto.name, id);
+
+        await this.prisma.role.update({ where: { id }, data: dto });
         return { ok: true };
     }
 
@@ -65,5 +62,14 @@ export class RolesService {
         if (!role) throw new NotFoundException("Role not found");
         if (role.locked) throw new BadRequestException("System roles can't be changed");
         return role;
+    }
+
+    // Role names are unique per company (except this role when editing)
+    private async assertNameFree(companyCode: string, name: string, exceptId?: string) {
+        const other = await this.prisma.role.findFirst({
+            where: { name, company: { code: companyCode }, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
+            select: { id: true },
+        });
+        if (other) throw new ConflictException(`Role "${name}" already exists`);
     }
 }
