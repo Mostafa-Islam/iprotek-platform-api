@@ -1,10 +1,11 @@
 /**
  * File: src/locations/buildings/buildings.service.ts
- * Purpose: Reads buildings from the database.
+ * Purpose: Reads and creates buildings in the database.
  *          Every query is filtered by company, so a company only sees its own data.
  */
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import type { CreateBuildingDto } from "./create-building.schema.js";
 
 @Injectable()
 export class BuildingsService {
@@ -12,7 +13,7 @@ export class BuildingsService {
 
     // List of buildings with level/unit counts and occupancy
     async findAll(companyCode: string) {
-        // Buildings of this company + how many levels and units each has
+        // Buildings of this company + how many levels and rentable units each has
         const buildings = await this.prisma.building.findMany({
             where: { company: { code: companyCode } },
             orderBy: { code: "asc" },
@@ -42,6 +43,17 @@ export class BuildingsService {
             };
         });
     }
+    // Deletes a building; its levels and units go too (onDelete: Cascade in the schema)
+    async remove(companyCode: string, id: string) {
+        const building = await this.prisma.building.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: { id: true },
+        });
+        if (!building) throw new NotFoundException("Building not found");
+
+        await this.prisma.building.delete({ where: { id } });
+        return { ok: true };
+    }
 
     // One building with its levels (top floor first) and their units
     async findOne(companyCode: string, id: string) {
@@ -61,5 +73,49 @@ export class BuildingsService {
         }
 
         return building;
+    }
+
+    // Creates a building with all its levels and units.
+    // One transaction: if anything fails, nothing is saved.
+    async create(companyCode: string, dto: CreateBuildingDto) {
+        const company = await this.prisma.company.findUnique({ where: { code: companyCode } });
+        if (!company) throw new NotFoundException("Company not found");
+
+        // Building code must be unique inside the company
+        const exists = await this.prisma.building.findFirst({
+            where: { companyId: company.id, code: dto.code },
+            select: { id: true },
+        });
+        if (exists) throw new ConflictException(`Building code "${dto.code}" is already used`);
+
+        // Split the body: building fields vs. the levels list
+        const { levels, ...buildingData } = dto;
+
+        return this.prisma.$transaction(async (tx) => {
+            // 1. The building
+            const building = await tx.building.create({
+                data: { ...buildingData, companyId: company.id },
+            });
+
+            // 2. Each level, then all its units in one insert
+            for (const { units, ...levelData } of levels) {
+                const level = await tx.level.create({
+                    data: { ...levelData, companyId: company.id, buildingId: building.id },
+                });
+
+                if (units.length > 0) {
+                    await tx.unit.createMany({
+                        data: units.map((u) => ({
+                            ...u,
+                            companyId: company.id,
+                            buildingId: building.id,
+                            levelId: level.id,
+                        })),
+                    });
+                }
+            }
+
+            return building;
+        });
     }
 }

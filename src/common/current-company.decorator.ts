@@ -1,17 +1,16 @@
 /**
  * File: src/common/current-company.decorator.ts
- * Purpose: @CurrentCompany() gives a route the company code of the caller.
- *          TEMPORARY: reads the "x-company-code" header (default IMS).
- *          After the auth step, it will read the company from the JWT token.
+ * Purpose: @CurrentCompany() gives a route the company code of the logged-in user.
+ *          Comes from the JWT, so a user can never ask for another company's data.
  */
-import { createParamDecorator, ExecutionContext } from "@nestjs/common";
+import { createParamDecorator, ForbiddenException, type ExecutionContext } from "@nestjs/common";
+import type { AuthRequest } from "../auth/auth.types.js";
 
-export const CurrentCompany = createParamDecorator(
-    (_data: unknown, ctx: ExecutionContext): string => {
-        // Get the HTTP request of this call
-        const request = ctx.switchToHttp().getRequest<{ headers: Record<string, string | undefined> }>();
+export const CurrentCompany = createParamDecorator((_data: unknown, ctx: ExecutionContext): string => {
+    const user = ctx.switchToHttp().getRequest<AuthRequest>().user;
 
-        // Use the header if sent, otherwise the IMS company
-        return request.headers["x-company-code"] ?? "TNT-0001";
-    },
-);
+    // Platform admins have no company (their portal comes later)
+    if (!user?.companyCode) throw new ForbiddenException("This account is not linked to a company");
+
+    return user.companyCode;
+});

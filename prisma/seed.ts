@@ -7,7 +7,7 @@
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../src/generated/prisma/client.js";
-
+import { hash } from "bcryptjs";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -72,7 +72,30 @@ async function main() {
     const company = await prisma.company.create({
         data: { code: "TNT-0001", name: "IMS Facilities & Projects Management" },
     });
+    // First login account for IMS (change the password after the first login)
+    // System role with every permission (locked = can't be edited or deleted)
+    const fullAccess = await prisma.role.create({
+        data: {
+            companyId: company.id,
+            name: "Full Access Administrator",
+            description: "Full system access with all administrative privileges",
+            locked: true,
+            scope: "all",
+            permissions: ["*"],
+        },
+    });
 
+    // First login account for IMS (change the password after the first login)
+    await prisma.user.create({
+        data: {
+            companyId: company.id,
+            roleId: fullAccess.id,
+            email: "admin@ims.qa",
+            name: "IMS Admin",
+            jobTitle: "Company Administrator",
+            passwordHash: await hash("Admin@123", 10),
+        },
+    });
     let unitCount = 0;
 
     for (const b of BUILDINGS) {

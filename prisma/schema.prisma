@@ -19,12 +19,19 @@ datasource db {
 enum RecordStatus {
   ACTIVE
   INACTIVE
+  PENDING // invited, has not set a password yet
 }
 
 // A unit is a rentable unit; an area is a common space (lobby, gym, parking)
 enum UnitCategory {
   UNIT
   AREA
+}
+// Which records a role can see (lowercase = same values as the front end)
+enum DataScope {
+  all
+  assigned
+  own
 }
 
 // Company = a tenant of the platform (e.g. IMS)
@@ -39,6 +46,8 @@ model Company {
   buildings Building[]
   levels    Level[]
   units     Unit[]
+  users     User[]
+  roles     Role[]
 }
 
 // Building owned by one company
@@ -65,6 +74,7 @@ model Building {
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   levels  Level[]
   units   Unit[]
+  admins  User[] // admins with access to this building ("assigned" scope)
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -110,4 +120,50 @@ model Unit {
   @@unique([buildingId, number])
   @@index([companyId])
   @@index([levelId])
+}
+// Login account. companyId = null → iProtek platform admin (Super Admin portal)
+model User {
+  id           String       @id @default(uuid())
+  companyId    String?
+  roleId       String?
+  email        String       @unique
+  name         String
+  passwordHash String? // null until the admin activates the account
+  jobTitle     String?
+  phone        String?
+  idType       String? // QID, Passport, ...
+  idNumber     String?
+  tags         String[]     @default([])
+  status       RecordStatus @default(ACTIVE)
+  lastLoginAt  DateTime?
+  activationTokenHash String?   @unique // sha256 of the one-time link token
+  activationExpiresAt DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  company   Company?   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role      Role?      @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  buildings Building[] // building access (many-to-many, Prisma creates the join table)
+
+  @@index([companyId])
+}
+
+// Role = a set of permissions + a data scope, per company
+model Role {
+  id          String    @id @default(uuid())
+  companyId   String
+  name        String
+  description String    @default("")
+  enabled     Boolean   @default(true)
+  locked      Boolean   @default(false) // system role: can't be edited or deleted
+  scope       DataScope @default(assigned)
+  permissions String[] // e.g. ["buildings.view"] or ["*"] for everything
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  users   User[]
+
+  @@unique([companyId, name])
+  @@index([companyId])
 }
