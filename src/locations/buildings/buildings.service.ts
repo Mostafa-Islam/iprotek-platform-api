@@ -6,6 +6,7 @@
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { CreateBuildingDto } from "./create-building.schema.js";
+import type { UpdateBuildingDto } from "./update-building.schema.js";
 
 @Injectable()
 export class BuildingsService {
@@ -43,6 +44,23 @@ export class BuildingsService {
             };
         });
     }
+    // Edits a building's info, status and address.
+    // Code, levels and units are not part of the DTO, so they never change here.
+    async update(companyCode: string, id: string, dto: UpdateBuildingDto) {
+        // id + company: another company's building returns 404
+        const building = await this.prisma.building.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: { id: true },
+        });
+        if (!building) throw new NotFoundException("Building not found");
+
+        // Empty Arabic name → null (cleared)
+        return this.prisma.building.update({
+            where: { id },
+            data: { ...dto, nameAr: dto.nameAr || null },
+        });
+    }
+
     // Deletes a building; its levels and units go too (onDelete: Cascade in the schema)
     async remove(companyCode: string, id: string) {
         const building = await this.prisma.building.findFirst({
