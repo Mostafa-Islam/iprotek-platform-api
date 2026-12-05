@@ -1,0 +1,18 @@
+# File: docker-compose.yml
+# Purpose: Runs PostgreSQL locally for development (no Windows install needed).
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: iprotek-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: iprotek
+      POSTGRES_PASSWORD: iprotek_dev_password
+      POSTGRES_DB: iprotek_platform
+    ports:
+      - "5432:5432"
+    volumes:
+    - pgdata:/var/lib/postgresql # PostgreSQL 18+ stores data here
+
+volumes:
+  pgdata:

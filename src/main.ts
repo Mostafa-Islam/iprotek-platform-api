@@ -1,3 +1,5 @@
+// Load .env (DATABASE_URL, PORT) before anything else runs
+import "dotenv/config";
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.js';
 

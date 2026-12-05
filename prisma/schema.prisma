@@ -1,13 +1,113 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
+// File: prisma/schema.prisma
+// Purpose: Database tables for iProtek Platform.
+//          Every table has companyId so each company only sees its own data.
 
-// Get a free hosted Postgres database in seconds: `npx create-db`
-
+// Generates the typed client into src/generated/prisma (ESM, .js imports for NestJS)
 generator client {
-  provider = "prisma-client"
-  output   = "../src/generated/prisma"
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
 }
 
+// PostgreSQL (the connection URL lives in prisma.config.ts)
 datasource db {
   provider = "postgresql"
+}
+
+// Active / inactive switch shared by companies and buildings
+enum RecordStatus {
+  ACTIVE
+  INACTIVE
+}
+
+// A unit is a rentable unit; an area is a common space (lobby, gym, parking)
+enum UnitCategory {
+  UNIT
+  AREA
+}
+
+// Company = a tenant of the platform (e.g. IMS)
+model Company {
+  id        String       @id @default(uuid())
+  code      String       @unique // e.g. TNT-0001
+  name      String
+  status    RecordStatus @default(ACTIVE)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  buildings Building[]
+  levels    Level[]
+  units     Unit[]
+}
+
+// Building owned by one company
+model Building {
+  id         String       @id @default(uuid())
+  companyId  String
+  code       String // e.g. BLD-001, unique per company
+  name       String
+  nameAr     String?
+  type       String // residential, commercial, mixed... (matches front-end options)
+  status     RecordStatus @default(ACTIVE)
+
+  // Qatar address
+  city       String?
+  zone       String?
+  street     String?
+  buildingNo String?
+  latitude   Decimal?     @db.Decimal(9, 6)
+  longitude  Decimal?     @db.Decimal(9, 6)
+
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  levels  Level[]
+  units   Unit[]
+
+  @@unique([companyId, code])
+  @@index([companyId])
+}
+
+// Floor inside a building (basement, ground, floors, roof)
+model Level {
+  id         String   @id @default(uuid())
+  companyId  String
+  buildingId String
+  code       String // B1, G, 03, R
+  name       String // "Basement 1", "Ground Floor"...
+  sortOrder  Int // used to stack floors in the building view
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  units    Unit[]
+
+  @@unique([buildingId, code])
+  @@index([companyId])
+}
+
+// Unit or common area on a level
+model Unit {
+  id         String       @id @default(uuid())
+  companyId  String
+  buildingId String // stored here too, so "units of a building" is one fast query
+  levelId    String
+  number     String // e.g. U-0301, P-G01
+  category   UnitCategory @default(UNIT)
+  type       String // apartment, office, shop, parking... (matches front-end options)
+  areaSqm    Decimal?     @db.Decimal(10, 2)
+  occupied   Boolean      @default(false)
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  level    Level    @relation(fields: [levelId], references: [id], onDelete: Cascade)
+
+  @@unique([buildingId, number])
+  @@index([companyId])
+  @@index([levelId])
 }
