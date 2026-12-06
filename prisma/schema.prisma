@@ -27,12 +27,29 @@ enum UnitCategory {
   UNIT
   AREA
 }
+
 // Resident types (same 4 as TimeTec). Owner and master tenant are the primary account holders.
 enum ResidentType {
   owner
   member
   master_tenant
   tenant_member
+}
+
+// Asset lifecycle. Step 21: UNDER_MAINTENANCE will be set/cleared automatically by work orders.
+enum AssetStatus {
+  ACTIVE
+  UNDER_MAINTENANCE
+  OUT_OF_SERVICE
+  DISPOSED
+}
+
+// How bad it is when the asset stops (drives work-order priority later)
+enum AssetCriticality {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
 }
 
 // Which records a role can see (lowercase = same values as the front end)
@@ -57,34 +74,46 @@ model Company {
   users     User[]
   roles     Role[]
   residents Resident[]
+
+  // Core: staff (used by Maintenance now, TimeTec TA later)
+  staff Staff[]
+
+  // Core: settings (key → JSON)
+  settings CompanySetting[]
+
+  // Maintenance module
+  categories Category[]
+  assets     Asset[]
 }
 
 // Building owned by one company
 model Building {
-  id         String       @id @default(uuid())
-  companyId  String
-  code       String // e.g. BLD-001, unique per company
-  name       String
-  nameAr     String?
-  type       String // residential, commercial, mixed... (matches front-end options)
-  status     RecordStatus @default(ACTIVE)
+  id        String       @id @default(uuid())
+  companyId String
+  code      String // e.g. BLD-001, unique per company
+  name      String
+  nameAr    String?
+  type      String // residential, commercial, mixed... (matches front-end options)
+  status    RecordStatus @default(ACTIVE)
 
   // Qatar address
   city       String?
   zone       String?
   street     String?
   buildingNo String?
-  latitude   Decimal?     @db.Decimal(9, 6)
-  longitude  Decimal?     @db.Decimal(9, 6)
+  latitude   Decimal? @db.Decimal(9, 6)
+  longitude  Decimal? @db.Decimal(9, 6)
 
-  createdAt  DateTime     @default(now())
-  updatedAt  DateTime     @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  levels  Level[]
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  levels    Level[]
   units     Unit[]
   admins    User[] // admins with access to this building ("assigned" scope)
   residents Resident[]
+  staff     Staff[]    @relation("StaffBuildings") // staff who work in this building
+  assets    Asset[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -104,6 +133,7 @@ model Level {
   company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
   units    Unit[]
+  assets   Asset[]
 
   @@unique([buildingId, code])
   @@index([companyId])
@@ -128,34 +158,38 @@ model Unit {
   level    Level    @relation(fields: [levelId], references: [id], onDelete: Cascade)
 
   residents Resident[] // people living in / owning / renting this unit
+  assets    Asset[] // equipment installed here (AC, pumps…)
 
   @@unique([buildingId, number])
   @@index([companyId])
   @@index([levelId])
 }
+
 // Login account. companyId = null → iProtek platform admin (Super Admin portal)
 model User {
-  id           String       @id @default(uuid())
-  companyId    String?
-  roleId       String?
-  email        String       @unique
-  name         String
-  passwordHash String? // null until the admin activates the account
-  jobTitle     String?
-  phone        String?
-  idType       String? // QID, Passport, ...
-  idNumber     String?
-  tags         String[]     @default([])
-  status       RecordStatus @default(ACTIVE)
-  lastLoginAt  DateTime?
-  activationTokenHash String?   @unique // sha256 of the one-time link token
+  id                  String       @id @default(uuid())
+  companyId           String?
+  roleId              String?
+  email               String       @unique
+  name                String
+  passwordHash        String? // null until the admin activates the account
+  jobTitle            String?
+  phone               String?
+  idType              String? // QID, Passport, ...
+  idNumber            String?
+  tags                String[]     @default([])
+  status              RecordStatus @default(ACTIVE)
+  lastLoginAt         DateTime?
+  activationTokenHash String?      @unique // sha256 of the one-time link token
   activationExpiresAt DateTime?
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
 
-  company   Company?   @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  role      Role?      @relation(fields: [roleId], references: [id], onDelete: SetNull)
-  buildings Building[] // building access (many-to-many, Prisma creates the join table)
+  company         Company?         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role            Role?            @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  buildings       Building[] // building access (many-to-many, Prisma creates the join table)
+  staff           Staff? // optional: this login belongs to a staff member (no UI yet)
+  settingsUpdated CompanySetting[] // settings this admin saved last
 
   @@index([companyId])
 }
@@ -212,4 +246,125 @@ model Resident {
   @@index([companyId])
   @@index([buildingId])
   @@index([unitId])
+}
+
+// ---------- Core: Staff ----------
+
+// Staff = employees who do the work (technicians, security, cleaners).
+// Not admins (portal logins) and not residents. Lives in CORE: Maintenance assigns
+// work orders to staff, TimeTec TA (later) will sync their attendance.
+model Staff {
+  id         String       @id @default(uuid())
+  companyId  String
+  employeeId String // EMP-0001, generated by the API, unique per company
+  name       String
+  jobTitle   String
+  department String
+  phone      String // e.g. "+974 55123456"
+  email      String? // unique per company when given
+  idType     String? // QID, Passport…
+  idNumber   String?
+  skills     String[] // Electrical, Plumbing, HVAC… (list in staff.schema.ts)
+  status     RecordStatus @default(ACTIVE)
+  userId     String?      @unique // optional link to an admin login (no UI yet)
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user      User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
+  buildings Building[] @relation("StaffBuildings") // where they work (many-to-many)
+
+  @@unique([companyId, employeeId])
+  @@unique([companyId, email])
+  @@index([companyId])
+}
+
+// ---------- Maintenance module: assets ----------
+
+// Category type: one list per type, managed in Settings → Categories
+enum CategoryType {
+  ASSET
+  PART
+  WORK_ORDER
+  PM // preventive maintenance
+}
+
+// Category (HVAC, Spare Parts, Repairs, Calibration…), per company and type.
+// Name and code are unique per company AND type (e.g. "Others" exists in several types).
+model Category {
+  id          String       @id @default(uuid())
+  companyId   String
+  type        CategoryType
+  name        String
+  code        String // short upper-case code, e.g. HVAC (set once)
+  description String?
+  color       String       @default("primary") // design token: primary, success, warning, danger, purple, indigo, teal
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  assets  Asset[] // only for type ASSET (checked by the API)
+
+  @@unique([companyId, type, name])
+  @@unique([companyId, type, code])
+  @@index([companyId])
+}
+
+// Asset = equipment to maintain, installed in a building (optionally on a level / in a unit or common area)
+model Asset {
+  id             String           @id @default(uuid())
+  companyId      String
+  assetCode      String // AST-00001, generated by the API, unique per company
+  name           String
+  categoryId     String
+  buildingId     String
+  levelId        String?
+  unitId         String? // may be a common area (plant room, lobby)
+  brand          String?
+  model          String?
+  serialNumber   String?
+  supplier       String?
+  purchaseDate   DateTime?        @db.Date
+  purchaseCost   Decimal?         @db.Decimal(12, 2) // QAR
+  installDate    DateTime?        @db.Date
+  warrantyExpiry DateTime?        @db.Date
+  status         AssetStatus      @default(ACTIVE)
+  criticality    AssetCriticality @default(MEDIUM)
+  notes          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  // NoAction (like residents): a category / building / level / unit with assets can't be
+  // deleted directly, but deleting the whole company still cascades
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: NoAction) // type ASSET
+  building Building @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  level    Level?   @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit     Unit?    @relation(fields: [unitId], references: [id], onDelete: NoAction)
+
+  @@unique([companyId, assetCode])
+  @@index([companyId])
+  @@index([categoryId])
+  @@index([buildingId])
+  @@index([levelId])
+  @@index([unitId])
+}
+
+// ---------- Core: Settings ----------
+
+// One row per company and setting key ("general", "work-orders"…). The value is JSON; its shape,
+// rules and default values live in src/settings/settings.registry.ts. No row = defaults.
+model CompanySetting {
+  id          String   @id @default(uuid())
+  companyId   String
+  key         String
+  value       Json
+  updatedAt   DateTime @updatedAt
+  updatedById String? // admin who saved it last
+
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  updatedBy User?   @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@unique([companyId, key])
+  @@index([companyId])
 }

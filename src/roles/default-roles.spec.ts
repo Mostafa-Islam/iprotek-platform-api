@@ -1,0 +1,40 @@
+/**
+ * File: src/roles/default-roles.spec.ts
+ * Purpose: Safety net for the permission list kept in two places (front config/modules.ts and
+ *          src/auth/permission-list.ts): fails if a default role uses a permission name that
+ *          doesn't exist, and checks the main rules of each default role.
+ *          Run: npm test
+ */
+import { ALL_PERMISSIONS } from "../auth/permission-list.js";
+import { DEFAULT_ROLES, unknownDefaultPermissions } from "./default-roles.js";
+
+describe("default roles", () => {
+    it("only use permissions from permission-list.ts", () => {
+        expect(unknownDefaultPermissions()).toEqual([]);
+    });
+
+    it("have unique names", () => {
+        const names = DEFAULT_ROLES.map((r) => r.name);
+        expect(new Set(names).size).toBe(names.length);
+    });
+
+    it("let only Full Access edit settings", () => {
+        const editors = DEFAULT_ROLES.filter((r) => r.permissions.includes("*") || r.permissions.includes("settings.edit"));
+        expect(editors.map((r) => r.name)).toEqual(["Full Access Administrator"]);
+    });
+
+    it("give Partial Access Admin and Auditor settings.view", () => {
+        for (const name of ["Partial Access Admin", "Auditor"]) {
+            expect(DEFAULT_ROLES.find((r) => r.name === name)?.permissions).toContain("settings.view");
+        }
+    });
+
+    it("give the Auditor nothing but view / export", () => {
+        const auditor = DEFAULT_ROLES.find((r) => r.name === "Auditor")!;
+        expect(auditor.permissions.every((p) => p.endsWith(".view") || p.endsWith(".export"))).toBe(true);
+    });
+
+    it("has no duplicate permission names in the list", () => {
+        expect(new Set(ALL_PERMISSIONS).size).toBe(ALL_PERMISSIONS.length);
+    });
+});

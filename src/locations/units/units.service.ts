@@ -3,7 +3,8 @@
  * Purpose: Reads, creates (bulk), edits and deletes units and common areas, always filtered by company.
  *          Also holds the shared unit rules used by other services
  *          (LevelsService, BuildingsService, ResidentsService):
- *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy.
+ *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
+ *          assertPlace and assertNoAssets (used by the Maintenance module's AssetsService).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
@@ -73,10 +74,11 @@ export class UnitsService {
         );
     }
 
-    // Deletes one unit; not while it has residents
+    // Deletes one unit; not while it has residents or assets
     async remove(companyCode: string, id: string) {
         const unit = await this.findInCompany(companyCode, id);
         await this.assertNoResidents({ id: unit.id });
+        await this.assertNoAssets({ unitId: unit.id });
         await this.prisma.unit.delete({ where: { id } });
         return { ok: true };
     }
@@ -136,6 +138,39 @@ export class UnitsService {
         for (const unitId of new Set(unitIds)) {
             const active = await tx.resident.count({ where: { unitId, status: "ACTIVE" } });
             await tx.unit.update({ where: { id: unitId }, data: { occupied: active > 0 } });
+        }
+    }
+
+    // A place from the BODY (asset location): building of this company, optional level in that
+    // building, optional unit on that level (a common area is fine). Anything else → 400.
+    async assertPlace(companyCode: string, place: { buildingId: string; levelId?: string | null; unitId?: string | null }) {
+        const building = await this.findBuilding(companyCode, place.buildingId);
+
+        if (place.unitId && !place.levelId) throw new BadRequestException("Select the level of the unit");
+
+        if (place.levelId) {
+            const level = await this.prisma.level.findFirst({ where: { id: place.levelId, buildingId: building.id }, select: { id: true } });
+            if (!level) throw new BadRequestException("Level not found in this building");
+        }
+
+        if (place.unitId) {
+            const unit = await this.prisma.unit.findFirst({ where: { id: place.unitId, levelId: place.levelId ?? undefined }, select: { id: true } });
+            if (!unit) throw new BadRequestException("Unit not found on this level");
+        }
+
+        return { companyId: building.companyId, buildingId: building.id, levelId: place.levelId ?? null, unitId: place.unitId ?? null };
+    }
+
+    // Places with assets can't be deleted (Asset → Building / Level / Unit is NoAction).
+    // Core only READS the module's table here, it imports no Maintenance code.
+    // Message: "3 assets are installed here (AST-00001, AST-00002, AST-00003…) — move or delete them first"
+    async assertNoAssets(where: Prisma.AssetWhereInput) {
+        const assets = await this.prisma.asset.findMany({ where, select: { assetCode: true }, orderBy: { assetCode: "asc" } });
+        if (assets.length > 0) {
+            const label = assets.length === 1 ? "asset is" : "assets are";
+            throw new ConflictException(
+                `${assets.length} ${label} installed here (${listNumbers(assets.map((a) => a.assetCode), 3)}) — move or delete them first`,
+            );
         }
     }
 

@@ -1,0 +1,75 @@
+/**
+ * File: src/roles/default-roles.ts
+ * Purpose: The 4 roles every company starts with, in ONE place:
+ *          the seed uses it for IMS now; the Super Admin "create company" will reuse it later.
+ *          - Full Access Administrator (locked, "*", scope all) — the only one that can edit settings
+ *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance
+ *          - Technician (scope own): work orders view / edit, assets view, PPM view
+ *          - Auditor (scope all): every *.view and *.export
+ *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
+ *          Note: the "own" scope is stored but not enforced yet (comes with work orders).
+ */
+import type { DataScope, Prisma } from "../generated/prisma/client.js";
+import { ALL_PERMISSIONS, modulePermissions } from "../auth/permission-list.js";
+
+export type DefaultRole = {
+    name: string;
+    description: string;
+    scope: DataScope;
+    locked: boolean;
+    permissions: string[];
+};
+
+// Only the ".view" names of a list
+const viewsOf = (permissions: string[]) => permissions.filter((p) => p.endsWith(".view"));
+
+export const DEFAULT_ROLES: DefaultRole[] = [
+    {
+        name: "Full Access Administrator",
+        description: "Full system access with all administrative privileges",
+        scope: "all",
+        locked: true,
+        permissions: ["*"],
+    },
+    {
+        name: "Partial Access Admin",
+        description: "Views locations, people and settings; manages all asset & maintenance work",
+        scope: "all",
+        locked: false,
+        permissions: [
+            ...viewsOf(modulePermissions("locations")),
+            ...viewsOf(modulePermissions("users")),
+            "settings.view",
+            ...modulePermissions("maintenance"), // includes categories.*
+        ],
+    },
+    {
+        name: "Technician",
+        description: "Works on the work orders assigned to them",
+        scope: "own",
+        locked: false,
+        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view"],
+    },
+    {
+        name: "Auditor",
+        description: "Read-only access to everything, with export",
+        scope: "all",
+        locked: false,
+        permissions: ALL_PERMISSIONS.filter((p) => p.endsWith(".view") || p.endsWith(".export")),
+    },
+];
+
+// Creates the default roles for one company; returns the Full Access role (for the first admin).
+// "db" = the Prisma client or a transaction.
+export async function createDefaultRoles(db: Prisma.TransactionClient, companyId: string) {
+    const created = [];
+    for (const role of DEFAULT_ROLES) {
+        created.push(await db.role.create({ data: { ...role, companyId } }));
+    }
+    return created[0];
+}
+
+// Names used by default roles that are NOT in permission-list.ts (should always be empty)
+export function unknownDefaultPermissions(): string[] {
+    return DEFAULT_ROLES.flatMap((r) => r.permissions).filter((p) => p !== "*" && !ALL_PERMISSIONS.includes(p));
+}

@@ -1,14 +1,26 @@
 /**
  * File: prisma/seed.ts
  * Purpose: Fills the database with starting data for development:
- *          the IMS company, its buildings, levels and units, and residents.
+ *          the IMS company, its 4 default roles (src/roles/default-roles.ts), buildings, levels
+ *          and units, residents, staff, categories (asset, part, work order, PM) and assets.
+ *          Stops at once if a default role uses a permission missing from src/auth/permission-list.ts.
  *          Safe to run again: it deletes IMS first, then recreates it.
  *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
+ *          Warranty dates are relative to TODAY, so "expired" / "expiring soon" stay true on every run.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { PrismaClient, type Prisma, type RecordStatus, type ResidentType } from "../src/generated/prisma/client.js";
+import {
+    PrismaClient,
+    type AssetCriticality,
+    type AssetStatus,
+    type CategoryType,
+    type Prisma,
+    type RecordStatus,
+    type ResidentType,
+} from "../src/generated/prisma/client.js";
 import { hash } from "bcryptjs";
+import { createDefaultRoles, unknownDefaultPermissions } from "../src/roles/default-roles.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -66,8 +78,15 @@ function buildLevels(b: BuildingSeed) {
 }
 
 async function main() {
-    // Remove old IMS data. Residents first (their unit link is NoAction),
-    // then the company (cascade deletes buildings, levels, units, roles, users)
+    // Safety check: the permission list lives in two places (front + API) — CLAUDE.md §6.8
+    const unknown = unknownDefaultPermissions();
+    if (unknown.length > 0) {
+        throw new Error(`Default roles use permissions missing from src/auth/permission-list.ts: ${unknown.join(", ")}`);
+    }
+
+    // Remove old IMS data. Assets and residents first (their location links are NoAction),
+    // then the company (cascade deletes buildings, levels, units, roles, users, staff, categories)
+    await prisma.asset.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.resident.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.company.deleteMany({ where: { code: "TNT-0001" } });
 
@@ -75,18 +94,9 @@ async function main() {
     const company = await prisma.company.create({
         data: { code: "TNT-0001", name: "IMS Facilities & Projects Management" },
     });
-    // First login account for IMS (change the password after the first login)
-    // System role with every permission (locked = can't be edited or deleted)
-    const fullAccess = await prisma.role.create({
-        data: {
-            companyId: company.id,
-            name: "Full Access Administrator",
-            description: "Full system access with all administrative privileges",
-            locked: true,
-            scope: "all",
-            permissions: ["*"],
-        },
-    });
+    // The 4 default roles (same function the Super Admin "create company" will use);
+    // returns the locked Full Access role
+    const fullAccess = await createDefaultRoles(prisma, company.id);
 
     // First login account for IMS (change the password after the first login)
     await prisma.user.create({
@@ -169,10 +179,13 @@ async function main() {
 
     const residentCount = await seedResidents(company.id);
     const occupiedCount = await refreshAllOccupancy(company.id);
+    const staffCount = await seedStaff(company.id);
+    const assetCount = await seedAssets(company.id);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
-            `${residentCount} residents, ${occupiedCount} occupied units`,
+            `${residentCount} residents, ${occupiedCount} occupied units, ` +
+            `${staffCount} staff, ${CATEGORIES.length + OTHER_CATEGORIES.length} categories, ${assetCount} assets`,
     );
 }
 
@@ -257,6 +270,187 @@ async function refreshAllOccupancy(companyId: string) {
         data: { occupied: true },
     });
     return result.count;
+}
+
+// ---------- Staff (core) ----------
+
+// Staff members: skills + the buildings they work in (index into BUILDINGS)
+const STAFF: { name: string; jobTitle: string; department: string; skills: string[]; buildings: number[]; qid?: boolean; inactive?: boolean }[] = [
+    { name: "Rajesh Kumar", jobTitle: "HVAC Technician", department: "Maintenance", skills: ["HVAC", "Electrical"], buildings: [0, 1], qid: true },
+    { name: "Mohammed Rafiq", jobTitle: "Electrician", department: "Maintenance", skills: ["Electrical", "General"], buildings: [0, 2] },
+    { name: "Suresh Pillai", jobTitle: "Plumber", department: "Maintenance", skills: ["Plumbing"], buildings: [1, 3], qid: true },
+    { name: "Ahmed Saeed", jobTitle: "Maintenance Supervisor", department: "Maintenance", skills: ["General", "HVAC", "Plumbing"], buildings: [0, 1, 2, 3] },
+    { name: "Joseph Mathew", jobTitle: "Fire Safety Officer", department: "Security", skills: ["Fire Safety"], buildings: [0, 1, 2] },
+    { name: "Khalid Hassan", jobTitle: "Lift Technician", department: "Maintenance", skills: ["Elevator", "Electrical"], buildings: [1, 3], qid: true },
+    { name: "Ramon Santos", jobTitle: "Carpenter", department: "Maintenance", skills: ["Carpentry", "Painting"], buildings: [2, 3] },
+    { name: "Bikash Thapa", jobTitle: "Cleaner", department: "Cleaning", skills: ["Cleaning"], buildings: [0] },
+    { name: "Grace Mensah", jobTitle: "Cleaning Supervisor", department: "Cleaning", skills: ["Cleaning", "General"], buildings: [0, 1, 2, 3], qid: true },
+    { name: "Imran Ali", jobTitle: "Security Guard", department: "Security", skills: ["Fire Safety", "General"], buildings: [3], inactive: true },
+];
+
+async function seedStaff(companyId: string) {
+    const buildings = await prisma.building.findMany({ where: { companyId }, orderBy: { code: "asc" }, select: { id: true } });
+
+    // One by one: the building links (many-to-many) need nested "connect"
+    for (const [i, s] of STAFF.entries()) {
+        await prisma.staff.create({
+            data: {
+                companyId,
+                employeeId: `EMP-${String(i + 1).padStart(4, "0")}`,
+                name: s.name,
+                jobTitle: s.jobTitle,
+                department: s.department,
+                phone: `+974 ${[3, 5, 6, 7][i % 4]}${String(2_100_000 + i * 104_729).slice(-7)}`,
+                email: s.name.toLowerCase().replace(" ", ".") + "@ims.qa",
+                idType: s.qid ? "QID" : null,
+                idNumber: s.qid ? `2${String(8_560_000_000 + i * 7_919).slice(-10)}` : null,
+                skills: s.skills,
+                status: s.inactive ? "INACTIVE" : "ACTIVE",
+                buildings: { connect: s.buildings.map((b) => ({ id: buildings[b].id })) },
+            },
+        });
+    }
+    return STAFF.length;
+}
+
+// ---------- Categories (4 types) + assets (Maintenance module) ----------
+
+// Asset categories (type ASSET), with codes used by the asset list below
+const CATEGORIES = [
+    { code: "HVAC", name: "HVAC", color: "teal", description: "Air conditioning, chillers, ventilation" },
+    { code: "ELEC", name: "Electrical", color: "warning", description: "Distribution boards, lighting, cabling" },
+    { code: "PLMB", name: "Plumbing", color: "primary", description: "Pipes, valves, water heaters" },
+    { code: "FIRE", name: "Fire Safety", color: "danger", description: "Fire alarm panels, sprinklers, extinguishers" },
+    { code: "ELEV", name: "Elevator", color: "indigo", description: "Passenger and service lifts" },
+    { code: "GEN", name: "Generator", color: "purple", description: "Standby diesel generators" },
+    { code: "CCTV", name: "CCTV & Access", color: "indigo", description: "Cameras, recorders, access control" },
+    { code: "PUMP", name: "Pumps", color: "primary", description: "Booster, transfer and sump pumps" },
+    { code: "FURN", name: "Furniture & Fixtures", color: "success", description: "Furniture, gym equipment, fixtures" },
+    { code: "IT", name: "IT & Network", color: "teal", description: "Switches, Wi-Fi, servers" },
+];
+
+// One asset per building: where it goes (level code + optional unit number) and its details
+type AssetSeed = {
+    name: string;
+    category: string;
+    level: string;
+    unit?: string;
+    brand: string;
+    model: string;
+    cost: number;
+    criticality: AssetCriticality;
+    only?: number[]; // only in these buildings (index into BUILDINGS)
+};
+
+const ASSETS: AssetSeed[] = [
+    { name: "Passenger Elevator 1", category: "ELEV", level: "G", brand: "KONE", model: "MonoSpace 500", cost: 285000, criticality: "HIGH" },
+    { name: "Passenger Elevator 2", category: "ELEV", level: "G", brand: "Schindler", model: "3300", cost: 260000, criticality: "HIGH" },
+    { name: "Standby Generator", category: "GEN", level: "G", unit: "A-G03", brand: "Caterpillar", model: "C15 500 kVA", cost: 410000, criticality: "CRITICAL" },
+    { name: "Fire Alarm Control Panel", category: "FIRE", level: "G", unit: "A-G01", brand: "Honeywell", model: "Notifier NFS2-3030", cost: 48000, criticality: "CRITICAL" },
+    { name: "Domestic Water Booster Pump", category: "PUMP", level: "G", unit: "A-G03", brand: "Grundfos", model: "Hydro MPC-E", cost: 36500, criticality: "HIGH" },
+    { name: "Sump Pump", category: "PUMP", level: "B1", brand: "Wilo", model: "Drain TS 40", cost: 6800, criticality: "MEDIUM" },
+    { name: "CCTV Network Video Recorder", category: "CCTV", level: "G", unit: "A-G01", brand: "Hikvision", model: "DS-9664NI-M8", cost: 14200, criticality: "MEDIUM" },
+    { name: "Main LV Distribution Board", category: "ELEC", level: "B1", brand: "Schneider", model: "Prisma P", cost: 92000, criticality: "CRITICAL" },
+    { name: "Split AC Unit", category: "HVAC", level: "03", unit: "U-0301", brand: "Daikin", model: "FTKF50", cost: 3900, criticality: "LOW" },
+    { name: "Rooftop Chiller", category: "HVAC", level: "R", brand: "Carrier", model: "AquaEdge 23XRV", cost: 520000, criticality: "CRITICAL", only: [0, 1, 3] },
+    { name: "Chiller", category: "HVAC", level: "G", unit: "A-G03", brand: "Trane", model: "CenTraVac CVHF", cost: 480000, criticality: "CRITICAL", only: [2] },
+    { name: "Gym Treadmill", category: "FURN", level: "G", unit: "A-G02", brand: "Technogym", model: "Run 700", cost: 31000, criticality: "LOW", only: [0, 2] },
+    { name: "Core Network Switch", category: "IT", level: "G", unit: "A-G01", brand: "Cisco", model: "Catalyst 9300", cost: 18500, criticality: "MEDIUM", only: [1, 3] },
+];
+
+// Default categories for the other 3 types (TimeTec-like lists)
+const OTHER_CATEGORIES: { type: CategoryType; code: string; name: string; color: string }[] = [
+    // Parts (spare parts module later)
+    { type: "PART", code: "ACC", name: "Accessories", color: "teal" },
+    { type: "PART", code: "COMP", name: "Components", color: "indigo" },
+    { type: "PART", code: "CONS", name: "Consumables", color: "warning" },
+    { type: "PART", code: "SPARE", name: "Spare Parts", color: "primary" },
+    { type: "PART", code: "HW", name: "Hardware", color: "purple" },
+    { type: "PART", code: "TOOL", name: "Tools", color: "success" },
+    { type: "PART", code: "OTH", name: "Others", color: "primary" },
+    // Work orders (Step 21)
+    { type: "WORK_ORDER", code: "MAINT", name: "Maintenance", color: "primary" },
+    { type: "WORK_ORDER", code: "REP", name: "Repairs", color: "danger" },
+    { type: "WORK_ORDER", code: "SERV", name: "Service", color: "teal" },
+    { type: "WORK_ORDER", code: "INSP", name: "Inspections", color: "indigo" },
+    { type: "WORK_ORDER", code: "INST", name: "Installations", color: "purple" },
+    { type: "WORK_ORDER", code: "TRBL", name: "Troubleshooting", color: "warning" },
+    { type: "WORK_ORDER", code: "CLEAN", name: "Cleaning", color: "success" },
+    { type: "WORK_ORDER", code: "TEST", name: "Testing", color: "teal" },
+    { type: "WORK_ORDER", code: "OTH", name: "Others", color: "primary" },
+    // Preventive maintenance (PPM later)
+    { type: "PM", code: "PINSP", name: "Planned Inspections", color: "indigo" },
+    { type: "PM", code: "SCHED", name: "Scheduled Maintenance", color: "primary" },
+    { type: "PM", code: "ROUT", name: "Routine Checkups", color: "teal" },
+    { type: "PM", code: "PSERV", name: "Preventive Servicing", color: "success" },
+    { type: "PM", code: "CALIB", name: "Calibration", color: "purple" },
+    { type: "PM", code: "OTH", name: "Others", color: "primary" },
+];
+
+const SUPPLIERS = ["Al Jazeera Technical Services", "Qatar Engineering Supplies", "Doha MEP Trading", "Gulf Facility Solutions"];
+
+// Today (UTC, no time) + n days → warranty dates stay relative to the day the seed runs
+const fromToday = (n: number) => {
+    const now = new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + n));
+};
+
+async function seedAssets(companyId: string) {
+    // Part / work order / PM categories in one insert
+    await prisma.category.createMany({ data: OTHER_CATEGORIES.map((c) => ({ companyId, ...c })) });
+
+    // Asset categories by code → id (used by the assets below)
+    const categoryId = new Map<string, string>();
+    for (const c of CATEGORIES) {
+        const created = await prisma.category.create({ data: { companyId, type: "ASSET", ...c } });
+        categoryId.set(c.code, created.id);
+    }
+
+    const buildings = await prisma.building.findMany({
+        where: { companyId },
+        orderBy: { code: "asc" },
+        select: { id: true, code: true, levels: { select: { id: true, code: true } }, units: { select: { id: true, number: true } } },
+    });
+
+    const rows: Prisma.AssetCreateManyInput[] = [];
+    buildings.forEach((b, bi) => {
+        for (const a of ASSETS) {
+            if (a.only && !a.only.includes(bi)) continue;
+            const level = b.levels.find((l) => l.code === a.level);
+            if (!level) continue; // e.g. no roof
+            const unit = a.unit ? b.units.find((u) => u.number === a.unit) : undefined;
+
+            // i = asset counter → fixed patterns for warranty and status
+            const i = rows.length;
+            const warranty = i % 9 === 0 ? -(15 + i) : i % 9 === 4 ? 5 + (i % 20) : 200 + ((i * 53) % 700);
+            const status: AssetStatus = i === 25 ? "DISPOSED" : i === 15 || i === 33 ? "OUT_OF_SERVICE" : i % 10 === 7 ? "UNDER_MAINTENANCE" : "ACTIVE";
+            const purchase = new Date(Date.UTC(2021 + (i % 4), i % 12, 1 + (i % 27)));
+
+            rows.push({
+                companyId,
+                assetCode: `AST-${String(i + 1).padStart(5, "0")}`,
+                name: a.name,
+                categoryId: categoryId.get(a.category)!,
+                buildingId: b.id,
+                levelId: level.id,
+                unitId: unit?.id ?? null,
+                brand: a.brand,
+                model: a.model,
+                serialNumber: `${a.category}-${b.code.slice(-3)}-${String(1000 + i * 37)}`,
+                supplier: SUPPLIERS[i % SUPPLIERS.length],
+                purchaseDate: purchase,
+                purchaseCost: a.cost,
+                installDate: new Date(purchase.getTime() + 30 * 86_400_000),
+                warrantyExpiry: fromToday(warranty),
+                status,
+                criticality: a.criticality,
+                notes: status === "OUT_OF_SERVICE" ? "Waiting for spare parts from the supplier" : null,
+            });
+        }
+    });
+
+    await prisma.asset.createMany({ data: rows });
+    return rows.length;
 }
 
 // Run, then always close the connection

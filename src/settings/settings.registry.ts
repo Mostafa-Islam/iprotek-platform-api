@@ -1,0 +1,111 @@
+/**
+ * File: src/settings/settings.registry.ts
+ * Purpose: Every company setting key, with its zod rules and DEFAULT values — the one place to add a key.
+ *          A company has no row until it saves → GET returns the defaults.
+ *          Keys:
+ *          - "general"     → display name, time zone, currency, date format, week start
+ *          - "work-orders" → which work-order fields are required / optional / disabled + toggles
+ *                            (read by the Maintenance module's work orders in Step 21).
+ *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
+ */
+import { z } from "zod";
+
+// ---------- "general" ----------
+
+export const CURRENCIES = ["QAR", "SAR", "AED", "KWD", "BHD", "OMR", "USD", "EUR"] as const;
+export const DATE_FORMATS = ["DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD", "DD MMM YYYY"] as const;
+export const WEEK_STARTS = ["Sunday", "Monday", "Saturday"] as const;
+
+// A real IANA time zone ("Asia/Qatar"): Intl throws on unknown names
+function isTimeZone(tz: string) {
+    try {
+        new Intl.DateTimeFormat("en", { timeZone: tz });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+const generalSchema = z.object({
+    companyDisplayName: z.string().trim().max(100), // "" = use the company name
+    timezone: z.string().refine(isTimeZone, "Unknown time zone"),
+    currency: z.enum(CURRENCIES),
+    dateFormat: z.enum(DATE_FORMATS),
+    weekStart: z.enum(WEEK_STARTS),
+});
+
+const GENERAL_DEFAULTS: z.infer<typeof generalSchema> = {
+    companyDisplayName: "",
+    timezone: "Asia/Qatar",
+    currency: "QAR",
+    dateFormat: "DD/MM/YYYY",
+    weekStart: "Sunday",
+};
+
+// ---------- "work-orders" ----------
+
+// How a field shows on the work-order form
+const requirement = z.enum(["required", "optional", "disabled"]);
+
+const workOrdersSchema = z.object({
+    fields: z.object({
+        // A work order always needs a description → it can't be disabled
+        description: z.enum(["required", "optional"], { error: "The description can't be disabled" }),
+        image: requirement,
+        category: requirement,
+        priority: requirement,
+        asset: requirement,
+        dueDate: requirement,
+        tasks: requirement,
+        vendor: requirement,
+        requester: requirement,
+        files: requirement,
+    }),
+    autoAssignCreator: z.boolean(), // the creator becomes an assignee
+    autoAssignRequestApprover: z.boolean(), // whoever approves a work request is assigned
+    autoStartTimer: z.boolean(), // labor timer starts when work starts
+    notifyRequesterOnUpdates: z.boolean(),
+    notifyOnClosedUpdates: z.boolean(), // keep notifying after the work order is closed
+    notifyDueBefore: z.object({ enabled: z.boolean(), days: z.int().min(1).max(30) }),
+    includeLaborCosts: z.boolean(), // labor time × rate added to the work-order cost
+    notifyRequesterOnComplete: z.boolean(),
+    requireSignatureOnClose: z.boolean(),
+});
+
+// Like TimeTec: every field optional except the description
+const WORK_ORDER_DEFAULTS: z.infer<typeof workOrdersSchema> = {
+    fields: {
+        description: "required",
+        image: "optional",
+        category: "optional",
+        priority: "optional",
+        asset: "optional",
+        dueDate: "optional",
+        tasks: "optional",
+        vendor: "optional",
+        requester: "optional",
+        files: "optional",
+    },
+    autoAssignCreator: false,
+    autoAssignRequestApprover: false,
+    autoStartTimer: false,
+    notifyRequesterOnUpdates: true,
+    notifyOnClosedUpdates: false,
+    notifyDueBefore: { enabled: false, days: 1 },
+    includeLaborCosts: false,
+    notifyRequesterOnComplete: true,
+    requireSignatureOnClose: false,
+};
+
+// ---------- Registry ----------
+
+export const SETTINGS = {
+    general: { schema: generalSchema, defaults: GENERAL_DEFAULTS },
+    "work-orders": { schema: workOrdersSchema, defaults: WORK_ORDER_DEFAULTS },
+} as const;
+
+export type SettingKey = keyof typeof SETTINGS;
+export type SettingValue<K extends SettingKey> = z.infer<(typeof SETTINGS)[K]["schema"]>;
+
+// "general" → true, "foo" → false
+export const isSettingKey = (key: string): key is SettingKey => Object.hasOwn(SETTINGS, key);

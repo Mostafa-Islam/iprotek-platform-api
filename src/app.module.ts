@@ -12,9 +12,13 @@ import { AuthModule } from "./auth/auth.module.js";
 import { RolesModule } from "./roles/roles.module.js";
 import { AdminsModule } from "./admins/admins.module.js";
 import { ResidentsModule } from "./residents/residents.module.js";
+import { StaffModule } from "./staff/staff.module.js";
+import { SettingsModule } from "./settings/settings.module.js";
+import { MaintenanceModule } from "./maintenance/maintenance.module.js";
 @Module({
-  // Database client available everywhere
-  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule],
+  // Database client available everywhere.
+  // Core: Locations, Roles, Admins, Residents, Staff, Settings · Modules: Maintenance
+  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, MaintenanceModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })
