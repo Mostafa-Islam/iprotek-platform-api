@@ -13,5 +13,7 @@ import { UnitsService } from "./units/units.service.js";
 @Module({
     controllers: [BuildingsController, LevelsController, UnitsController],
     providers: [BuildingsService, LevelsService, UnitsService],
+    // ResidentsModule uses the unit rules (refreshOccupancy, findBuilding…)
+    exports: [UnitsService],
 })
 export class LocationsModule { }

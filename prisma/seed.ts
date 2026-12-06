@@ -1,12 +1,13 @@
 /**
  * File: prisma/seed.ts
  * Purpose: Fills the database with starting data for development:
- *          the IMS company, its buildings, levels and units.
+ *          the IMS company, its buildings, levels and units, and residents.
  *          Safe to run again: it deletes IMS first, then recreates it.
+ *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { PrismaClient } from "../src/generated/prisma/client.js";
+import { PrismaClient, type Prisma, type RecordStatus, type ResidentType } from "../src/generated/prisma/client.js";
 import { hash } from "bcryptjs";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
@@ -65,7 +66,9 @@ function buildLevels(b: BuildingSeed) {
 }
 
 async function main() {
-    // Remove old IMS data (cascade deletes buildings, levels, units)
+    // Remove old IMS data. Residents first (their unit link is NoAction),
+    // then the company (cascade deletes buildings, levels, units, roles, users)
+    await prisma.resident.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.company.deleteMany({ where: { code: "TNT-0001" } });
 
     // The first company on the platform
@@ -164,7 +167,96 @@ async function main() {
         }
     }
 
-    console.log(`Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units`);
+    const residentCount = await seedResidents(company.id);
+    const occupiedCount = await refreshAllOccupancy(company.id);
+
+    console.log(
+        `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
+            `${residentCount} residents, ${occupiedCount} occupied units`,
+    );
+}
+
+// ---------- Residents ----------
+
+// Names used to build residents (mix of local and expat names)
+const FIRST = ["Abdullah", "Maryam", "Omar", "Noora", "Hamad", "Aisha", "Yousef", "Sara", "Ali", "Latifa", "John", "Priya", "Ahmed", "Hessa", "David", "Reem"];
+const LAST = ["Al-Marri", "Al-Sulaiti", "Al-Kuwari", "Al-Mohannadi", "Al-Naimi", "Haddad", "Smith", "Nair", "Al-Hajri", "Khan"];
+
+// Day n after 2025-01-01 as a date (for move-in and lease dates)
+const dayAfter = (n: number) => new Date(Date.UTC(2025, 0, 1 + n));
+
+// Builds one resident (fixed patterns → same data on every run)
+function makeResident(n: number, unit: { id: string; buildingId: string }, type: ResidentType, status: RecordStatus, companyId: string) {
+    const first = FIRST[n % FIRST.length];
+    const last = LAST[(n * 7) % LAST.length];
+    const isTenant = type === "master_tenant" || type === "tenant_member";
+    const start = (n * 37) % 600; // lease / move-in somewhere in 2025–2026
+
+    return {
+        companyId,
+        buildingId: unit.buildingId,
+        unitId: unit.id,
+        type,
+        status,
+        name: `${first} ${last}`,
+        // number in the email keeps it unique per company
+        email: `${first}.${last}${n}`.toLowerCase().replace(/[^a-z0-9.]/g, "") + "@mail.qa",
+        // Qatar mobile: +974 then 8 digits starting with 3, 5, 6 or 7
+        phone: `+974 ${[3, 5, 6, 7][n % 4]}${String(1_000_000 + ((n * 7919) % 8_999_999)).padStart(7, "0")}`,
+        // About a third have a QID (11 digits, starts with 2 or 3)
+        idType: n % 3 === 0 ? "QID" : null,
+        idNumber: n % 3 === 0 ? `${2 + (n % 2)}${String(8_400_000_000 + n * 104_729).slice(-10)}` : null,
+        tags: n % 9 === 0 ? ["VIP"] : [],
+        appMember: n % 4 !== 3, // most residents use the app
+        moveInDate: dayAfter(start),
+        leaseStart: isTenant ? dayAfter(start) : null,
+        leaseEnd: isTenant ? dayAfter(start + 365) : null,
+    } satisfies Prisma.ResidentCreateManyInput;
+}
+
+// Residents for about half of the occupied apartments / offices, following the API rules:
+// one primary (Owner or Master Tenant) per unit; members only under a current primary.
+async function seedResidents(companyId: string) {
+    const occupied = await prisma.unit.findMany({
+        where: { companyId, category: "UNIT", occupied: true },
+        orderBy: [{ building: { code: "asc" } }, { number: "asc" }],
+        select: { id: true, buildingId: true },
+    });
+
+    const rows: Prisma.ResidentCreateManyInput[] = [];
+    let n = 0; // running person number (names, phones, emails)
+
+    // Every other occupied unit gets residents
+    occupied.forEach((unit, i) => {
+        if (i % 2 !== 0) return;
+        const k = i / 2; // unit counter
+
+        // Primary: owners and master tenants alternate; some pending (invited) or inactive (moved out)
+        const primary: ResidentType = k % 2 === 0 ? "owner" : "master_tenant";
+        const status: RecordStatus = k % 15 === 14 ? "INACTIVE" : k % 10 === 9 ? "PENDING" : "ACTIVE";
+        rows.push(makeResident(n++, unit, primary, status, companyId));
+
+        // Members only when the primary is current (ACTIVE / PENDING): 1 on every 3rd unit, 2 on every 6th
+        if (status === "INACTIVE") return;
+        const memberType: ResidentType = primary === "owner" ? "member" : "tenant_member";
+        const members = k % 6 === 0 ? 2 : k % 3 === 0 ? 1 : 0;
+        for (let m = 0; m < members; m++) {
+            rows.push(makeResident(n++, unit, memberType, k % 5 === 0 && m === 1 ? "INACTIVE" : "ACTIVE", companyId));
+        }
+    });
+
+    await prisma.resident.createMany({ data: rows });
+    return rows.length;
+}
+
+// Makes unit.occupied match the residents: occupied = at least one ACTIVE resident
+async function refreshAllOccupancy(companyId: string) {
+    await prisma.unit.updateMany({ where: { companyId }, data: { occupied: false } });
+    const result = await prisma.unit.updateMany({
+        where: { companyId, residents: { some: { status: "ACTIVE" } } },
+        data: { occupied: true },
+    });
+    return result.count;
 }
 
 // Run, then always close the connection

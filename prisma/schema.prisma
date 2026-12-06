@@ -27,6 +27,14 @@ enum UnitCategory {
   UNIT
   AREA
 }
+// Resident types (same 4 as TimeTec). Owner and master tenant are the primary account holders.
+enum ResidentType {
+  owner
+  member
+  master_tenant
+  tenant_member
+}
+
 // Which records a role can see (lowercase = same values as the front end)
 enum DataScope {
   all
@@ -48,6 +56,7 @@ model Company {
   units     Unit[]
   users     User[]
   roles     Role[]
+  residents Resident[]
 }
 
 // Building owned by one company
@@ -73,8 +82,9 @@ model Building {
 
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   levels  Level[]
-  units   Unit[]
-  admins  User[] // admins with access to this building ("assigned" scope)
+  units     Unit[]
+  admins    User[] // admins with access to this building ("assigned" scope)
+  residents Resident[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -116,6 +126,8 @@ model Unit {
   company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
   level    Level    @relation(fields: [levelId], references: [id], onDelete: Cascade)
+
+  residents Resident[] // people living in / owning / renting this unit
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -166,4 +178,38 @@ model Role {
 
   @@unique([companyId, name])
   @@index([companyId])
+}
+
+// Resident = person who lives in / owns / rents a unit (not an admin, no portal login).
+// unit.occupied is kept in sync: true when the unit has at least one ACTIVE resident.
+model Resident {
+  id         String       @id @default(uuid())
+  companyId  String
+  buildingId String // copied from the unit → fast "residents of a building" filter
+  unitId     String
+  type       ResidentType
+  name       String
+  email      String? // unique per company when given
+  phone      String // e.g. "+974 55123456"
+  idType     String? // QID, Passport…
+  idNumber   String?
+  tags       String[]
+  status     RecordStatus @default(ACTIVE) // PENDING = invited to the app (later)
+  appMember  Boolean      @default(true) // has the mobile app → "Members" tab
+  moveInDate DateTime?    @db.Date
+  leaseStart DateTime?    @db.Date // tenant types only
+  leaseEnd   DateTime?    @db.Date
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  // NoAction (not Restrict): a unit / building with residents can't be deleted directly,
+  // but deleting the whole company still cascades (checked at the end of the statement)
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  unit     Unit     @relation(fields: [unitId], references: [id], onDelete: NoAction)
+
+  @@unique([companyId, email])
+  @@index([companyId])
+  @@index([buildingId])
+  @@index([unitId])
 }

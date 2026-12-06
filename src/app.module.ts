@@ -11,9 +11,10 @@ import { HealthController } from "./health/health.controller.js";
 import { AuthModule } from "./auth/auth.module.js";
 import { RolesModule } from "./roles/roles.module.js";
 import { AdminsModule } from "./admins/admins.module.js";
+import { ResidentsModule } from "./residents/residents.module.js";
 @Module({
   // Database client available everywhere
-  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule],
+  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })

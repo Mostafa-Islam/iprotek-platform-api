@@ -1,10 +1,18 @@
 /**
  * File: src/locations/units/units.service.ts
- * Purpose: Reads units and common areas, always filtered by company.
+ * Purpose: Reads, creates (bulk), edits and deletes units and common areas, always filtered by company.
+ *          Also holds the shared unit rules used by other services
+ *          (LevelsService, BuildingsService, ResidentsService):
+ *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy.
  */
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
+import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import type { CreateUnitsDto, UpdateUnitDto } from "./unit.schema.js";
+
+// "U-0301, U-0302, U-0303…" — at most `max` numbers, then "…"
+const listNumbers = (numbers: string[], max: number) => numbers.slice(0, max).join(", ") + (numbers.length > max ? "…" : "");
 
 @Injectable()
 export class UnitsService {
@@ -18,6 +26,127 @@ export class UnitsService {
     // One unit; 404 if missing or belongs to another company
     async findOne(companyCode: string, id: string) {
         const [unit] = await this.find({ id, company: { code: companyCode } });
+        if (!unit) throw new NotFoundException("Unit not found");
+        return unit;
+    }
+
+    // Creates many units on one or more levels of one building (one insert = all or nothing)
+    async create(companyCode: string, dto: CreateUnitsDto) {
+        const building = await this.findBuilding(companyCode, dto.buildingId);
+
+        // Every levelId must be a level of THIS building (so also of this company)
+        const levelIds = [...new Set(dto.units.map((u) => u.levelId))];
+        const levels = await this.prisma.level.findMany({
+            where: { id: { in: levelIds }, buildingId: building.id },
+            select: { id: true },
+        });
+        if (levels.length !== levelIds.length) {
+            throw new BadRequestException("One or more levels are not in this building");
+        }
+
+        await this.assertNumbersFree(building.id, dto.units.map((u) => u.number));
+
+        // Same company + building on every row
+        const result = await withUniqueCheck(
+            () =>
+                this.prisma.unit.createMany({
+                    data: dto.units.map((u) => ({ ...u, companyId: building.companyId, buildingId: building.id })),
+                }),
+            "Some unit numbers were just used by someone else — reload and try again",
+        );
+        return { count: result.count };
+    }
+
+    // Edits number, type, category and area (the unit stays on its level)
+    async update(companyCode: string, id: string, dto: UpdateUnitDto) {
+        const unit = await this.findInCompany(companyCode, id);
+
+        // Only real units can have residents → can't turn a lived-in unit into a common area
+        if (dto.category === "AREA") await this.assertNoResidents({ id: unit.id });
+
+        // Number must stay unique in the building (except this unit itself)
+        await this.assertNumbersFree(unit.buildingId, [dto.number], id);
+
+        return withUniqueCheck(
+            () => this.prisma.unit.update({ where: { id }, data: dto }),
+            `Unit number "${dto.number}" is already used in this building`,
+        );
+    }
+
+    // Deletes one unit; not while it has residents
+    async remove(companyCode: string, id: string) {
+        const unit = await this.findInCompany(companyCode, id);
+        await this.assertNoResidents({ id: unit.id });
+        await this.prisma.unit.delete({ where: { id } });
+        return { ok: true };
+    }
+
+    // ---------- Shared rules (also used by LevelsService) ----------
+
+    // Building of this company, by id. Used for ids coming in the BODY → 400 (not 404)
+    async findBuilding(companyCode: string, buildingId: string) {
+        const building = await this.prisma.building.findFirst({
+            where: { id: buildingId, company: { code: companyCode } },
+            select: { id: true, companyId: true },
+        });
+        if (!building) throw new BadRequestException("Building not found in your company");
+        return building;
+    }
+
+    // Unit numbers are unique per building: checks duplicates inside the list AND in the database.
+    // exceptId = the unit being edited (it may keep its own number)
+    async assertNumbersFree(buildingId: string, numbers: string[], exceptId?: string) {
+        // Same number twice in the request (a number whose first position isn't this one)
+        const repeated = [...new Set(numbers.filter((n, i) => numbers.indexOf(n) !== i))];
+        if (repeated.length > 0) {
+            throw new ConflictException(`Unit numbers repeated in the request: ${listNumbers(repeated, 10)}`);
+        }
+
+        // Numbers already in the building
+        const used = await this.prisma.unit.findMany({
+            where: { buildingId, number: { in: numbers }, ...(exceptId ? { id: { not: exceptId } } : {}) },
+            select: { number: true },
+            orderBy: { number: "asc" },
+        });
+        if (used.length > 0) {
+            throw new ConflictException(`Unit numbers already used: ${listNumbers(used.map((u) => u.number), 10)}`);
+        }
+    }
+
+    // Units with residents (any status) can't be deleted or turned into common areas:
+    // the database would refuse (Resident → Unit is NoAction) and the people would be lost.
+    // Message: "3 units still have residents (U-0301, U-0302, U-0303…) — move or delete them first"
+    async assertNoResidents(where: Prisma.UnitWhereInput) {
+        const withResidents = await this.prisma.unit.findMany({
+            where: { ...where, residents: { some: {} } },
+            select: { number: true },
+            orderBy: { number: "asc" },
+        });
+        if (withResidents.length > 0) {
+            const label = withResidents.length === 1 ? "unit still has" : "units still have";
+            throw new ConflictException(
+                `${withResidents.length} ${label} residents (${listNumbers(withResidents.map((u) => u.number), 3)}) — move or delete them first`,
+            );
+        }
+    }
+
+    // Occupancy is real: a unit is occupied when it has at least one ACTIVE resident.
+    // Call it inside the same transaction as every resident change (old and new unit).
+    async refreshOccupancy(tx: Prisma.TransactionClient, unitIds: string[]) {
+        for (const unitId of new Set(unitIds)) {
+            const active = await tx.resident.count({ where: { unitId, status: "ACTIVE" } });
+            await tx.unit.update({ where: { id: unitId }, data: { occupied: active > 0 } });
+        }
+    }
+
+    // ---------- Private helpers ----------
+
+    // Unit of this company by id (from the URL) → 404 if missing or another company's
+    private async findInCompany(companyCode: string, id: string) {
+        const unit = await this.prisma.unit.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: { id: true, buildingId: true },
+        });
         if (!unit) throw new NotFoundException("Unit not found");
         return unit;
     }

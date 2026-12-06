@@ -5,12 +5,16 @@
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { UnitsService } from "../units/units.service.js";
 import type { CreateBuildingDto } from "./create-building.schema.js";
 import type { UpdateBuildingDto } from "./update-building.schema.js";
 
 @Injectable()
 export class BuildingsService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly units: UnitsService, // shared rule: no delete while units have residents
+    ) { }
 
     // List of buildings with level/unit counts and occupancy
     async findAll(companyCode: string) {
@@ -61,13 +65,15 @@ export class BuildingsService {
         });
     }
 
-    // Deletes a building; its levels and units go too (onDelete: Cascade in the schema)
+    // Deletes a building; its levels and units go too (onDelete: Cascade in the schema).
+    // Not while any unit has residents (they must be moved or deleted first).
     async remove(companyCode: string, id: string) {
         const building = await this.prisma.building.findFirst({
             where: { id, company: { code: companyCode } },
             select: { id: true },
         });
         if (!building) throw new NotFoundException("Building not found");
+        await this.units.assertNoResidents({ buildingId: building.id });
 
         await this.prisma.building.delete({ where: { id } });
         return { ok: true };
