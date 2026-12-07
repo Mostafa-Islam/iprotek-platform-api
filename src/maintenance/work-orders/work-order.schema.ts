@@ -1,7 +1,7 @@
 /**
  * File: src/maintenance/work-orders/work-order.schema.ts
  * Purpose: Rules for the work-order bodies and the list filters:
- *          POST / PATCH /work-orders, POST /work-orders/:id/status, POST /work-orders/:id/comments,
+ *          POST / PATCH /work-orders (incl. the vendor), POST /work-orders/:id/status, POST /work-orders/:id/comments,
  *          GET /work-orders?…  Optional fields accept null = "clear this field".
  *          Which fields are required / disabled depends on the company's work-order settings
  *          → checked in the service (applyFieldRules), not here.
@@ -30,7 +30,8 @@ export const workOrderSchema = z.object({
     // Requester: a resident OR a typed name (never both — checked in the service)
     requesterResidentId: z.uuid().nullish(),
     requesterName: z.string().trim().max(100).nullish(),
-    assigneeIds: z.array(z.uuid()).max(20), // active staff of the company
+    assigneeIds: z.array(z.uuid()).max(20), // active staff of the company (may be empty when a vendor does the work)
+    vendorId: z.uuid().nullish(), // external contractor (ACTIVE vendor of the company)
 });
 
 // POST /work-orders/:id/status
@@ -45,7 +46,10 @@ export const statusChangeSchema = z.object({
 // POST /work-orders/:id/comments
 export const commentSchema = z.object({ message: z.string().trim().min(1, "Write a comment").max(2000) });
 
-// GET /work-orders?status=OPEN,IN_PROGRESS&priority=…&overdue=true&search=…
+// PATCH /work-orders/:id/tasks/:taskId → tick / untick a checklist item
+export const taskToggleSchema = z.object({ done: z.boolean() });
+
+// GET /work-orders?status=OPEN,IN_PROGRESS&priority=…&overdue=true&source=ppm&search=…
 export const workOrderFilterSchema = z.object({
     status: z
         .string()
@@ -63,6 +67,9 @@ export const workOrderFilterSchema = z.object({
     assigneeId: z.uuid().optional(),
     assetId: z.uuid().optional(),
     overdue: z.enum(["true", "false"]).optional(),
+    source: z.enum(["ppm", "manual"]).optional(), // made by a PPM plan or by hand
+    ppmPlanId: z.uuid().optional(),
+    vendorId: z.uuid().optional(),
     search: z.string().trim().max(100).optional(),
 });
 
@@ -70,4 +77,5 @@ export const workOrderFilterSchema = z.object({
 export type WorkOrderDto = z.infer<typeof workOrderSchema>;
 export type StatusChangeDto = z.infer<typeof statusChangeSchema>;
 export type CommentDto = z.infer<typeof commentSchema>;
+export type TaskToggleDto = z.infer<typeof taskToggleSchema>;
 export type WorkOrderFilterDto = z.infer<typeof workOrderFilterSchema>;

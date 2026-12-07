@@ -3,7 +3,8 @@
  * Purpose: Work-order routes (Maintenance module). The data scope (all / assigned / own) applies
  *          to every route — outside it → 404.
  *          GET    /work-orders?status=OPEN,IN_PROGRESS&priority=&categoryId=&buildingId=&assigneeId=
- *                  &assetId=&overdue=true&search=          → list                      (work-orders.view)
+ *                  &assetId=&overdue=true&source=ppm|manual&ppmPlanId=&search=
+ *                                                          → list                      (work-orders.view)
  *          GET    /work-orders/form-options               → lists for the form        (work-orders.view)
  *          GET    /work-orders/:id                        → one + activity            (work-orders.view)
  *          POST   /work-orders                            → create                    (work-orders.create)
@@ -11,7 +12,12 @@
  *          POST   /work-orders/:id/status                 → status change             (work-orders.edit;
  *                                                            CLOSED also needs work-orders.approve → service)
  *          POST   /work-orders/:id/comments               → comment                   (work-orders.view)
- *          DELETE /work-orders/:id                        → delete (OPEN / CANCELLED)  (work-orders.delete)
+ *          PATCH  /work-orders/:id/tasks/:taskId          → tick / untick checklist   (work-orders.edit)
+ *          GET    /work-orders/:id/parts-options          → parts in stock to issue   (work-orders.edit)
+ *          POST   /work-orders/:id/parts                  → issue a part (ISSUE)      (work-orders.edit)
+ *          POST   /work-orders/:id/parts/:lineId/return   → return a part (RETURN)    (work-orders.edit)
+ *          DELETE /work-orders/:id                        → delete (OPEN / CANCELLED, no parts history) (work-orders.delete)
+ *          (?vendorId= filters the list by vendor)
  */
 import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
 import type { JwtPayload } from "../../auth/auth.types.js";
@@ -19,13 +25,16 @@ import { CurrentUser } from "../../auth/current-user.decorator.js";
 import { RequirePermission } from "../../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
+import { issuePartSchema, returnPartSchema, type IssuePartDto, type ReturnPartDto } from "../parts/part.schema.js";
 import {
     commentSchema,
     statusChangeSchema,
+    taskToggleSchema,
     workOrderFilterSchema,
     workOrderSchema,
     type CommentDto,
     type StatusChangeDto,
+    type TaskToggleDto,
     type WorkOrderDto,
     type WorkOrderFilterDto,
 } from "./work-order.schema.js";
@@ -97,6 +106,52 @@ export class WorkOrdersController {
         @Body(new ZodValidationPipe(commentSchema)) dto: CommentDto,
     ) {
         return this.workOrders.addComment(companyCode, user.sub, id, dto);
+    }
+
+    // Checklist item (copied from a PPM plan); finished work orders → 409
+    @RequirePermission("work-orders.edit")
+    @Patch(":id/tasks/:taskId")
+    setTask(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Param("taskId", ParseUUIDPipe) taskId: string,
+        @Body(new ZodValidationPipe(taskToggleSchema)) dto: TaskToggleDto,
+    ) {
+        return this.workOrders.setTask(companyCode, user.sub, id, taskId, dto.done);
+    }
+
+    // ---------- Parts used (technicians: their own work orders, by the data scope) ----------
+
+    @RequirePermission("work-orders.edit")
+    @Get(":id/parts-options")
+    partsOptions(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string) {
+        return this.workOrders.partsOptions(companyCode, user.sub, id);
+    }
+
+    // Not enough stock → 409; finished work order → 409
+    @RequirePermission("work-orders.edit")
+    @Post(":id/parts")
+    issuePart(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Body(new ZodValidationPipe(issuePartSchema)) dto: IssuePartDto,
+    ) {
+        return this.workOrders.issuePart(companyCode, user.sub, id, dto);
+    }
+
+    @RequirePermission("work-orders.edit")
+    @HttpCode(200)
+    @Post(":id/parts/:lineId/return")
+    returnPart(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Param("lineId", ParseUUIDPipe) lineId: string,
+        @Body(new ZodValidationPipe(returnPartSchema)) dto: ReturnPartDto,
+    ) {
+        return this.workOrders.returnPart(companyCode, user.sub, id, lineId, dto);
     }
 
     @RequirePermission("work-orders.delete")

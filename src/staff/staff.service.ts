@@ -107,6 +107,12 @@ export class StaffService {
         if (workOrders > 0) {
             throw new ConflictException(`${staff.name} has ${workOrders} work order(s) — deactivate instead of deleting`);
         }
+        // Named on PPM plans (Maintenance table, read only — no module code imported)
+        const plans = await this.prisma.ppmPlan.findMany({ where: { assignees: { some: { id } } }, select: { planNumber: true }, orderBy: { planNumber: "asc" } });
+        if (plans.length > 0) {
+            const list = plans.slice(0, 3).map((p) => p.planNumber).join(", ") + (plans.length > 3 ? "…" : "");
+            throw new ConflictException(`${staff.name} is assigned to ${plans.length} PPM plan(s) (${list}) — remove them from the plans or deactivate instead`);
+        }
         await this.prisma.$transaction(async (tx) => {
             if (staff.userId) await this.portal.lock(tx, staff.userId); // the login stays, inactive
             await tx.staff.delete({ where: { id } });

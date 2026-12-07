@@ -4,7 +4,7 @@
  *          Also holds the shared unit rules used by other services
  *          (LevelsService, BuildingsService, ResidentsService):
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
- *          assertPlace, assertNoAssets and assertNoWorkOrders (Maintenance module tables, read only).
+ *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans and assertNoStores (Maintenance module tables, read only).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
@@ -80,6 +80,8 @@ export class UnitsService {
         await this.assertNoResidents({ id: unit.id });
         await this.assertNoAssets({ unitId: unit.id });
         await this.assertNoWorkOrders({ unitId: unit.id });
+        await this.assertNoPpmPlans({ unitId: unit.id });
+        await this.assertNoStores({ unitId: unit.id });
         await this.prisma.unit.delete({ where: { id } });
         return { ok: true };
     }
@@ -184,6 +186,28 @@ export class UnitsService {
             throw new ConflictException(
                 `${orders.length} ${label} linked here (${listNumbers(orders.map((o) => o.woNumber), 3)}) — delete or move them first`,
             );
+        }
+    }
+
+    // Places with PPM plans can't be deleted (PpmPlan → Building / Level / Unit is NoAction).
+    // Message: "2 PPM plans are linked here (PPM-0001, PPM-0004) — delete or move them first"
+    async assertNoPpmPlans(where: Prisma.PpmPlanWhereInput) {
+        const plans = await this.prisma.ppmPlan.findMany({ where, select: { planNumber: true }, orderBy: { planNumber: "asc" } });
+        if (plans.length > 0) {
+            const label = plans.length === 1 ? "PPM plan is" : "PPM plans are";
+            throw new ConflictException(
+                `${plans.length} ${label} linked here (${listNumbers(plans.map((p) => p.planNumber), 3)}) — delete or move them first`,
+            );
+        }
+    }
+
+    // Places holding a parts store can't be deleted (Store → Building / Level / Unit is NoAction).
+    // Message: "1 store is here (Main Store) — move or delete it first"
+    async assertNoStores(where: Prisma.StoreWhereInput) {
+        const stores = await this.prisma.store.findMany({ where, select: { name: true }, orderBy: { name: "asc" } });
+        if (stores.length > 0) {
+            const label = stores.length === 1 ? "store is" : "stores are";
+            throw new ConflictException(`${stores.length} ${label} here (${listNumbers(stores.map((s) => s.name), 3)}) — move or delete ${stores.length === 1 ? "it" : "them"} first`);
         }
     }
 

@@ -4,7 +4,10 @@
  *          the IMS company, its 4 default roles (src/roles/default-roles.ts), buildings, levels
  *          and units, residents, staff (2 technicians with a portal login), categories (asset, part,
  *          work order, PM), assets, ~25 work orders with their activity timeline, one resident with a
- *          portal login (Requester role) and 11 work requests in every status (2 converted to work orders).
+ *          portal login (Requester role), 11 work requests in every status (2 converted to work orders) and
+ *          8 PPM plans (2 paused) with their generated work orders (on time, late, overdue, "previous still open"),
+ *          6 vendors (1 inactive), 2 stores, 32 parts (some low / out of stock) with receipts, a transfer, a count
+ *          correction, parts issued on 10 work orders (one cancelled → returned) and 4 work orders done by vendors.
  *          Stops at once if a default role uses a permission missing from src/auth/permission-list.ts.
  *          Safe to run again: it deletes IMS first, then recreates it.
  *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
@@ -22,10 +25,13 @@ import {
     type RecordStatus,
     type ResidentType,
     type WorkOrderPriority,
+    type PartUnit,
     type WorkOrderStatus,
 } from "../src/generated/prisma/client.js";
 import { hash } from "bcryptjs";
 import { createDefaultRoles, unknownDefaultPermissions } from "../src/roles/default-roles.js";
+import { addDays, indexOnOrAfter, isoDate, occurrence, type FrequencyUnit } from "../src/maintenance/ppm/ppm-schedule.js";
+import { applyMove, UNIT_LABEL, type StockLevels, type StockMove } from "../src/maintenance/parts/stock-math.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -89,10 +95,15 @@ async function main() {
         throw new Error(`Default roles use permissions missing from src/auth/permission-list.ts: ${unknown.join(", ")}`);
     }
 
-    // Remove old IMS data. Work requests, work orders, assets and residents first (their links are NoAction),
-    // then the company (cascade deletes buildings, levels, units, roles, users, staff, categories)
+    // Remove old IMS data. Stock movements, work requests, work orders, assets and residents first (their links are NoAction),
+    // then the company (cascade deletes buildings, levels, units, roles, users, staff, categories, parts, stores, vendors)
+    await prisma.partMovement.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.workRequest.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.workOrder.deleteMany({ where: { company: { code: "TNT-0001" } } });
+    await prisma.ppmPlan.deleteMany({ where: { company: { code: "TNT-0001" } } });
+    await prisma.part.deleteMany({ where: { company: { code: "TNT-0001" } } });
+    await prisma.store.deleteMany({ where: { company: { code: "TNT-0001" } } });
+    await prisma.vendor.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.asset.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.resident.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.company.deleteMany({ where: { code: "TNT-0001" } });
@@ -192,12 +203,15 @@ async function main() {
     const workOrderCount = await seedWorkOrders(company.id);
     const resident = await seedResidentLogin(company.id);
     const requestCount = await seedWorkRequests(company.id, resident);
+    const ppm = await seedPpm(company.id);
+    const stock = await seedParts(company.id);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
             `${residentCount} residents, ${occupiedCount} occupied units, ` +
             `${staffCount} staff (${logins} with portal login), ${CATEGORIES.length + OTHER_CATEGORIES.length} categories, ` +
-            `${assetCount} assets, ${workOrderCount + 2} work orders, ${requestCount} work requests`,
+            `${assetCount} assets, ${workOrderCount + 2 + ppm.workOrders} work orders, ${requestCount} work requests, ` +
+            `${ppm.plans} PPM plans, ${stock.vendors} vendors, ${stock.stores} stores, ${stock.parts} parts (${stock.issued} issued on work orders)`,
     );
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 }
@@ -373,7 +387,12 @@ const ASSETS: AssetSeed[] = [
 
 // Default categories for the other 3 types (TimeTec-like lists)
 const OTHER_CATEGORIES: { type: CategoryType; code: string; name: string; color: string }[] = [
-    // Parts (spare parts module later)
+    // Parts (Step 24): trade groups first, then the general ones
+    { type: "PART", code: "HVACP", name: "HVAC Parts", color: "teal" },
+    { type: "PART", code: "ELECP", name: "Electrical Parts", color: "warning" },
+    { type: "PART", code: "PLMBP", name: "Plumbing Parts", color: "primary" },
+    { type: "PART", code: "FIREP", name: "Fire & Safety Parts", color: "danger" },
+    { type: "PART", code: "MECHP", name: "Mechanical Parts", color: "indigo" },
     { type: "PART", code: "ACC", name: "Accessories", color: "teal" },
     { type: "PART", code: "COMP", name: "Components", color: "indigo" },
     { type: "PART", code: "CONS", name: "Consumables", color: "warning" },
@@ -780,6 +799,538 @@ async function seedWorkRequests(companyId: string, resident: ResidentLogin) {
         });
     }
     return WORK_REQUESTS.length;
+}
+
+// ---------- Preventive maintenance (PPM) plans (Maintenance module) ----------
+
+// What happened to each generated work order (oldest first): finished on time / late, still open, in progress, cancelled
+type PpmOutcome = "done" | "late" | "open" | "progress" | "cancelled";
+
+type PpmSeed = {
+    title: string;
+    pm: string; // PM category code
+    wo: string; // WORK_ORDER category code
+    priority: WorkOrderPriority;
+    building: number; // index into BUILDINGS
+    assets?: string[]; // asset names in that building
+    unit?: string;
+    level?: string;
+    single?: boolean; // workOrderMode SINGLE (default PER_ASSET)
+    staff?: number[]; // index into STAFF (assignmentMode STAFF)…
+    skill?: string; // …or a skill (least-busy staff with it)
+    unit_: FrequencyUnit;
+    every: number;
+    start: number; // start date, days from today
+    end?: number;
+    lead: number;
+    paused?: number; // paused this many days ago
+    minutes: number;
+    tasks: string[];
+    history: PpmOutcome[]; // the latest generated due dates (≤ today + lead)
+};
+
+const PPM_PLANS: PpmSeed[] = [
+    {
+        title: "Monthly chiller service", pm: "PSERV", wo: "SERV", priority: "HIGH", building: 0, assets: ["Rooftop Chiller"], staff: [0],
+        unit_: "MONTH", every: 1, start: -95, lead: 5, minutes: 180,
+        tasks: ["Check refrigerant pressure", "Clean condenser coils", "Inspect belts and bearings", "Record supply / return temperatures"],
+        history: ["done", "late", "done", "open"],
+    },
+    {
+        title: "Quarterly fire safety inspection", pm: "PINSP", wo: "INSP", priority: "MEDIUM", building: 1, level: "G", staff: [4],
+        unit_: "MONTH", every: 3, start: -200, lead: 7, minutes: 120,
+        tasks: ["Check every extinguisher's pressure gauge and seal", "Test emergency lighting", "Check fire exits are clear", "Update the inspection tags"],
+        history: ["done", "late", "done"],
+    },
+    {
+        title: "Elevator monthly maintenance", pm: "SCHED", wo: "MAINT", priority: "HIGH", building: 1, assets: ["Passenger Elevator 1", "Passenger Elevator 2"], skill: "Elevator",
+        unit_: "MONTH", every: 1, start: -40, lead: 3, minutes: 90,
+        tasks: ["Lubricate guide rails", "Test door sensors and safety edges", "Check the emergency phone", "Inspect ropes and sheaves"],
+        history: ["done", "progress"],
+    },
+    {
+        title: "Generator load test", pm: "PINSP", wo: "TEST", priority: "MEDIUM", building: 0, assets: ["Standby Generator"], staff: [1, 0],
+        unit_: "WEEK", every: 2, start: -50, lead: 2, minutes: 60,
+        tasks: ["Run on load for 30 minutes", "Check fuel, oil and coolant levels", "Record voltage and frequency"],
+        history: ["done", "done", "open", "open"],
+    },
+    {
+        title: "Water tank cleaning", pm: "PSERV", wo: "CLEAN", priority: "MEDIUM", building: 2, level: "G", unit: "A-G03", skill: "Plumbing",
+        unit_: "MONTH", every: 6, start: -170, lead: 14, minutes: 240,
+        tasks: ["Drain and scrub the tank", "Disinfect (chlorine)", "Take a water sample for the lab"],
+        history: ["done", "open"],
+    },
+    {
+        title: "Lobby deep clean", pm: "ROUT", wo: "CLEAN", priority: "LOW", building: 0, level: "G", unit: "A-G01", staff: [7, 8],
+        unit_: "WEEK", every: 1, start: -30, lead: 1, paused: 10, minutes: 120,
+        tasks: ["Machine-scrub the floor", "Clean the glass doors", "Polish the reception desk"],
+        history: ["done", "done", "late"],
+    },
+    {
+        title: "Pump room annual inspection", pm: "PINSP", wo: "INSP", priority: "MEDIUM", building: 3, assets: ["Domestic Water Booster Pump", "Sump Pump"], single: true, staff: [2],
+        unit_: "YEAR", every: 1, start: 20, lead: 30, minutes: 150,
+        tasks: ["Check pump pressure and vibration", "Inspect valves and seals", "Test the float switches"],
+        history: ["open"],
+    },
+    {
+        title: "Roof drain check", pm: "ROUT", wo: "INSP", priority: "LOW", building: 3, level: "R", staff: [6],
+        unit_: "DAY", every: 45, start: -100, end: 60, lead: 3, paused: 5, minutes: 45,
+        tasks: ["Clear leaves and debris", "Check the drain grates"],
+        history: ["done", "cancelled"],
+    },
+];
+
+// PPM plans + their generated work orders, built with the same due-date maths as the API (ppm-schedule.ts)
+async function seedPpm(companyId: string) {
+    const HOUR = 3_600_000;
+    const today = fromToday(0);
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const categories = await prisma.category.findMany({ where: { companyId, type: { in: ["PM", "WORK_ORDER"] } }, select: { id: true, type: true, code: true } });
+    const staff = await prisma.staff.findMany({
+        where: { companyId },
+        orderBy: { employeeId: "asc" },
+        select: { id: true, name: true, skills: true, status: true, buildings: { select: { id: true } }, user: { select: { id: true, name: true } } },
+    });
+    const buildings = await prisma.building.findMany({
+        where: { companyId },
+        orderBy: { code: "asc" },
+        select: {
+            id: true,
+            levels: { select: { id: true, code: true } },
+            units: { select: { id: true, number: true, levelId: true } },
+            assets: { orderBy: { assetCode: "asc" }, select: { id: true, name: true, assetCode: true, levelId: true, unitId: true, status: true } },
+        },
+    });
+    const used = await prisma.workOrder.findMany({ where: { companyId }, select: { woNumber: true } });
+    let woCounter = Math.max(0, ...used.map((w) => Number(w.woNumber.slice(3))));
+    const busyAssets = new Set<string>();
+    let workOrderCount = 0;
+
+    for (const [i, p] of PPM_PLANS.entries()) {
+        const b = buildings[p.building];
+        const assets = (p.assets ?? []).map((name) => b.assets.find((a) => a.name === name)).filter((a) => !!a);
+        const unit = p.unit ? b.units.find((u) => u.number === p.unit) : undefined;
+        const levelId = unit?.levelId ?? (p.level ? b.levels.find((l) => l.code === p.level)?.id : undefined) ?? null;
+        const named = (p.staff ?? []).map((n) => staff[n]);
+        // Skill plans: the first ACTIVE staff with the skill in the building (the API picks the least busy)
+        const bySkill = p.skill ? staff.find((s) => s.status === "ACTIVE" && s.skills.includes(p.skill!) && s.buildings.some((x) => x.id === b.id)) : undefined;
+        const assignees = p.skill ? (bySkill ? [bySkill] : []) : named;
+        const worker = assignees[0]?.user ?? admin;
+
+        // Due dates already generated: the latest ones up to today + lead (or the pause day)
+        const schedule = { frequencyUnit: p.unit_, interval: p.every, startDate: fromToday(p.start) };
+        const limit = addDays(p.paused ? fromToday(-p.paused) : today, p.lead);
+        const all: Date[] = [];
+        for (let k = 0; occurrence(schedule, k) <= limit && (p.end === undefined || occurrence(schedule, k) <= fromToday(p.end)); k++) all.push(occurrence(schedule, k));
+        const dues = all.slice(-p.history.length);
+        const lastDue = dues[dues.length - 1];
+        const nextDueDate = lastDue ? occurrence(schedule, indexOnOrAfter(schedule, addDays(lastDue, 1))) : schedule.startDate;
+
+        const plan = await prisma.ppmPlan.create({
+            data: {
+                companyId,
+                planNumber: `PPM-${String(i + 1).padStart(4, "0")}`,
+                title: p.title,
+                description: `${p.title} — planned maintenance (${p.tasks.length} checks).`,
+                categoryId: categories.find((c) => c.type === "PM" && c.code === p.pm)!.id,
+                workOrderCategoryId: categories.find((c) => c.type === "WORK_ORDER" && c.code === p.wo)?.id ?? null,
+                priority: p.priority,
+                buildingId: b.id,
+                levelId,
+                unitId: unit?.id ?? null,
+                assignmentMode: p.skill ? "SKILL" : "STAFF",
+                skill: p.skill ?? null,
+                estimatedMinutes: p.minutes,
+                workOrderMode: p.single ? "SINGLE" : "PER_ASSET",
+                frequencyUnit: p.unit_,
+                interval: p.every,
+                startDate: schedule.startDate,
+                endDate: p.end === undefined ? null : fromToday(p.end),
+                leadDays: p.lead,
+                nextDueDate,
+                status: p.paused ? "PAUSED" : "ACTIVE",
+                pausedAt: p.paused ? new Date(fromToday(-p.paused).getTime() + 9 * HOUR) : null,
+                pausedById: p.paused ? admin.id : null,
+                lastRunAt: lastDue ? new Date(addDays(lastDue, -p.lead).getTime() + 6 * HOUR) : null,
+                createdById: admin.id,
+                createdAt: new Date(addDays(schedule.startDate, -p.lead - 3).getTime() + 8 * HOUR),
+                assets: { connect: assets.map((a) => ({ id: a.id })) },
+                assignees: { connect: named.map((s) => ({ id: s.id })) },
+                tasks: { create: p.tasks.map((title, sortOrder) => ({ title, sortOrder })) },
+            },
+        });
+
+        // Work orders: per asset (PER_ASSET), one for all (SINGLE) or one for the place.
+        // Out-of-service / disposed assets are skipped (same rule as the generator).
+        const serviceable = assets.filter((a) => a.status === "ACTIVE" || a.status === "UNDER_MAINTENANCE");
+        const targets: { assetId: string | null; ppmAssetIds: string[]; title: string }[] =
+            assets.length === 0
+                ? [{ assetId: null, ppmAssetIds: [], title: p.title }]
+                : p.single
+                  ? serviceable.length === 1
+                      ? [{ assetId: serviceable[0].id, ppmAssetIds: [], title: p.title }]
+                      : serviceable.length > 1
+                        ? [{ assetId: null, ppmAssetIds: serviceable.map((a) => a.id), title: p.title }]
+                        : []
+                  : serviceable.map((a) => ({ assetId: a.id, ppmAssetIds: [], title: `${p.title} — ${a.assetCode}` }));
+        const openByKey = new Map<string, string>(); // still-open work order per asset ("-" = the plan) → "previous still open"
+
+        for (const [d, due] of dues.entries()) {
+            const outcome = p.history[d];
+            for (const t of targets) {
+                const woNumber = `WO-${String(++woCounter).padStart(6, "0")}`;
+                const created = new Date(addDays(due, -p.lead).getTime() + 6 * HOUR);
+                const started = new Date(due.getTime() + 8 * HOUR);
+                const finished = new Date(addDays(due, outcome === "late" ? 3 : 0).getTime() + 13 * HOUR);
+                const status: WorkOrderStatus =
+                    outcome === "open" ? "OPEN" : outcome === "progress" ? "IN_PROGRESS" : outcome === "cancelled" ? "CANCELLED" : d % 2 === 0 ? "CLOSED" : "COMPLETED";
+                const isDone = status === "COMPLETED" || status === "CLOSED";
+                const key = t.assetId ?? "-";
+                const previousOpen = openByKey.get(key) ?? null;
+
+                // Timeline: System creates it, the worker does it
+                const activity: Prisma.WorkOrderActivityCreateWithoutWorkOrderInput[] = [];
+                const add = (type: Prisma.WorkOrderActivityCreateWithoutWorkOrderInput["type"], message: string, at: Date, by: { id: string; name: string } | null) =>
+                    activity.push({ type, message, createdAt: at, actorName: by?.name ?? "System", ...(by ? { user: { connect: { id: by.id } } } : {}) });
+                add("CREATED", `Created ${woNumber} from PPM plan ${plan.planNumber} (due ${isoDate(due)})`, created, null);
+                if (assignees.length) add("ASSIGNED", `Assigned to ${assignees.map((s) => s.name).join(", ")}`, created, null);
+                if (previousOpen) add("UPDATED", `Previous PPM work order ${previousOpen} is still open`, created, null);
+                if (status === "CANCELLED") add("STATUS_CHANGED", "Open → Cancelled: Done together with a repair visit", started, admin);
+                if (status === "IN_PROGRESS" || isDone) add("STATUS_CHANGED", "Open → In Progress", started, worker);
+                if (isDone) add("STATUS_CHANGED", "In Progress → Completed: All checks done", finished, worker);
+                if (status === "CLOSED") add("STATUS_CHANGED", "Completed → Closed", new Date(finished.getTime() + 2 * HOUR), admin);
+
+                // Checklist: all ticked when finished, the first half while in progress
+                const ticked = isDone ? p.tasks.length : status === "IN_PROGRESS" ? Math.floor(p.tasks.length / 2) : 0;
+
+                await prisma.workOrder.create({
+                    data: {
+                        companyId,
+                        woNumber,
+                        title: t.title,
+                        description: t.ppmAssetIds.length > 1 ? `Assets: ${serviceable.map((a) => `${a.assetCode} ${a.name}`).join(", ")}` : null,
+                        categoryId: categories.find((c) => c.type === "WORK_ORDER" && c.code === p.wo)?.id ?? null,
+                        priority: p.priority,
+                        status,
+                        buildingId: b.id,
+                        levelId: t.assetId ? (assets.find((a) => a.id === t.assetId)?.levelId ?? levelId) : levelId,
+                        unitId: t.assetId ? (assets.find((a) => a.id === t.assetId)?.unitId ?? null) : (unit?.id ?? null),
+                        assetId: t.assetId,
+                        dueDate: due,
+                        estimatedMinutes: p.minutes,
+                        ppmPlanId: plan.id,
+                        ppmKey: `${plan.id}:${isoDate(due)}:${key}`,
+                        ppmPreviousOpen: !!previousOpen,
+                        createdAt: created,
+                        startedAt: status === "IN_PROGRESS" || isDone ? started : null,
+                        completedAt: isDone ? finished : null,
+                        completionNotes: isDone ? "All checks done" : null,
+                        closedAt: status === "CLOSED" ? new Date(finished.getTime() + 2 * HOUR) : null,
+                        closedById: status === "CLOSED" ? admin.id : null,
+                        ppmAssets: { connect: t.ppmAssetIds.map((id) => ({ id })) },
+                        assignees: { connect: assignees.map((s) => ({ id: s.id })) },
+                        tasks: {
+                            create: p.tasks.map((title, sortOrder) => ({
+                                title,
+                                sortOrder,
+                                done: sortOrder < ticked,
+                                doneAt: sortOrder < ticked ? new Date(started.getTime() + (sortOrder + 1) * 0.5 * HOUR) : null,
+                                doneById: sortOrder < ticked ? worker.id : null,
+                                doneByName: sortOrder < ticked ? worker.name : null,
+                            })),
+                        },
+                        activity: { create: activity },
+                    },
+                });
+                workOrderCount++;
+
+                if (status === "OPEN" || status === "IN_PROGRESS") openByKey.set(key, woNumber);
+                else openByKey.delete(key);
+                // Same rule as AssetsService.refreshStatus
+                if (status === "IN_PROGRESS") [t.assetId, ...t.ppmAssetIds].forEach((a) => a && busyAssets.add(a));
+            }
+        }
+    }
+
+    await prisma.asset.updateMany({ where: { id: { in: [...busyAssets] }, status: "ACTIVE" }, data: { status: "UNDER_MAINTENANCE" } });
+    return { plans: PPM_PLANS.length, workOrders: workOrderCount };
+}
+
+// ---------- Vendors, stores and spare parts (Maintenance module) ----------
+
+// 6 vendors: contractors that can take work orders and suppliers of parts. Services = WORK_ORDER category codes.
+// The last one is INACTIVE (old receipts stay on its history).
+const VENDORS: { name: string; contact: string; phone: string; email: string; cr: string; services: string[]; address: string; inactive?: boolean }[] = [
+    { name: "Gulf Breeze HVAC Contracting", contact: "Faisal Al-Ansari", phone: "+974 44412001", email: "service@gulfbreeze-hvac.qa", cr: "112233", services: ["SERV", "REP", "TRBL"], address: "Street 24, Industrial Area, Doha" },
+    { name: "Doha Power & Lighting W.L.L.", contact: "Arun Menon", phone: "+974 44412002", email: "sales@dohapower.qa", cr: "145678", services: ["INST", "REP", "INSP"], address: "Salwa Road, Doha" },
+    { name: "Pearl Plumbing Solutions", contact: "Tariq Mahmoud", phone: "+974 44412003", email: "jobs@pearlplumbing.qa", cr: "156789/1", services: ["REP", "MAINT"], address: "Al Sadd, Doha" },
+    { name: "SafeGuard Fire Systems", contact: "Nasser Al-Kaabi", phone: "+974 44412004", email: "info@safeguardfire.qa", cr: "167890", services: ["INSP", "TEST", "MAINT"], address: "Barwa Commercial Avenue, Doha" },
+    { name: "Liftline Elevator Services", contact: "Marco Rossi", phone: "+974 44412005", email: "support@liftline.qa", cr: "178901", services: ["SERV", "TEST", "REP"], address: "Lusail Marina, Lusail" },
+    { name: "Old Town Electricals", contact: "Hassan Ibrahim", phone: "+974 44412006", email: "oldtown@electricals.qa", cr: "101010", services: ["REP"], address: "Souq Waqif area, Doha", inactive: true },
+];
+
+// Where the parts are kept: Main Store in Pearl Tower B1, Workshop Store in the West Bay Plaza plant room
+const STORES = [
+    { name: "Main Store", building: 0, level: "B1", notes: "Central store — receipts arrive here" },
+    { name: "Workshop Store", building: 1, level: "G", unit: "A-G03", notes: "Small stock next to the plant room" },
+];
+
+// One part. main / shop = quantity received into Main Store / Workshop Store; vendor = index into VENDORS;
+// fits = asset names (compatible assets in every building that has them).
+type PartSeed = {
+    name: string;
+    cat: string; // PART category code
+    unit: PartUnit;
+    cost: number; // QAR
+    min: number; // reorder level
+    vendor?: number;
+    brand?: string;
+    pn?: string; // manufacturer part number
+    fits?: string[];
+    main?: number;
+    shop?: number;
+    inactive?: boolean;
+};
+
+const PARTS: PartSeed[] = [
+    // HVAC
+    { name: "AC filter 24×24 pleated", cat: "HVACP", unit: "PCS", cost: 35, min: 20, vendor: 0, brand: "Camfil", pn: "30-30-24", fits: ["Split AC Unit"], main: 48 },
+    { name: "AC run capacitor 45/5 µF", cat: "HVACP", unit: "PCS", cost: 55, min: 5, vendor: 0, fits: ["Split AC Unit"], main: 4 },
+    { name: "Refrigerant R-410A", cat: "HVACP", unit: "KG", cost: 85, min: 10, vendor: 0, brand: "Chemours", fits: ["Split AC Unit"], main: 22.6 },
+    { name: "Refrigerant R-134a", cat: "HVACP", unit: "KG", cost: 70, min: 20, vendor: 0, brand: "Chemours", fits: ["Rooftop Chiller", "Chiller"], main: 13.6 },
+    { name: "Chiller oil filter", cat: "HVACP", unit: "PCS", cost: 420, min: 2, vendor: 0, brand: "Carrier", pn: "KH11MG", fits: ["Rooftop Chiller", "Chiller"], main: 2 },
+    { name: "Fan belt A-42", cat: "HVACP", unit: "PCS", cost: 28, min: 6, vendor: 0, brand: "Gates", pn: "A42", main: 10, shop: 5 },
+    { name: "Condenser fan motor 1/3 HP", cat: "HVACP", unit: "PCS", cost: 650, min: 1, vendor: 0, fits: ["Split AC Unit"] },
+    // Electrical
+    { name: "LED tube 18W T8", cat: "ELECP", unit: "PCS", cost: 22, min: 30, vendor: 1, brand: "Philips", main: 120 },
+    { name: "LED panel 60×60 40W", cat: "ELECP", unit: "PCS", cost: 95, min: 10, vendor: 1, brand: "Philips", main: 8 },
+    { name: "MCB 32A single pole", cat: "ELECP", unit: "PCS", cost: 38, min: 10, vendor: 1, brand: "Schneider", pn: "A9F74132", fits: ["Main LV Distribution Board"], main: 25 },
+    { name: "HRC fuse 63A", cat: "ELECP", unit: "PCS", cost: 18, min: 12, vendor: 5, main: 6 },
+    { name: "Contactor 25A", cat: "ELECP", unit: "PCS", cost: 145, min: 3, vendor: 1, brand: "Schneider", pn: "LC1D25", fits: ["Main LV Distribution Board"], main: 2 },
+    { name: "Cable 2.5 mm² (red)", cat: "ELECP", unit: "METER", cost: 3.5, min: 100, vendor: 1, main: 500, shop: 100 },
+    { name: "Fluorescent tube 36W (old type)", cat: "ELECP", unit: "PCS", cost: 15, min: 0, vendor: 5, main: 4, inactive: true },
+    // Fire & safety
+    { name: "Fire panel battery 12V 7Ah", cat: "FIREP", unit: "PCS", cost: 75, min: 4, vendor: 3, brand: "Yuasa", pn: "NP7-12", fits: ["Fire Alarm Control Panel"], main: 6 },
+    { name: "Smoke detector head", cat: "FIREP", unit: "PCS", cost: 120, min: 10, vendor: 3, brand: "Notifier", fits: ["Fire Alarm Control Panel"], main: 24 },
+    { name: "Sprinkler head 68 °C", cat: "FIREP", unit: "PCS", cost: 45, min: 12, vendor: 3 },
+    { name: "Emergency light battery 6V", cat: "FIREP", unit: "PCS", cost: 60, min: 10, vendor: 3, main: 30 },
+    { name: "CO2 extinguisher refill 5 kg", cat: "FIREP", unit: "SET", cost: 90, min: 5, vendor: 3, main: 12 },
+    // Plumbing
+    { name: "Ball valve 1\" brass", cat: "PLMBP", unit: "PCS", cost: 65, min: 6, vendor: 2, main: 15 },
+    { name: "Gate valve 2\"", cat: "PLMBP", unit: "PCS", cost: 180, min: 2, vendor: 2, main: 3 },
+    { name: "Float switch", cat: "PLMBP", unit: "PCS", cost: 85, min: 2, vendor: 2, fits: ["Sump Pump"], main: 3 },
+    { name: "Pump mechanical seal 25 mm", cat: "PLMBP", unit: "PCS", cost: 240, min: 2, vendor: 2, brand: "Grundfos", fits: ["Domestic Water Booster Pump", "Sump Pump"], main: 2 },
+    { name: "PTFE thread tape", cat: "PLMBP", unit: "PCS", cost: 4.5, min: 50, vendor: 2, main: 200, shop: 40 },
+    { name: "Drain cleaner", cat: "PLMBP", unit: "LITER", cost: 32, min: 10, vendor: 2, main: 20 },
+    // Mechanical (elevators, generator, gym)
+    { name: "Elevator door light curtain", cat: "MECHP", unit: "PCS", cost: 1850, min: 1, vendor: 4, brand: "Cedes", fits: ["Passenger Elevator 1", "Passenger Elevator 2"], main: 2 },
+    { name: "Elevator guide shoe inserts", cat: "MECHP", unit: "SET", cost: 210, min: 2, vendor: 4, fits: ["Passenger Elevator 1", "Passenger Elevator 2"], main: 4 },
+    { name: "Treadmill drive belt", cat: "MECHP", unit: "PCS", cost: 380, min: 1, brand: "Technogym", fits: ["Gym Treadmill"] },
+    { name: "Generator oil filter", cat: "MECHP", unit: "PCS", cost: 140, min: 4, vendor: 1, brand: "Caterpillar", pn: "1R-0739", fits: ["Standby Generator"], main: 6 },
+    { name: "Engine oil 15W-40", cat: "MECHP", unit: "LITER", cost: 24, min: 40, vendor: 1, brand: "Shell Rimula", fits: ["Standby Generator"], main: 60 },
+    // Consumables
+    { name: "Cleaning detergent", cat: "CONS", unit: "LITER", cost: 12, min: 20, shop: 15 },
+    { name: "Cable ties (box of 100)", cat: "CONS", unit: "BOX", cost: 25, min: 5, vendor: 1, shop: 8 },
+];
+
+// Parts used on existing work orders: [WO number, part name, quantity] (issued from Main Store).
+// WO-000011 is CANCELLED → its float switch was returned automatically (like the API).
+const ISSUES: [string, string, number][] = [
+    ["WO-000001", "AC run capacitor 45/5 µF", 1],
+    ["WO-000001", "Refrigerant R-410A", 1.5],
+    ["WO-000002", "Refrigerant R-134a", 4.5],
+    ["WO-000002", "Chiller oil filter", 1],
+    ["WO-000005", "Elevator door light curtain", 1],
+    ["WO-000007", "LED tube 18W T8", 12],
+    ["WO-000008", "AC filter 24×24 pleated", 8],
+    ["WO-000011", "Float switch", 1],
+    ["WO-000013", "Contactor 25A", 2],
+    ["WO-000020", "Fire panel battery 12V 7Ah", 2],
+    ["WO-000021", "Drain cleaner", 5],
+];
+
+// Work orders done by a vendor (external contractor): [WO number, vendor index]
+const VENDOR_WORK_ORDERS: [string, number][] = [
+    ["WO-000005", 4],
+    ["WO-000010", 1],
+    ["WO-000018", 0],
+    ["WO-000019", 4],
+];
+
+async function seedParts(companyId: string) {
+    const HOUR = 3_600_000;
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const categories = await prisma.category.findMany({ where: { companyId, type: { in: ["PART", "WORK_ORDER"] } }, select: { id: true, type: true, code: true } });
+    const categoryId = (type: CategoryType, code: string) => categories.find((c) => c.type === type && c.code === code)!.id;
+
+    // Vendors
+    const vendorIds: string[] = [];
+    for (const [i, v] of VENDORS.entries()) {
+        const created = await prisma.vendor.create({
+            data: {
+                companyId,
+                vendorCode: `VEN-${String(i + 1).padStart(4, "0")}`,
+                name: v.name,
+                contactPerson: v.contact,
+                phone: v.phone,
+                email: v.email,
+                crNumber: v.cr,
+                address: v.address,
+                status: v.inactive ? "INACTIVE" : "ACTIVE",
+                services: { connect: v.services.map((code) => ({ id: categoryId("WORK_ORDER", code) })) },
+            },
+        });
+        vendorIds.push(created.id);
+    }
+
+    // Stores
+    const buildings = await prisma.building.findMany({
+        where: { companyId },
+        orderBy: { code: "asc" },
+        select: { id: true, levels: { select: { id: true, code: true } }, units: { select: { id: true, number: true } } },
+    });
+    const storeIds: string[] = [];
+    for (const s of STORES) {
+        const b = buildings[s.building];
+        const created = await prisma.store.create({
+            data: {
+                companyId,
+                name: s.name,
+                notes: s.notes,
+                buildingId: b.id,
+                levelId: b.levels.find((l) => l.code === s.level)?.id ?? null,
+                unitId: s.unit ? (b.units.find((u) => u.number === s.unit)?.id ?? null) : null,
+            },
+        });
+        storeIds.push(created.id);
+    }
+    const [MAIN, SHOP] = storeIds;
+    const storeName = (id: string) => STORES[storeIds.indexOf(id)].name;
+
+    // Parts (compatible assets by name, in every building that has them)
+    const assets = await prisma.asset.findMany({ where: { companyId }, select: { id: true, name: true } });
+    const parts: { id: string; code: string; seed: PartSeed }[] = [];
+    for (const [i, p] of PARTS.entries()) {
+        const created = await prisma.part.create({
+            data: {
+                companyId,
+                partCode: `PRT-${String(i + 1).padStart(5, "0")}`,
+                name: p.name,
+                categoryId: categoryId("PART", p.cat),
+                partNumber: p.pn ?? null,
+                brand: p.brand ?? null,
+                unit: p.unit,
+                unitCost: p.cost,
+                minQuantity: p.min,
+                defaultVendorId: p.vendor === undefined ? null : vendorIds[p.vendor],
+                status: p.inactive ? "INACTIVE" : "ACTIVE",
+                compatibleAssets: { connect: assets.filter((a) => p.fits?.includes(a.name)).map((a) => ({ id: a.id })) },
+            },
+        });
+        parts.push({ id: created.id, code: created.partCode, seed: p });
+    }
+    const partByName = (name: string) => parts.find((p) => p.seed.name === name)!;
+
+    // Movements are built in date order with the same rules as the API (stock-math.ts), then saved at once
+    const levels = new Map<string, StockLevels>(); // partId → quantity per store
+    const movements: Prisma.PartMovementCreateManyInput[] = [];
+    const move = (
+        part: { id: string; seed: PartSeed },
+        m: StockMove,
+        at: Date,
+        extra: { unitCost?: number; vendorId?: string | null; workOrderId?: string; workOrderPartId?: string; reference?: string; note?: string; by?: { id: string | null; name: string } } = {},
+    ) => {
+        const before = levels.get(part.id) ?? {};
+        const after = applyMove(before, m);
+        levels.set(part.id, after);
+        const by = extra.by ?? { id: admin.id, name: admin.name };
+        movements.push({
+            companyId,
+            type: m.type,
+            partId: part.id,
+            storeId: m.storeId,
+            toStoreId: m.type === "TRANSFER" ? m.toStoreId : null,
+            quantity: m.type === "ADJUST" ? m.newQuantity - (before[m.storeId] ?? 0) : m.quantity,
+            balanceAfter: after[m.storeId] ?? 0,
+            unitCost: extra.unitCost ?? part.seed.cost,
+            vendorId: extra.vendorId ?? null,
+            workOrderId: extra.workOrderId ?? null,
+            workOrderPartId: extra.workOrderPartId ?? null,
+            reference: extra.reference ?? null,
+            note: extra.note ?? null,
+            userId: by.id,
+            actorName: by.name,
+            createdAt: at,
+        });
+    };
+
+    // Receipts 35–45 days ago (before every seeded work order), invoice numbers from the vendor
+    parts.forEach((p, i) => {
+        const vendorId = p.seed.vendor === undefined ? null : vendorIds[p.seed.vendor];
+        const at = new Date(fromToday(-45 + (i % 10)).getTime() + 9 * HOUR);
+        if (p.seed.main) move(p, { type: "RECEIVE", storeId: MAIN, quantity: p.seed.main }, at, { vendorId, reference: `INV-${2400 + i}` });
+        if (p.seed.shop) move(p, { type: "RECEIVE", storeId: SHOP, quantity: p.seed.shop }, new Date(at.getTime() + HOUR), { vendorId, reference: `INV-${2500 + i}` });
+    });
+    // A transfer and a count correction (33 days ago)
+    move(partByName("MCB 32A single pole"), { type: "TRANSFER", storeId: MAIN, toStoreId: SHOP, quantity: 5 }, new Date(fromToday(-33).getTime() + 11 * HOUR), { note: "Stock for the West Bay Plaza panels" });
+    move(partByName("Cable 2.5 mm² (red)"), { type: "ADJUST", storeId: MAIN, newQuantity: 485 }, new Date(fromToday(-32).getTime() + 15 * HOUR), { note: "Monthly count: 15 m missing (offcuts)" });
+
+    // Parts issued on existing work orders (cost frozen on the line); WO-000011 was cancelled → returned
+    const workOrders = await prisma.workOrder.findMany({
+        where: { companyId, woNumber: { in: ISSUES.map(([wo]) => wo) } },
+        select: { id: true, woNumber: true, status: true, createdAt: true, startedAt: true, assignees: { select: { name: true, user: { select: { id: true } } } } },
+    });
+    let issued = 0;
+    for (const [n, [woNumber, partName, quantity]] of ISSUES.entries()) {
+        const wo = workOrders.find((w) => w.woNumber === woNumber)!;
+        const part = partByName(partName);
+        const worker = wo.assignees[0] ? { id: wo.assignees[0].user?.id ?? null, name: wo.assignees[0].name } : { id: admin.id, name: admin.name };
+        const at = new Date((wo.startedAt ?? wo.createdAt).getTime() + (2 + n % 3) * HOUR);
+        const cancelled = wo.status === "CANCELLED";
+
+        const line = await prisma.workOrderPart.create({
+            data: {
+                companyId,
+                workOrderId: wo.id,
+                partId: part.id,
+                storeId: MAIN,
+                quantity,
+                returnedQuantity: cancelled ? quantity : 0,
+                unitCost: part.seed.cost,
+                issuedAt: at,
+                issuedById: worker.id,
+                issuedByName: worker.name,
+            },
+        });
+        const unit = UNIT_LABEL[part.seed.unit];
+        move(part, { type: "ISSUE", storeId: MAIN, quantity }, at, { workOrderId: wo.id, workOrderPartId: line.id, by: worker });
+        await prisma.workOrderActivity.create({
+            data: { workOrderId: wo.id, type: "UPDATED", message: `Issued ${quantity} ${unit} ${part.code} ${partName} from ${storeName(MAIN)}`, userId: worker.id, actorName: worker.name, createdAt: at },
+        });
+        if (cancelled) {
+            const back = new Date(at.getTime() + HOUR);
+            move(part, { type: "RETURN", storeId: MAIN, quantity }, back, { workOrderId: wo.id, workOrderPartId: line.id, note: `${woNumber} cancelled` });
+            await prisma.workOrderActivity.create({
+                data: { workOrderId: wo.id, type: "UPDATED", message: `Returned to stock (cancelled): ${quantity} ${unit} ${part.code}`, userId: admin.id, actorName: admin.name, createdAt: back },
+            });
+        }
+        issued++;
+    }
+
+    // Save the history and the final quantities
+    await prisma.partMovement.createMany({ data: movements });
+    const stock: Prisma.PartStockCreateManyInput[] = [];
+    for (const [partId, perStore] of levels) {
+        for (const [storeId, quantity] of Object.entries(perStore)) stock.push({ companyId, partId, storeId, quantity });
+    }
+    await prisma.partStock.createMany({ data: stock });
+
+    // Work orders done by vendors
+    for (const [woNumber, vendor] of VENDOR_WORK_ORDERS) {
+        await prisma.workOrder.updateMany({ where: { companyId, woNumber }, data: { vendorId: vendorIds[vendor] } });
+    }
+
+    return { vendors: VENDORS.length, stores: STORES.length, parts: PARTS.length, issued };
 }
 
 // Run, then always close the connection

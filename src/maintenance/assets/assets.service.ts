@@ -11,6 +11,8 @@
  *            after; a manual change to or from UNDER_MAINTENANCE → 400
  *          - an asset with work orders can't be deleted (409) or moved to another building while a
  *            work order is still open (409)
+ *          - PPM: an asset in any PPM plan can't be deleted or moved to another building (409); an asset in an
+ *            ACTIVE plan can't be set to Disposed (409) — pause or edit the plan first
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
@@ -81,10 +83,16 @@ export class AssetsService {
             throw new BadRequestException(AUTO_STATUS_MESSAGE);
         }
 
-        // Moving to another building would leave its open work orders in the old one
+        // Moving to another building would leave its open work orders (and its PPM plans) in the old one
         if (dto.buildingId !== current.buildingId) {
-            const open = await this.prisma.workOrder.count({ where: { assetId: id, status: { in: ["OPEN", "IN_PROGRESS", "ON_HOLD"] } } });
+            const open = await this.prisma.workOrder.count({ where: { ...onAsset(id), status: { in: ["OPEN", "IN_PROGRESS", "ON_HOLD"] } } });
             if (open > 0) throw new ConflictException(`This asset has ${open} open work order(s) — finish or cancel them before moving it to another building`);
+            await this.assertNoPlans(id, {}, "is in", "remove it from them before moving it to another building");
+        }
+
+        // Disposed while an ACTIVE PPM plan still plans work on it
+        if (dto.status === "DISPOSED" && current.status !== "DISPOSED") {
+            await this.assertNoPlans(id, { status: "ACTIVE" }, "is in", "pause or edit them before disposing of it", "active ");
         }
 
         const { companyId: _companyId, ...place } = await this.units.assertPlace(companyCode, dto);
@@ -95,9 +103,9 @@ export class AssetsService {
     // Deletes an asset
     async remove(companyCode: string, id: string) {
         await this.findInCompany(companyCode, id);
-        const orders = await this.prisma.workOrder.count({ where: { assetId: id } });
+        const orders = await this.prisma.workOrder.count({ where: onAsset(id) });
         if (orders > 0) throw new ConflictException(`This asset has ${orders} work order(s) — set it to Disposed instead of deleting`);
-        // TODO (PPM): same check for PPM plans
+        await this.assertNoPlans(id, {}, "is in", "remove it from them before deleting it");
         await this.prisma.asset.delete({ where: { id } });
         return { ok: true };
     }
@@ -111,7 +119,7 @@ export class AssetsService {
         for (const assetId of new Set(assetIds.filter((a): a is string => !!a))) {
             const asset = await tx.asset.findUnique({ where: { id: assetId }, select: { status: true, assetCode: true } });
             if (!asset) continue;
-            const busy = await tx.workOrder.count({ where: { assetId, status: { in: ["IN_PROGRESS", "ON_HOLD"] } } });
+            const busy = await tx.workOrder.count({ where: { ...onAsset(assetId), status: { in: ["IN_PROGRESS", "ON_HOLD"] } } });
             const next = busy > 0 && asset.status === "ACTIVE" ? "UNDER_MAINTENANCE" : busy === 0 && asset.status === "UNDER_MAINTENANCE" ? "ACTIVE" : null;
             if (next) {
                 await tx.asset.update({ where: { id: assetId }, data: { status: next } });
@@ -133,6 +141,15 @@ export class AssetsService {
         return asset;
     }
 
+    // 409 when PPM plans use the asset, e.g. "This asset is in 2 active PPM plan(s) (PPM-0001, PPM-0004) — pause or edit them first"
+    private async assertNoPlans(id: string, where: Prisma.PpmPlanWhereInput, verb: string, advice: string, kind = "") {
+        const plans = await this.prisma.ppmPlan.findMany({ where: { ...where, assets: { some: { id } } }, select: { planNumber: true }, orderBy: { planNumber: "asc" } });
+        if (plans.length > 0) {
+            const list = plans.slice(0, 3).map((p) => p.planNumber).join(", ") + (plans.length > 3 ? "…" : "");
+            throw new ConflictException(`This asset ${verb} ${plans.length} ${kind}PPM plan(s) (${list}) — ${advice}`);
+        }
+    }
+
     // Category from the BODY must be this company's (400) and an ASSET category (400)
     private async assertCategory(companyCode: string, categoryId: string) {
         const category = await this.prisma.category.findFirst({ where: { id: categoryId, company: { code: companyCode } }, select: { type: true } });
@@ -140,6 +157,9 @@ export class AssetsService {
         if (category.type !== "ASSET") throw new BadRequestException("Select an asset category");
     }
 }
+
+// Work orders on an asset: its own, and SINGLE-mode PPM work orders listing it
+const onAsset = (assetId: string): Prisma.WorkOrderWhereInput => ({ OR: [{ assetId }, { ppmAssets: { some: { id: assetId } } }] });
 
 // Body → database fields (empty → null; location ids are added from assertPlace)
 function toData(dto: AssetDto) {

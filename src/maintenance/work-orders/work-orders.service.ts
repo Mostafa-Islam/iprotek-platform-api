@@ -14,6 +14,17 @@
  *          - asset automation: AssetsService.refreshStatus in the same transaction (logged in the activity)
  *          - every change writes WorkOrderActivity rows (the timeline)
  *          - a work order converted from a work request can't be deleted (409 → cancel it instead)
+ *          - checklist (WorkOrderTask, copied from a PPM plan): tick / untick while not finished;
+ *            COMPLETED needs every item ticked (400)
+ *          - createFromPlan(): the PPM generator's way in (no user, actor "System", no settings rules —
+ *            the plan was validated when it was saved); a PPM work order may list several assets (ppmAssets)
+ *          - vendor (external contractor) follows the "vendor" setting like the other fields; only an ACTIVE
+ *            vendor can be newly chosen (an old one that became inactive stays on edit)
+ *          - parts used: issue (ISSUE movement, cost frozen on the line) / return (RETURN movement, back to the
+ *            same store) only while OPEN / IN_PROGRESS / ON_HOLD (409); stock never below 0 (StockService, 409);
+ *            CANCELLED returns everything still issued automatically (same transaction, timeline note);
+ *            a work order with parts history can't be deleted (409 → keep it cancelled)
+ *          - parts cost = Σ (issued − returned) × cost at issue; total cost = labor cost + parts cost
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, WorkOrderActivityType } from "../../generated/prisma/client.js";
@@ -24,10 +35,36 @@ import { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingValue } from "../../settings/settings.registry.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { AssetsService } from "../assets/assets.service.js";
+import type { IssuePartDto, ReturnPartDto } from "../parts/part.schema.js";
+import { formatQuantity, lineCost, quantityError, returnable, round2 } from "../parts/stock-math.js";
+import { StockService, type StockActor } from "../parts/stock.service.js";
 import type { CommentDto, StatusChangeDto, WorkOrderDto, WorkOrderFilterDto } from "./work-order.schema.js";
 import { canMove, FINAL_STATUSES, moveError, OPEN_STATUSES, STATUS_LABEL } from "./work-order-status.js";
 
 type WorkOrderSettings = SettingValue<"work-orders">;
+
+// One work order made by the PPM generator (PpmGeneratorService)
+export type PlanWorkOrderInput = {
+    companyId: string;
+    ppmPlanId: string;
+    planNumber: string;
+    ppmKey: string; // "<planId>:<due date>:<assetId|->"
+    title: string;
+    description: string | null;
+    categoryId: string | null; // WORK_ORDER category of the plan
+    priority: Prisma.WorkOrderCreateInput["priority"];
+    buildingId: string;
+    levelId: string | null;
+    unitId: string | null;
+    assetId: string | null; // PER_ASSET mode (or a SINGLE plan with one asset)
+    ppmAssetIds: string[]; // SINGLE mode: every asset of the plan
+    dueDate: Date;
+    estimatedMinutes: number | null;
+    assignees: { id: string; name: string }[];
+    tasks: string[];
+    previousOpen: string | null; // number of the plan's previous work order that is still open
+    notes: string[]; // extra timeline lines ("No active staff with the skill HVAC…")
+};
 
 // Names read back for list and detail
 const LIST_INCLUDE = {
@@ -41,11 +78,30 @@ const LIST_INCLUDE = {
     closedBy: { select: { name: true } },
     assignees: { select: { id: true, name: true, employeeId: true }, orderBy: { name: "asc" } },
     request: { select: { id: true, requestNumber: true } }, // converted from this work request
+    ppmPlan: { select: { id: true, planNumber: true, title: true } }, // generated from this PPM plan
+    ppmAssets: { select: { id: true, assetCode: true, name: true }, orderBy: { assetCode: "asc" } }, // SINGLE-mode PPM work order
+    vendor: { select: { id: true, vendorCode: true, name: true } }, // external contractor
+    parts: { select: { quantity: true, returnedQuantity: true, unitCost: true } }, // → parts cost
+    _count: { select: { tasks: true } },
 } satisfies Prisma.WorkOrderInclude;
+
+// "Parts used" lines on the detail page
+const PART_LINE_SELECT = {
+    id: true,
+    quantity: true,
+    returnedQuantity: true,
+    unitCost: true,
+    issuedAt: true,
+    issuedByName: true,
+    storeId: true,
+    store: { select: { name: true } },
+    part: { select: { id: true, partCode: true, name: true, unit: true } },
+} satisfies Prisma.WorkOrderPartSelect;
 
 // The work order as it is now (for the rules and the "what changed" message)
 const CURRENT_SELECT = {
     id: true,
+    companyId: true,
     woNumber: true,
     status: true,
     title: true,
@@ -59,16 +115,18 @@ const CURRENT_SELECT = {
     dueDate: true,
     requesterResidentId: true,
     requesterName: true,
+    vendorId: true,
     startedAt: true,
     assignees: { select: { id: true, name: true } },
+    ppmAssets: { select: { id: true } },
 } satisfies Prisma.WorkOrderSelect;
 type CurrentWorkOrder = Prisma.WorkOrderGetPayload<{ select: typeof CURRENT_SELECT }>;
 
-// Settings field key → label used in messages (image, files, tasks, vendor don't exist yet → ignored)
-const FIELD_LABEL = { description: "Description", category: "Category", priority: "Priority", asset: "Asset", dueDate: "Due date", requester: "Requester" } as const;
+// Settings field key → label used in messages (image, files, tasks don't exist yet → ignored)
+const FIELD_LABEL = { description: "Description", category: "Category", priority: "Priority", asset: "Asset", dueDate: "Due date", requester: "Requester", vendor: "Vendor" } as const;
 type FieldKey = keyof typeof FIELD_LABEL;
 
-// The 6 settings-controlled values after the field rules
+// The 7 settings-controlled values after the field rules
 type FieldValues = {
     description: string | null;
     categoryId: string | null;
@@ -77,14 +135,19 @@ type FieldValues = {
     dueDate: Date | null;
     requesterResidentId: string | null;
     requesterName: string | null;
+    vendorId: string | null;
 };
+
+// Issuing / returning parts is allowed only while the work is not finished
+const PARTS_STATUSES = ["OPEN", "IN_PROGRESS", "ON_HOLD"] as const;
 
 // "2026-03-01" → Date; empty → null
 const toDate = (d?: string | null) => (d ? new Date(d) : null);
 const sameDay = (a: Date | null, b: Date | null) => (a?.toISOString().slice(0, 10) ?? null) === (b?.toISOString().slice(0, 10) ?? null);
 
-// Data scope → Prisma filter for work orders ("own" without a staff record matches nothing)
-const scopeFilter = (scope: DataScope): Prisma.WorkOrderWhereInput =>
+// Data scope → Prisma filter for work orders ("own" without a staff record matches nothing).
+// Exported for the parts pages (work orders listed next to a part follow the same scope).
+export const workOrderScopeFilter = (scope: DataScope): Prisma.WorkOrderWhereInput =>
     scopeWhere<Prisma.WorkOrderWhereInput>(scope, {
         byBuildings: (ids) => ({ buildingId: { in: ids } }),
         byOwn: ({ staffId }) => (staffId ? { assignees: { some: { id: staffId } } } : { id: { in: [] } }),
@@ -98,6 +161,7 @@ export class WorkOrdersService {
         private readonly settings: SettingsService, // core: work-order + general settings
         private readonly scopes: DataScopeService, // core: data scope
         private readonly assets: AssetsService, // same module: Under Maintenance automation
+        private readonly stock: StockService, // same module: parts issued / returned
     ) { }
 
     // ---------- Read ----------
@@ -112,12 +176,16 @@ export class WorkOrdersService {
             where: {
                 AND: [
                     { company: { code: companyCode } },
-                    scopeFilter(actor.scope),
+                    workOrderScopeFilter(actor.scope),
                     filter.status ? { status: { in: filter.status } } : {},
                     filter.priority ? { priority: filter.priority } : {},
                     filter.categoryId ? { categoryId: filter.categoryId } : {},
                     filter.buildingId ? { buildingId: filter.buildingId } : {},
-                    filter.assetId ? { assetId: filter.assetId } : {},
+                    // An asset's work orders: its own, and SINGLE-mode PPM work orders listing it
+                    filter.assetId ? { OR: [{ assetId: filter.assetId }, { ppmAssets: { some: { id: filter.assetId } } }] } : {},
+                    filter.source === "ppm" ? { ppmPlanId: { not: null } } : filter.source === "manual" ? { ppmPlanId: null } : {},
+                    filter.ppmPlanId ? { ppmPlanId: filter.ppmPlanId } : {},
+                    filter.vendorId ? { vendorId: filter.vendorId } : {},
                     filter.assigneeId ? { assignees: { some: { id: filter.assigneeId } } } : {},
                     // Overdue = due before today (company time zone) and not finished
                     filter.overdue === "true" ? { dueDate: { lt: today }, status: { in: OPEN_STATUSES } } : {},
@@ -134,14 +202,44 @@ export class WorkOrdersService {
     async findOne(companyCode: string, userId: string, id: string) {
         const actor = await this.scopes.actor(userId);
         const row = await this.prisma.workOrder.findFirst({
-            where: { AND: [{ id, company: { code: companyCode } }, scopeFilter(actor.scope)] },
+            where: { AND: [{ id, company: { code: companyCode } }, workOrderScopeFilter(actor.scope)] },
             include: {
                 ...LIST_INCLUDE,
                 activity: { orderBy: { createdAt: "asc" }, select: { id: true, type: true, message: true, actorName: true, createdAt: true } },
+                tasks: { orderBy: { sortOrder: "asc" }, select: { id: true, title: true, done: true, doneAt: true, doneByName: true } },
+                parts: { orderBy: { issuedAt: "asc" }, select: PART_LINE_SELECT },
             },
         });
         if (!row) throw new NotFoundException("Work order not found");
-        return flatten(row, await this.today(companyCode));
+        // "Parts used" lines with numbers, what can still come back, and the cost still used
+        const parts = row.parts.map(({ store, ...l }) => {
+            const line = { quantity: Number(l.quantity), returnedQuantity: Number(l.returnedQuantity), unitCost: Number(l.unitCost) };
+            return { ...l, ...line, storeName: store.name, returnable: returnable(line), cost: lineCost(line) };
+        });
+        return { ...flatten(row, await this.today(companyCode)), parts };
+    }
+
+    // Parts that can be issued now: ACTIVE parts with stock in ACTIVE stores (work-orders.edit, in scope)
+    async partsOptions(companyCode: string, userId: string, id: string) {
+        const actor = await this.scopes.actor(userId);
+        await this.findVisible(companyCode, actor, id);
+        const parts = await this.prisma.part.findMany({
+            where: { company: { code: companyCode }, status: "ACTIVE", stock: { some: { quantity: { gt: 0 }, store: { status: "ACTIVE" } } } },
+            orderBy: { partCode: "asc" },
+            select: {
+                id: true,
+                partCode: true,
+                name: true,
+                unit: true,
+                unitCost: true,
+                stock: { where: { quantity: { gt: 0 }, store: { status: "ACTIVE" } }, orderBy: { store: { name: "asc" } }, select: { storeId: true, quantity: true, store: { select: { name: true } } } },
+            },
+        });
+        return parts.map(({ stock, ...p }) => ({
+            ...p,
+            unitCost: Number(p.unitCost),
+            stock: stock.map((s) => ({ storeId: s.storeId, storeName: s.store.name, quantity: Number(s.quantity) })),
+        }));
     }
 
     // Everything the Add / Edit form needs, limited to the user's scope (a technician has no
@@ -154,7 +252,7 @@ export class WorkOrdersService {
         const inBuildings = actor.scope.kind === "assigned" ? { buildingId: { in: actor.scope.buildingIds } } : {};
         const buildingIds = actor.scope.kind === "assigned" ? { id: { in: actor.scope.buildingIds } } : {};
 
-        const [settings, buildings, levels, units, staff, categories, assets, residents] = await Promise.all([
+        const [settings, buildings, levels, units, staff, categories, assets, residents, vendors] = await Promise.all([
             this.settings.getSetting(companyCode, "work-orders"),
             this.prisma.building.findMany({ where: { ...company, ...buildingIds }, orderBy: { code: "asc" }, select: { id: true, code: true, name: true } }),
             this.prisma.level.findMany({
@@ -184,6 +282,12 @@ export class WorkOrdersService {
                 orderBy: { name: "asc" },
                 select: { id: true, name: true, buildingId: true, unitId: true, unit: { select: { number: true } } },
             }),
+            // ACTIVE vendors + their services (the form puts the ones matching the category first)
+            this.prisma.vendor.findMany({
+                where: { ...company, status: "ACTIVE" },
+                orderBy: { name: "asc" },
+                select: { id: true, vendorCode: true, name: true, services: { select: { id: true } } },
+            }),
         ]);
 
         return {
@@ -196,6 +300,7 @@ export class WorkOrdersService {
             categories,
             assets,
             residents: residents.map(({ unit, ...r }) => ({ ...r, unitNumber: unit.number })),
+            vendors: vendors.map(({ services, ...v }) => ({ ...v, serviceIds: services.map((s) => s.id) })),
         };
     }
 
@@ -257,7 +362,7 @@ export class WorkOrdersService {
         const fields = applyFieldRules(settings, dto, current);
         const place = await this.units.assertPlace(companyCode, dto);
         if (!allowsBuilding(actor.scope, place.buildingId)) throw new BadRequestException("You can only use your own buildings");
-        const staff = await this.assertRelations(companyCode, place.buildingId, fields, dto.assigneeIds);
+        const staff = await this.assertRelations(companyCode, place.buildingId, fields, dto.assigneeIds, current.vendorId);
 
         // What changed (for the timeline)
         const changed = changedFields(current, { ...fields, title: dto.title, buildingId: place.buildingId, levelId: place.levelId, unitId: place.unitId });
@@ -311,6 +416,8 @@ export class WorkOrdersService {
         }
         if (to === "COMPLETED") {
             if (!notes) throw new BadRequestException("Add completion notes to complete the work order");
+            const open = await this.prisma.workOrderTask.count({ where: { workOrderId: id, done: false } });
+            if (open > 0) throw new BadRequestException(`Tick all checklist items before completing (${open} left)`);
             data.completionNotes = notes;
             data.completedAt = new Date();
             // Setting: labor time and cost are saved only when labor costs are on
@@ -332,8 +439,10 @@ export class WorkOrdersService {
         await this.prisma.$transaction(async (tx) => {
             await tx.workOrder.update({ where: { id }, data });
             await this.log(tx, id, actor, "STATUS_CHANGED", `${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? `: ${notes}` : ""}`);
-            // In progress → asset Under Maintenance; nothing busy left → asset Active again
-            await this.logAssetChanges(tx, id, await this.assets.refreshStatus(tx, [current.assetId]));
+            // Cancelled → every part still issued goes back to its store (RETURN movements, same transaction)
+            if (to === "CANCELLED") await this.returnAllParts(tx, current, actor);
+            // In progress → asset Under Maintenance; nothing busy left → asset Active again (PPM: every listed asset)
+            await this.logAssetChanges(tx, id, await this.assets.refreshStatus(tx, [current.assetId, ...current.ppmAssets.map((a) => a.id)]));
         });
         // TODO (notifications): notifyRequesterOnUpdates, notifyRequesterOnComplete, notifyOnClosedUpdates, notifyDueBefore
         return { ok: true };
@@ -347,6 +456,142 @@ export class WorkOrdersService {
         return { ok: true };
     }
 
+    // Ticks / unticks one checklist item (work-orders.edit, in scope). Not on finished work orders (409).
+    async setTask(companyCode: string, userId: string, id: string, taskId: string, done: boolean) {
+        const actor = await this.scopes.actor(userId);
+        const current = await this.findVisible(companyCode, actor, id);
+        if (!OPEN_STATUSES.includes(current.status)) {
+            throw new ConflictException(`The checklist of a ${STATUS_LABEL[current.status].toLowerCase()} work order can't be changed`);
+        }
+        const task = await this.prisma.workOrderTask.findFirst({ where: { id: taskId, workOrderId: id }, select: { id: true } });
+        if (!task) throw new NotFoundException("Checklist item not found");
+
+        await this.prisma.workOrderTask.update({
+            where: { id: taskId },
+            data: done ? { done: true, doneAt: new Date(), doneById: actor.userId, doneByName: actor.name } : { done: false, doneAt: null, doneById: null, doneByName: null },
+        });
+        return { ok: true };
+    }
+
+    // PPM generator: one work order inside the generator's transaction (actor "System").
+    // The plan was validated when it was saved; ppmKey (unique) stops a second work order for the same occurrence.
+    async createFromPlan(tx: Prisma.TransactionClient, input: PlanWorkOrderInput) {
+        const used = await tx.workOrder.findMany({ where: { companyId: input.companyId }, select: { woNumber: true } });
+        const created = await tx.workOrder.create({
+            data: {
+                companyId: input.companyId,
+                woNumber: nextCode("WO-", 6, used.map((w) => w.woNumber)),
+                title: input.title,
+                description: input.description,
+                categoryId: input.categoryId,
+                priority: input.priority,
+                buildingId: input.buildingId,
+                levelId: input.levelId,
+                unitId: input.unitId,
+                assetId: input.assetId,
+                dueDate: input.dueDate,
+                estimatedMinutes: input.estimatedMinutes,
+                ppmPlanId: input.ppmPlanId,
+                ppmKey: input.ppmKey,
+                ppmPreviousOpen: input.previousOpen !== null,
+                ppmAssets: { connect: input.ppmAssetIds.map((a) => ({ id: a })) },
+                assignees: { connect: input.assignees.map((a) => ({ id: a.id })) },
+                tasks: { create: input.tasks.map((title, sortOrder) => ({ title, sortOrder })) },
+            },
+            select: { id: true, woNumber: true },
+        });
+        await this.log(tx, created.id, null, "CREATED", `Created ${created.woNumber} from PPM plan ${input.planNumber} (due ${input.dueDate.toISOString().slice(0, 10)})`);
+        if (input.assignees.length) await this.log(tx, created.id, null, "ASSIGNED", `Assigned to ${input.assignees.map((a) => a.name).join(", ")}`);
+        if (input.previousOpen) await this.log(tx, created.id, null, "UPDATED", `Previous PPM work order ${input.previousOpen} is still open`);
+        for (const note of input.notes) await this.log(tx, created.id, null, "UPDATED", note);
+        return created;
+    }
+
+    // ---------- Parts used ----------
+
+    // Issues a part from a store: a "Parts used" line (cost frozen now) + an ISSUE movement, one transaction.
+    // Not enough stock → 409 "Only 3 pcs left in Main Store" (StockService).
+    async issuePart(companyCode: string, userId: string, id: string, dto: IssuePartDto) {
+        const actor = await this.scopes.actor(userId);
+        const current = await this.findVisible(companyCode, actor, id);
+        this.assertPartsOpen(current);
+
+        const part = await this.prisma.part.findFirst({
+            where: { id: dto.partId, companyId: current.companyId },
+            select: { id: true, partCode: true, name: true, unit: true, unitCost: true, status: true },
+        });
+        if (!part) throw new BadRequestException("Part not found in your company");
+        if (part.status !== "ACTIVE") throw new BadRequestException(`${part.partCode} is inactive`);
+        const error = quantityError(dto.quantity, part.unit);
+        if (error) throw new BadRequestException(error);
+
+        return this.prisma.$transaction(async (tx) => {
+            const line = await tx.workOrderPart.create({
+                data: {
+                    companyId: current.companyId,
+                    workOrderId: id,
+                    partId: part.id,
+                    storeId: dto.storeId,
+                    quantity: dto.quantity,
+                    unitCost: part.unitCost,
+                    issuedById: actor.userId,
+                    issuedByName: actor.name,
+                },
+                select: { id: true },
+            });
+            const moved = await this.stock.move(tx, {
+                companyId: current.companyId,
+                part,
+                move: { type: "ISSUE", storeId: dto.storeId, quantity: dto.quantity },
+                unitCost: Number(part.unitCost),
+                workOrderId: id,
+                workOrderPartId: line.id,
+                actor: stockActor(actor),
+            });
+            await this.log(tx, id, actor, "UPDATED", `Issued ${formatQuantity(dto.quantity, part.unit)} ${part.partCode} ${part.name} from ${moved.storeName}`);
+            return { ok: true, lineId: line.id };
+        });
+    }
+
+    // Returns all or part of a line to the store it came from (RETURN movement, same cost as the issue)
+    async returnPart(companyCode: string, userId: string, id: string, lineId: string, dto: ReturnPartDto) {
+        const actor = await this.scopes.actor(userId);
+        const current = await this.findVisible(companyCode, actor, id);
+        this.assertPartsOpen(current);
+
+        const line = await this.prisma.workOrderPart.findFirst({
+            where: { id: lineId, workOrderId: id },
+            select: { id: true, storeId: true, quantity: true, returnedQuantity: true, unitCost: true, part: { select: { id: true, partCode: true, name: true, unit: true } } },
+        });
+        if (!line) throw new NotFoundException("Part line not found");
+        const error = quantityError(dto.quantity, line.part.unit);
+        if (error) throw new BadRequestException(error);
+        const issued = Number(line.quantity);
+        const left = returnable({ quantity: issued, returnedQuantity: Number(line.returnedQuantity) });
+        const tooMuch = () => new ConflictException(left > 0 ? `Only ${formatQuantity(left, line.part.unit)} can be returned` : "Everything on this line was already returned");
+        if (dto.quantity > left) throw tooMuch();
+
+        return this.prisma.$transaction(async (tx) => {
+            // Conditional: a second return at the same moment can't push "returned" above "issued"
+            const done = await tx.workOrderPart.updateMany({
+                where: { id: lineId, returnedQuantity: { lte: round2(issued - dto.quantity) } },
+                data: { returnedQuantity: { increment: dto.quantity } },
+            });
+            if (done.count === 0) throw tooMuch();
+            const moved = await this.stock.move(tx, {
+                companyId: current.companyId,
+                part: line.part,
+                move: { type: "RETURN", storeId: line.storeId, quantity: dto.quantity },
+                unitCost: Number(line.unitCost),
+                workOrderId: id,
+                workOrderPartId: line.id,
+                actor: stockActor(actor),
+            });
+            await this.log(tx, id, actor, "UPDATED", `Returned ${formatQuantity(dto.quantity, line.part.unit)} ${line.part.partCode} ${line.part.name} to ${moved.storeName}`);
+            return { ok: true };
+        });
+    }
+
     // Only OPEN or CANCELLED work orders can be deleted (the others have real work in them)
     async remove(companyCode: string, userId: string, id: string) {
         const actor = await this.scopes.actor(userId);
@@ -357,6 +602,9 @@ export class WorkOrdersService {
         // The requester follows it from their request → keep it
         const request = await this.prisma.workRequest.findUnique({ where: { workOrderId: id }, select: { requestNumber: true } });
         if (request) throw new ConflictException(`${current.woNumber} came from request ${request.requestNumber} — cancel it instead of deleting`);
+        // Its parts history (stock movements, costs) must stay
+        const partLines = await this.prisma.workOrderPart.count({ where: { workOrderId: id } });
+        if (partLines > 0) throw new ConflictException(`${current.woNumber} has parts history — keep it cancelled instead of deleting`);
         await this.prisma.workOrder.delete({ where: { id } }); // activity rows go with it (cascade)
         return { ok: true };
     }
@@ -366,16 +614,56 @@ export class WorkOrdersService {
     // Work order of this company inside the user's scope → 404 otherwise
     private async findVisible(companyCode: string, actor: Actor, id: string): Promise<CurrentWorkOrder> {
         const row = await this.prisma.workOrder.findFirst({
-            where: { AND: [{ id, company: { code: companyCode } }, scopeFilter(actor.scope)] },
+            where: { AND: [{ id, company: { code: companyCode } }, workOrderScopeFilter(actor.scope)] },
             select: CURRENT_SELECT,
         });
         if (!row) throw new NotFoundException("Work order not found");
         return row;
     }
 
-    // Ids from the BODY: category (WORK_ORDER), asset (same building), requester, assignees (ACTIVE staff) → 400
-    private async assertRelations(companyCode: string, buildingId: string, fields: FieldValues, assigneeIds: string[]) {
+    // Parts move only while the work is not finished → 409
+    private assertPartsOpen(current: CurrentWorkOrder) {
+        if (!(PARTS_STATUSES as readonly string[]).includes(current.status)) {
+            throw new ConflictException(`Parts can't be issued or returned on a ${STATUS_LABEL[current.status].toLowerCase()} work order`);
+        }
+    }
+
+    // Cancel: everything still issued goes back to its store (inside the status-change transaction)
+    private async returnAllParts(tx: Prisma.TransactionClient, current: CurrentWorkOrder, actor: Actor) {
+        const lines = await tx.workOrderPart.findMany({
+            where: { workOrderId: current.id },
+            select: { id: true, storeId: true, quantity: true, returnedQuantity: true, unitCost: true, part: { select: { id: true, partCode: true, unit: true } } },
+        });
+        const returned: string[] = [];
+        for (const line of lines) {
+            const left = returnable({ quantity: Number(line.quantity), returnedQuantity: Number(line.returnedQuantity) });
+            if (left <= 0) continue;
+            await tx.workOrderPart.update({ where: { id: line.id }, data: { returnedQuantity: line.quantity } });
+            await this.stock.move(tx, {
+                companyId: current.companyId,
+                part: line.part,
+                move: { type: "RETURN", storeId: line.storeId, quantity: left },
+                unitCost: Number(line.unitCost),
+                workOrderId: current.id,
+                workOrderPartId: line.id,
+                note: `${current.woNumber} cancelled`,
+                actor: stockActor(actor),
+            });
+            returned.push(`${formatQuantity(left, line.part.unit)} ${line.part.partCode}`);
+        }
+        if (returned.length) await this.log(tx, current.id, actor, "UPDATED", `Returned to stock (cancelled): ${returned.join(", ")}`);
+    }
+
+    // Ids from the BODY: category (WORK_ORDER), asset (same building), requester, assignees (ACTIVE staff),
+    // vendor (ACTIVE when newly chosen; the current one may stay even if inactive now) → 400
+    private async assertRelations(companyCode: string, buildingId: string, fields: FieldValues, assigneeIds: string[], currentVendorId?: string | null) {
         const company = { company: { code: companyCode } };
+
+        if (fields.vendorId) {
+            const vendor = await this.prisma.vendor.findFirst({ where: { id: fields.vendorId, ...company }, select: { name: true, status: true } });
+            if (!vendor) throw new BadRequestException("Vendor not found in your company");
+            if (vendor.status !== "ACTIVE" && fields.vendorId !== currentVendorId) throw new BadRequestException(`${vendor.name} is inactive`);
+        }
 
         if (fields.categoryId) {
             const category = await this.prisma.category.findFirst({ where: { id: fields.categoryId, ...company }, select: { type: true } });
@@ -444,6 +732,7 @@ function applyFieldRules(settings: WorkOrderSettings, dto: WorkOrderDto, current
         dueDate: pick("dueDate", toDate(dto.dueDate), current?.dueDate),
         requesterResidentId: null,
         requesterName: null,
+        vendorId: pick("vendor", dto.vendorId, current?.vendorId),
     };
 
     // Requester: both inputs count as one field
@@ -474,14 +763,22 @@ function changedFields(
     if (current.assetId !== next.assetId) changed.push("asset");
     if (!sameDay(current.dueDate, next.dueDate)) changed.push("due date");
     if (current.requesterResidentId !== next.requesterResidentId || current.requesterName !== next.requesterName) changed.push("requester");
+    if (current.vendorId !== next.vendorId) changed.push("vendor");
     return changed;
 }
 
+// Work-order actor → stock movement actor
+const stockActor = (actor: Actor): StockActor => ({ userId: actor.userId, name: actor.name });
+
 // Flat shape for the front end: names next to the fields, + "overdue"
 function flatten<T extends Prisma.WorkOrderGetPayload<{ include: typeof LIST_INCLUDE }>>(row: T, today: Date) {
-    const { category, building, level, unit, asset, requester, createdBy, closedBy, ...wo } = row;
+    const { category, building, level, unit, asset, requester, createdBy, closedBy, parts, ...wo } = row;
+    // Parts cost = what is still used × the cost frozen at issue; total = labor + parts
+    const partsCost = round2(parts.reduce((sum, l) => sum + lineCost({ quantity: Number(l.quantity), returnedQuantity: Number(l.returnedQuantity), unitCost: Number(l.unitCost) }), 0));
     return {
         ...wo,
+        partsCost,
+        totalCost: round2(partsCost + Number(wo.laborCost ?? 0)),
         categoryName: category?.name ?? null,
         categoryColor: category?.color ?? null,
         buildingName: building.name,

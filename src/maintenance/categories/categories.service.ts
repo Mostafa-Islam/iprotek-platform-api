@@ -3,7 +3,8 @@
  * Purpose: Categories of the company for 4 types: ASSET, PART, WORK_ORDER, PM
  *          (managed in Settings → Categories).
  *          Rules: name (any case) and code unique per company AND type (409);
- *          type and code can't change; a category in use (assets, work orders) can't be deleted (409).
+ *          type and code can't change; a category in use (assets, work orders, PPM plans, parts, vendor services)
+ *          can't be deleted (409).
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { CategoryType } from "../../generated/prisma/client.js";
@@ -23,10 +24,13 @@ export class CategoriesService {
         const rows = await this.prisma.category.findMany({
             where: { company: { code: companyCode }, ...(filter.type ? { type: filter.type } : {}) },
             orderBy: [{ type: "asc" }, { name: "asc" }],
-            include: { _count: { select: { assets: true, workOrders: true } } },
+            include: { _count: { select: { assets: true, workOrders: true, ppmPlans: true, ppmWorkPlans: true, parts: true, vendors: true } } },
         });
-        // TODO (parts, PPM): add their counts to usedBy
-        return rows.map(({ _count, ...c }) => ({ ...c, usedBy: _count.assets + _count.workOrders }));
+        // Parts (type PART) and vendors offering it as a service (type WORK_ORDER) count too
+        return rows.map(({ _count, ...c }) => ({
+            ...c,
+            usedBy: _count.assets + _count.workOrders + _count.ppmPlans + _count.ppmWorkPlans + _count.parts + _count.vendors,
+        }));
     }
 
     async create(companyCode: string, dto: CategoryDto) {
@@ -62,7 +66,20 @@ export class CategoriesService {
         if (workOrders > 0) {
             throw new ConflictException(`This category is used by ${workOrders} work order(s) — move them to another category first`);
         }
-        // TODO (parts, PPM): same check for parts and PM plans
+        // PM category of a plan, or the work-order category copied by a plan
+        const plans = await this.prisma.ppmPlan.count({ where: { OR: [{ categoryId: id }, { workOrderCategoryId: id }] } });
+        if (plans > 0) {
+            throw new ConflictException(`This category is used by ${plans} PPM plan(s) — move them to another category first`);
+        }
+        const parts = await this.prisma.part.count({ where: { categoryId: id } });
+        if (parts > 0) {
+            throw new ConflictException(`This category is used by ${parts} part(s) — move them to another category first`);
+        }
+        // A vendor service: the link would just disappear → ask first, like the other uses
+        const vendors = await this.prisma.vendor.count({ where: { services: { some: { id } } } });
+        if (vendors > 0) {
+            throw new ConflictException(`This category is a service of ${vendors} vendor(s) — remove it from them first`);
+        }
         await this.prisma.category.delete({ where: { id } });
         return { ok: true };
     }

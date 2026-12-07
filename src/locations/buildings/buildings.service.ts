@@ -76,6 +76,8 @@ export class BuildingsService {
         await this.units.assertNoResidents({ buildingId: building.id });
         await this.units.assertNoAssets({ buildingId: building.id });
         await this.units.assertNoWorkOrders({ buildingId: building.id });
+        await this.units.assertNoPpmPlans({ buildingId: building.id });
+        await this.units.assertNoStores({ buildingId: building.id });
 
         await this.prisma.building.delete({ where: { id } });
         return { ok: true };

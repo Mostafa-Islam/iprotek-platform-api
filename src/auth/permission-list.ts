@@ -21,7 +21,8 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         "work-orders": ALL,
         "work-requests": ["view", "create", "approve"], // approve = review: approve / reject / convert
         ppm: ALL,
-        "spare-parts": CRUD,
+        "spare-parts": CRUD, // parts + stock movements + stores (Settings → Stores)
+        vendors: CRUD,
     },
     visitors: { visitors: ALL, vehicles: CRUD },
     patrolling: { patrols: ALL },

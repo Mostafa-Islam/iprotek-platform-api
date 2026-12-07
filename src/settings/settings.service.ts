@@ -46,6 +46,14 @@ export class SettingsService {
         return this.withDefaults(key, row?.value);
     }
 
+    // "Today" in the company's time zone (General settings) as a UTC-midnight date (like Prisma @db.Date).
+    // Used for due dates, overdue checks and the PPM scheduler.
+    async companyToday(companyCode: string, now = new Date()): Promise<Date> {
+        const { timezone } = await this.getSetting(companyCode, "general");
+        const iso = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+        return new Date(`${iso}T00:00:00.000Z`);
+    }
+
     // PUT /settings/:key → the whole value is validated (400 with readable messages), then saved
     async save(companyCode: string, userId: string, key: string, body: unknown) {
         const settingKey = this.assertKey(key);

@@ -82,10 +82,17 @@ model Company {
   settings CompanySetting[]
 
   // Maintenance module
-  categories   Category[]
-  assets       Asset[]
-  workOrders   WorkOrder[]
-  workRequests WorkRequest[]
+  categories     Category[]
+  assets         Asset[]
+  workOrders     WorkOrder[]
+  workRequests   WorkRequest[]
+  ppmPlans       PpmPlan[]
+  vendors        Vendor[]
+  stores         Store[]
+  parts          Part[]
+  partStock      PartStock[]
+  partMoves      PartMovement[]
+  workOrderParts WorkOrderPart[]
 }
 
 // Building owned by one company
@@ -118,6 +125,8 @@ model Building {
   assets       Asset[]
   workOrders   WorkOrder[]
   workRequests WorkRequest[]
+  ppmPlans     PpmPlan[]
+  stores       Store[] // store rooms in this building
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -140,6 +149,8 @@ model Level {
   assets       Asset[]
   workOrders   WorkOrder[]
   workRequests WorkRequest[]
+  ppmPlans     PpmPlan[]
+  stores       Store[]
 
   @@unique([buildingId, code])
   @@index([companyId])
@@ -167,6 +178,8 @@ model Unit {
   assets       Asset[] // equipment installed here (AC, pumps…)
   workOrders   WorkOrder[]
   workRequests WorkRequest[]
+  ppmPlans     PpmPlan[]
+  stores       Store[] // a store room is a unit / common area
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -204,6 +217,11 @@ model User {
   resident             Resident?           @relation("ResidentLogin") // login of a resident (portal access)
   workRequestsMade     WorkRequest[]       @relation("WorkRequestRequestedBy")
   workRequestsReviewed WorkRequest[]       @relation("WorkRequestReviewedBy")
+  ppmPlansCreated      PpmPlan[]           @relation("PpmPlanCreatedBy")
+  ppmPlansPaused       PpmPlan[]           @relation("PpmPlanPausedBy")
+  workOrderTasksDone   WorkOrderTask[]     @relation("WorkOrderTaskDoneBy")
+  partMovements        PartMovement[] // stock movements this user made
+  workOrderPartsIssued WorkOrderPart[]     @relation("WorkOrderPartIssuedBy")
 
   @@index([companyId])
 }
@@ -294,6 +312,7 @@ model Staff {
   buildings    Building[]    @relation("StaffBuildings") // where they work (many-to-many)
   workOrders   WorkOrder[]   @relation("WorkOrderAssignees") // work orders assigned to them
   workRequests WorkRequest[] // work requests this staff member sent
+  ppmPlans     PpmPlan[]     @relation("PpmPlanAssignees") // PPM plans naming them
 
   @@unique([companyId, employeeId])
   @@unique([companyId, email])
@@ -327,6 +346,10 @@ model Category {
   assets       Asset[] // only for type ASSET (checked by the API)
   workOrders   WorkOrder[] // only for type WORK_ORDER (checked by the API)
   workRequests WorkRequest[] // only for type WORK_ORDER
+  ppmPlans     PpmPlan[]     @relation("PpmPlanCategory") // only for type PM
+  ppmWorkPlans PpmPlan[]     @relation("PpmPlanWorkOrderCategory") // type WORK_ORDER copied to PPM work orders
+  parts        Part[] // only for type PART
+  vendors      Vendor[]      @relation("VendorServices") // type WORK_ORDER = services a vendor offers
 
   @@unique([companyId, type, name])
   @@unique([companyId, type, code])
@@ -365,7 +388,10 @@ model Asset {
   level    Level?   @relation(fields: [levelId], references: [id], onDelete: NoAction)
   unit     Unit?    @relation(fields: [unitId], references: [id], onDelete: NoAction)
 
-  workOrders WorkOrder[]
+  workOrders      WorkOrder[]
+  ppmPlans        PpmPlan[]   @relation("PpmPlanAssets") // PPM plans covering this asset
+  ppmWorkOrders   WorkOrder[] @relation("WorkOrderPpmAssets") // SINGLE-mode PPM work orders listing it
+  compatibleParts Part[]      @relation("PartAssets") // spare parts that fit this asset
 
   @@unique([companyId, assetCode])
   @@index([companyId])
@@ -449,6 +475,11 @@ model WorkOrder {
   laborCost           Decimal?           @db.Decimal(12, 2) // QAR
   completionNotes     String?
   signatureName       String? // typed name on close (when "requireSignatureOnClose" is on)
+  estimatedMinutes    Int? // from the PPM plan
+  ppmPlanId           String? // generated from this PPM plan
+  ppmKey              String?            @unique // "<planId>:<due date>:<assetId|->" → never two work orders for one occurrence
+  ppmPreviousOpen     Boolean            @default(false) // the plan's previous work order was still open when this one was made
+  vendorId            String? // external contractor (setting "vendor": required / optional / disabled)
   createdAt           DateTime           @default(now())
   updatedAt           DateTime           @updatedAt
 
@@ -466,12 +497,37 @@ model WorkOrder {
   assignees Staff[]             @relation("WorkOrderAssignees") // many-to-many
   activity  WorkOrderActivity[]
   request   WorkRequest? // the work request it was converted from (if any)
+  ppmPlan   PpmPlan?            @relation(fields: [ppmPlanId], references: [id], onDelete: NoAction)
+  ppmAssets Asset[]             @relation("WorkOrderPpmAssets") // SINGLE-mode PPM work order: every asset of the plan
+  tasks     WorkOrderTask[] // checklist (copied from the PPM plan)
+  vendor    Vendor?             @relation(fields: [vendorId], references: [id], onDelete: NoAction)
+  parts     WorkOrderPart[] // spare parts issued to it
+  partMoves PartMovement[] // ISSUE / RETURN movements of those parts
 
   @@unique([companyId, woNumber])
   @@index([companyId])
   @@index([status])
   @@index([buildingId])
   @@index([assetId])
+  @@index([ppmPlanId])
+}
+
+// Checklist item of a work order (copied from a PPM plan; manual work orders later — "tasks" setting).
+// All items must be ticked before the work order can be completed.
+model WorkOrderTask {
+  id          String    @id @default(uuid())
+  workOrderId String
+  sortOrder   Int
+  title       String
+  done        Boolean   @default(false)
+  doneAt      DateTime?
+  doneById    String?
+  doneByName  String? // copy of the name → survives a user delete
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  doneBy    User?     @relation("WorkOrderTaskDoneBy", fields: [doneById], references: [id], onDelete: SetNull)
+
+  @@index([workOrderId])
 }
 
 // Timeline of a work order (first step towards audit trails)
@@ -560,4 +616,286 @@ model WorkRequestPhoto {
   workRequest WorkRequest @relation(fields: [workRequestId], references: [id], onDelete: Cascade)
 
   @@index([workRequestId])
+}
+
+// ---------- Maintenance module: preventive maintenance (PPM) ----------
+
+// Repeat unit: daily = DAY×1, weekly = WEEK×1, monthly = MONTH×1, quarterly = MONTH×3, yearly = YEAR×1
+enum PpmFrequencyUnit {
+  DAY
+  WEEK
+  MONTH
+  YEAR
+}
+
+// ACTIVE = generates work orders; PAUSED = doesn't (existing work orders untouched).
+// "Ended" is not stored: the front end shows it when the end date has passed.
+enum PpmPlanStatus {
+  ACTIVE
+  PAUSED
+}
+
+// Who gets the work orders: named staff, or the least-busy ACTIVE staff with a skill (in the building)
+enum PpmAssignmentMode {
+  STAFF
+  SKILL
+}
+
+// Plans with several assets: one work order per asset (default) or one listing all of them
+enum PpmWorkOrderMode {
+  PER_ASSET
+  SINGLE
+}
+
+// PPM plan = recurring maintenance that creates work orders on a schedule (company time zone).
+// Due dates are anchored to startDate (startDate + k × interval, month ends clamped) → no drift.
+model PpmPlan {
+  id                  String             @id @default(uuid())
+  companyId           String
+  planNumber          String // PPM-0001, generated by the API, unique per company
+  title               String
+  description         String?
+  categoryId          String // Category of type PM (classifies the plan)
+  workOrderCategoryId String? // Category of type WORK_ORDER, copied to the work orders
+  priority            WorkOrderPriority?
+  buildingId          String
+  levelId             String?
+  unitId              String?
+  assignmentMode      PpmAssignmentMode  @default(STAFF)
+  skill               String? // when assignmentMode = SKILL (STAFF_SKILLS list)
+  estimatedMinutes    Int?
+  workOrderMode       PpmWorkOrderMode   @default(PER_ASSET)
+  frequencyUnit       PpmFrequencyUnit
+  interval            Int // every N units (1 = every day / week / month / year)
+  startDate           DateTime           @db.Date // first due date
+  endDate             DateTime?          @db.Date // no due dates after this
+  leadDays            Int                @default(0) // work order created this many days before the due date
+  nextDueDate         DateTime           @db.Date // next due date not generated yet
+  status              PpmPlanStatus      @default(ACTIVE)
+  pausedAt            DateTime?
+  pausedById          String?
+  lastRunAt           DateTime? // last time the generator made work orders for it
+  lastRunNote         String? // what the generator skipped (out-of-service assets, missed dates, no staff)
+  createdById         String?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  // NoAction like work orders (company delete still cascades); users SetNull
+  company           Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category          Category    @relation("PpmPlanCategory", fields: [categoryId], references: [id], onDelete: NoAction)
+  workOrderCategory Category?   @relation("PpmPlanWorkOrderCategory", fields: [workOrderCategoryId], references: [id], onDelete: NoAction)
+  building          Building    @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  level             Level?      @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit              Unit?       @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  createdBy         User?       @relation("PpmPlanCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  pausedBy          User?       @relation("PpmPlanPausedBy", fields: [pausedById], references: [id], onDelete: SetNull)
+  assets            Asset[]     @relation("PpmPlanAssets") // many-to-many
+  assignees         Staff[]     @relation("PpmPlanAssignees") // many-to-many (assignmentMode = STAFF)
+  tasks             PpmTask[]
+  workOrders        WorkOrder[]
+
+  @@unique([companyId, planNumber])
+  @@index([companyId])
+  @@index([status, nextDueDate])
+  @@index([buildingId])
+}
+
+// Checklist item of a PPM plan (copied into every work order it creates)
+model PpmTask {
+  id        String @id @default(uuid())
+  planId    String
+  sortOrder Int
+  title     String
+
+  plan PpmPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@index([planId])
+}
+
+// ---------- Maintenance module: vendors, stores, spare parts ----------
+
+// Unit of measure of a part. PCS / BOX / SET are whole numbers; LITER / METER / KG may have 2 decimals.
+enum PartUnit {
+  PCS
+  BOX
+  LITER
+  METER
+  KG
+  SET
+}
+
+// The ONLY ways stock changes (quantities are never edited directly):
+// RECEIVE (from a vendor, into a store), ISSUE (to a work order), RETURN (back from a work order),
+// ADJUST (count correction, reason required), TRANSFER (store → store)
+enum PartMovementType {
+  RECEIVE
+  ISSUE
+  RETURN
+  ADJUST
+  TRANSFER
+}
+
+// Vendor = external contractor / supplier. Sells parts (receipts) and can do work orders.
+model Vendor {
+  id            String       @id @default(uuid())
+  companyId     String
+  vendorCode    String // VEN-0001, generated by the API, unique per company
+  name          String // unique per company (any case, checked by the API)
+  contactPerson String?
+  phone         String // e.g. "+974 44123456"
+  email         String? // unique per company when given
+  crNumber      String? // Qatar Commercial Registration number
+  address       String?
+  notes         String?
+  status        RecordStatus @default(ACTIVE)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  services   Category[]     @relation("VendorServices") // WORK_ORDER categories (HVAC, Plumbing…)
+  parts      Part[] // parts that name it as default vendor
+  movements  PartMovement[] // receipts from it
+  workOrders WorkOrder[] // work orders it was assigned
+
+  @@unique([companyId, vendorCode])
+  @@unique([companyId, name])
+  @@unique([companyId, email])
+  @@index([companyId])
+}
+
+// Store = where parts are kept (a store room in a building, a workshop, a van…)
+model Store {
+  id         String       @id @default(uuid())
+  companyId  String
+  name       String // unique per company
+  buildingId String?
+  levelId    String?
+  unitId     String? // a unit or common area used as a store room
+  notes      String?
+  status     RecordStatus @default(ACTIVE) // INACTIVE = no receipts / issues / transfers in
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  // NoAction like assets (a place holding a store can't be deleted; company delete still cascades)
+  company        Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building       Building?       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  level          Level?          @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit           Unit?           @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  stock          PartStock[]
+  movements      PartMovement[]  @relation("MovementStore")
+  transfersIn    PartMovement[]  @relation("MovementToStore")
+  workOrderParts WorkOrderPart[]
+
+  @@unique([companyId, name])
+  @@index([companyId])
+}
+
+// Part = a spare part / consumable kept in stock
+model Part {
+  id              String       @id @default(uuid())
+  companyId       String
+  partCode        String // PRT-00001, generated by the API, unique per company
+  name            String
+  categoryId      String // Category of type PART
+  partNumber      String? // manufacturer's part number
+  brand           String?
+  unit            PartUnit     @default(PCS)
+  unitCost        Decimal      @default(0) @db.Decimal(12, 2) // QAR; RECEIVE sets it to the latest price
+  defaultVendorId String?
+  minQuantity     Decimal      @default(0) @db.Decimal(12, 2) // reorder level (total of all stores)
+  notes           String?
+  status          RecordStatus @default(ACTIVE) // INACTIVE = no receipts / issues
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  company          Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category         Category        @relation(fields: [categoryId], references: [id], onDelete: NoAction)
+  defaultVendor    Vendor?         @relation(fields: [defaultVendorId], references: [id], onDelete: NoAction)
+  compatibleAssets Asset[]         @relation("PartAssets") // many-to-many (optional)
+  stock            PartStock[]
+  movements        PartMovement[]
+  workOrderParts   WorkOrderPart[]
+
+  @@unique([companyId, partCode])
+  @@index([companyId])
+  @@index([categoryId])
+}
+
+// Quantity of one part in one store. Changed ONLY by movements (never below 0).
+model PartStock {
+  id        String   @id @default(uuid())
+  companyId String
+  partId    String
+  storeId   String
+  quantity  Decimal  @default(0) @db.Decimal(12, 2)
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  part    Part    @relation(fields: [partId], references: [id], onDelete: Cascade)
+  store   Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([partId, storeId])
+  @@index([companyId])
+  @@index([storeId])
+}
+
+// Stock history: one row per change. Each row keeps its OWN unit cost, so old costs never change.
+model PartMovement {
+  id              String           @id @default(uuid())
+  companyId       String
+  type            PartMovementType
+  partId          String
+  storeId         String // the store whose stock changed (TRANSFER: the "from" store)
+  toStoreId       String? // TRANSFER only
+  quantity        Decimal          @db.Decimal(12, 2) // always positive, except ADJUST = the signed difference
+  balanceAfter    Decimal          @db.Decimal(12, 2) // quantity left in "storeId" after this movement
+  unitCost        Decimal?         @db.Decimal(12, 2) // QAR at that moment (receipt price / issue cost)
+  vendorId        String? // RECEIVE: who sold it
+  workOrderId     String? // ISSUE / RETURN
+  workOrderPartId String? // the work-order line it belongs to
+  reference       String? // invoice / delivery note number
+  note            String? // ADJUST: the reason (required)
+  userId          String?
+  actorName       String // copy of the name ("System" for automation) → survives a user delete
+  createdAt       DateTime         @default(now())
+
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  part          Part           @relation(fields: [partId], references: [id], onDelete: NoAction)
+  store         Store          @relation("MovementStore", fields: [storeId], references: [id], onDelete: NoAction)
+  toStore       Store?         @relation("MovementToStore", fields: [toStoreId], references: [id], onDelete: NoAction)
+  vendor        Vendor?        @relation(fields: [vendorId], references: [id], onDelete: NoAction)
+  workOrder     WorkOrder?     @relation(fields: [workOrderId], references: [id], onDelete: NoAction)
+  workOrderPart WorkOrderPart? @relation(fields: [workOrderPartId], references: [id], onDelete: NoAction)
+  user          User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([companyId])
+  @@index([partId])
+  @@index([storeId])
+  @@index([workOrderId])
+}
+
+// One line of "Parts used" on a work order: what was issued (cost frozen at issue time) and how much came back
+model WorkOrderPart {
+  id               String   @id @default(uuid())
+  companyId        String
+  workOrderId      String
+  partId           String
+  storeId          String // issued from (and returned to) this store
+  quantity         Decimal  @db.Decimal(12, 2) // issued
+  returnedQuantity Decimal  @default(0) @db.Decimal(12, 2) // returned so far (≤ quantity)
+  unitCost         Decimal  @db.Decimal(12, 2) // part cost when issued → parts cost never changes later
+  issuedAt         DateTime @default(now())
+  issuedById       String?
+  issuedByName     String // copy of the name
+
+  company   Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  workOrder WorkOrder      @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  part      Part           @relation(fields: [partId], references: [id], onDelete: NoAction)
+  store     Store          @relation(fields: [storeId], references: [id], onDelete: NoAction)
+  issuedBy  User?          @relation("WorkOrderPartIssuedBy", fields: [issuedById], references: [id], onDelete: SetNull)
+  movements PartMovement[]
+
+  @@index([companyId])
+  @@index([workOrderId])
+  @@index([partId])
 }

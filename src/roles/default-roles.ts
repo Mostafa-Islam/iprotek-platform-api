@@ -3,8 +3,9 @@
  * Purpose: The 4 roles every company starts with, in ONE place:
  *          the seed uses it for IMS now; the Super Admin "create company" will reuse it later.
  *          - Full Access Administrator (locked, "*", scope all) — the only one that can edit settings
- *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance
- *          - Technician (scope own): work orders view / edit, assets view, PPM view, send work requests
+ *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance (incl. spare parts, vendors)
+ *          - Technician (scope own): work orders view / edit (incl. issuing parts to their work orders),
+ *            assets / PPM / spare-parts view, send work requests
  *          - Auditor (scope all): every *.view and *.export
  *          - Requester (scope own): send work requests and see only their own (residents' logins)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
@@ -49,7 +50,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Works on the work orders assigned to them",
         scope: "own",
         locked: false,
-        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "work-requests.view", "work-requests.create"],
+        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "spare-parts.view", "work-requests.view", "work-requests.create"],
     },
     {
         name: "Auditor",

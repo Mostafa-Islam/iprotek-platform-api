@@ -87,12 +87,14 @@ export class LevelsService {
         return this.prisma.level.update({ where: { id }, data: { name: dto.name } });
     }
 
-    // Deletes a level and its units (cascade); not while it has residents, assets or work orders
+    // Deletes a level and its units (cascade); not while it has residents, assets, work orders or PPM plans
     async remove(companyCode: string, id: string) {
         const level = await this.findInCompany(companyCode, id);
         await this.units.assertNoResidents({ levelId: level.id });
         await this.units.assertNoAssets({ levelId: level.id });
         await this.units.assertNoWorkOrders({ levelId: level.id });
+        await this.units.assertNoPpmPlans({ levelId: level.id });
+        await this.units.assertNoStores({ levelId: level.id });
         await this.prisma.level.delete({ where: { id } });
         return { ok: true };
     }
