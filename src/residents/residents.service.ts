@@ -7,11 +7,14 @@
  *          - a Unit Member needs a current Owner, a Tenant Member a current Master Tenant
  *          - an Owner / Master Tenant can't leave (delete, deactivate, move) while members remain
  *          Every change refreshes unit.occupied in the same transaction (UnitsService.refreshOccupancy).
+ *          Portal access (login, Requester role) via PortalAccessService — same rules as staff;
+ *          deactivating or deleting a resident locks their login.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, RecordStatus, ResidentType } from "../generated/prisma/client.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
 import { UnitsService } from "../locations/units/units.service.js";
+import { PortalAccessService } from "../auth/portal-access.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { TENANT_TYPES, type ResidentDto } from "./resident.schema.js";
 
@@ -37,6 +40,7 @@ const toDate = (d?: string | null) => (d ? new Date(d) : null);
 const LIST_INCLUDE = {
     building: { select: { name: true } },
     unit: { select: { number: true, levelId: true, level: { select: { name: true } } } },
+    user: { select: { status: true } }, // portal login → "Portal" badge
 } satisfies Prisma.ResidentInclude;
 
 // The resident as it is now (for the rules)
@@ -47,6 +51,7 @@ export class ResidentsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly units: UnitsService,
+        private readonly portal: PortalAccessService, // core: login rules shared with staff
     ) { }
 
     // Residents of the company, optionally of one building or one unit
@@ -132,6 +137,7 @@ export class ResidentsService {
 
         return this.prisma.$transaction(async (tx) => {
             const resident = await tx.resident.update({ where: { id }, data: { status } });
+            if (status === "INACTIVE" && resident.userId) await this.portal.lock(tx, resident.userId); // moved out → no login
             await this.units.refreshOccupancy(tx, [current.unitId]);
             return resident;
         });
@@ -142,14 +148,61 @@ export class ResidentsService {
         const current = await this.findInCompany(companyCode, id);
         await this.assertNoMembersLeft(current);
 
+        // Requester of work orders (WorkOrder → Resident is NoAction) → keep them, deactivate instead
+        const requested = await this.prisma.workOrder.count({ where: { requesterResidentId: id } });
+        if (requested > 0) {
+            throw new ConflictException(`${current.name} is the requester of ${requested} work order(s) — deactivate instead of deleting`);
+        }
+
         await this.prisma.$transaction(async (tx) => {
-            await tx.resident.delete({ where: { id } });
+            const { userId } = await tx.resident.delete({ where: { id } });
+            if (userId) await this.portal.lock(tx, userId); // the login stays, inactive
             await this.units.refreshOccupancy(tx, [current.unitId]);
         });
         return { ok: true };
     }
 
+    // ---------- Portal access (login) — rules live once in PortalAccessService ----------
+
+    // Gives the resident a login (resident must be ACTIVE). Returns the activation token, or null when re-activated.
+    async grantPortalAccess(companyCode: string, id: string, roleId: string) {
+        const resident = await this.prisma.resident.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: {
+                name: true, email: true, phone: true, idType: true, idNumber: true, status: true, companyId: true, buildingId: true,
+                user: { select: { id: true, status: true, passwordHash: true } },
+            },
+        });
+        if (!resident) throw new NotFoundException("Resident not found");
+        if (resident.status !== "ACTIVE") throw new BadRequestException("Only active residents can get portal access");
+
+        return this.portal.grant(
+            companyCode,
+            { ...resident, label: "resident", buildingIds: [resident.buildingId] },
+            roleId,
+            (tx, userId) => tx.resident.update({ where: { id }, data: { userId } }),
+        );
+    }
+
+    // New activation link for a login that was never activated
+    async resendPortalLink(companyCode: string, id: string) {
+        const resident = await this.findLogin(companyCode, id);
+        return this.portal.resendLink(resident.userId);
+    }
+
+    // The login becomes INACTIVE and stays linked (its name stays on requests and work orders)
+    async removePortalAccess(companyCode: string, currentUserId: string, id: string) {
+        return this.portal.remove(await this.findLogin(companyCode, id), currentUserId);
+    }
+
     // ---------- Private helpers ----------
+
+    // Resident name + login id (portal routes) → 404 if missing
+    private async findLogin(companyCode: string, id: string) {
+        const resident = await this.prisma.resident.findFirst({ where: { id, company: { code: companyCode } }, select: { name: true, userId: true } });
+        if (!resident) throw new NotFoundException("Resident not found");
+        return resident;
+    }
 
     // Resident of this company by id (from the URL) → 404 if missing
     private async findInCompany(companyCode: string, id: string): Promise<CurrentResident> {
@@ -240,9 +293,10 @@ function toData(dto: ResidentDto) {
 }
 
 // Flat shape for the front end: names next to the resident fields
-function flatten({ building, unit, ...r }: Prisma.ResidentGetPayload<{ include: typeof LIST_INCLUDE }>) {
+function flatten({ building, unit, user, ...r }: Prisma.ResidentGetPayload<{ include: typeof LIST_INCLUDE }>) {
     return {
         ...r,
+        portalStatus: user?.status ?? null, // ACTIVE / PENDING / INACTIVE login, null = none
         buildingName: building.name,
         unitNumber: unit.number,
         levelId: unit.levelId,

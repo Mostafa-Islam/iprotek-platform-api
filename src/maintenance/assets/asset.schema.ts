@@ -7,8 +7,8 @@
  */
 import { z } from "zod";
 
-// Same values as the enums in schema.prisma
-// Step 21: UNDER_MAINTENANCE will be set/cleared automatically by work orders (edited by hand for now).
+// Same values as the enums in schema.prisma.
+// UNDER_MAINTENANCE is set / cleared automatically by work orders — the service refuses it by hand (400).
 export const ASSET_STATUSES = ["ACTIVE", "UNDER_MAINTENANCE", "OUT_OF_SERVICE", "DISPOSED"] as const;
 export const ASSET_CRITICALITIES = ["LOW", "MEDIUM", "HIGH", "CRITICAL"] as const;
 

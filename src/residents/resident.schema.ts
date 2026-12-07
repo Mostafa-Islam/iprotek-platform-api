@@ -49,6 +49,10 @@ export const residentSchema = z
 // Body of PATCH /residents/:id/status (PENDING is set by the app invitation later, not by hand)
 export const residentStatusSchema = z.object({ status: z.enum(["ACTIVE", "INACTIVE"]) });
 
+// Body of POST /residents/:id/portal-access: the role of the new login (the form preselects Requester)
+export const portalAccessSchema = z.object({ roleId: z.uuid("Select a role") });
+
 // TypeScript types made from the schemas
 export type ResidentDto = z.infer<typeof residentSchema>;
 export type ResidentStatusDto = z.infer<typeof residentStatusSchema>;
+export type PortalAccessDto = z.infer<typeof portalAccessSchema>;

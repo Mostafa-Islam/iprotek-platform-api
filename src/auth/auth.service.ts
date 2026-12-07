@@ -1,12 +1,14 @@
 /**
  * File: src/auth/auth.service.ts
- * Purpose: Login (email + password → JWT), current user profile,
- *          and account activation for new admins (set password from a one-time link).
+ * Purpose: Login (email + password → JWT), current user profile (with the company time zone from
+ *          General settings — every role needs it to show times, even without settings.view),
+ *          and account activation for new admins / portal logins (set password from a one-time link).
  */
 import { Injectable, NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import { compare, hash } from "bcryptjs";
 import { PrismaService } from "../prisma/prisma.service.js";
+import { SettingsService } from "../settings/settings.service.js";
 import type { JwtPayload } from "./auth.types.js";
 import { hashToken } from "./token.util.js";
 
@@ -15,6 +17,7 @@ export class AuthService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly jwt: JwtService,
+        private readonly settings: SettingsService, // core: company time zone
     ) { }
 
     // ---------- Login ----------
@@ -60,12 +63,15 @@ export class AuthService {
                 email: true,
                 company: { select: { code: true, name: true } },
                 role: { select: { name: true, scope: true, permissions: true } },
+                staff: { select: { id: true } }, // staff portal login → "My work orders"
             },
         });
 
         // User deleted after the token was issued → treat as logged out
         if (!user) throw new UnauthorizedException("User no longer exists");
-        return user;
+        const { staff, company, ...rest } = user;
+        const timeZone = company ? (await this.settings.getSetting(company.code, "general")).timezone : null;
+        return { ...rest, company: company && { ...company, timeZone }, staffId: staff?.id ?? null };
     }
 
     // ---------- Activation ----------

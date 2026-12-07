@@ -7,12 +7,25 @@
  *          PATCH  /residents/:id                  → edit (type can't change)       (residents.edit)
  *          PATCH  /residents/:id/status           → activate / deactivate          (residents.edit)
  *          DELETE /residents/:id                  → delete                         (residents.delete)
+ *          POST   /residents/:id/portal-access         → give a login {roleId}     (admins.create)
+ *          POST   /residents/:id/portal-access/resend  → new activation link       (admins.edit)
+ *          DELETE /residents/:id/portal-access         → login becomes inactive    (admins.edit)
+ *          (A login is an admin account → the admins permissions apply.)
  */
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import type { JwtPayload } from "../auth/auth.types.js";
+import { CurrentUser } from "../auth/current-user.decorator.js";
 import { RequirePermission } from "../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../common/zod-validation.pipe.js";
-import { residentSchema, residentStatusSchema, type ResidentDto, type ResidentStatusDto } from "./resident.schema.js";
+import {
+    portalAccessSchema,
+    residentSchema,
+    residentStatusSchema,
+    type PortalAccessDto,
+    type ResidentDto,
+    type ResidentStatusDto,
+} from "./resident.schema.js";
 import { ResidentsService } from "./residents.service.js";
 
 @Controller("residents")
@@ -73,5 +86,30 @@ export class ResidentsController {
     @Delete(":id")
     remove(@CurrentCompany() companyCode: string, @Param("id", ParseUUIDPipe) id: string) {
         return this.residents.remove(companyCode, id);
+    }
+
+    // ---------- Portal access (a login = an admin account) ----------
+
+    @RequirePermission("admins.create")
+    @Post(":id/portal-access")
+    grantPortalAccess(
+        @CurrentCompany() companyCode: string,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Body(new ZodValidationPipe(portalAccessSchema)) dto: PortalAccessDto,
+    ) {
+        return this.residents.grantPortalAccess(companyCode, id, dto.roleId);
+    }
+
+    @RequirePermission("admins.edit")
+    @HttpCode(200)
+    @Post(":id/portal-access/resend")
+    resendPortalLink(@CurrentCompany() companyCode: string, @Param("id", ParseUUIDPipe) id: string) {
+        return this.residents.resendPortalLink(companyCode, id);
+    }
+
+    @RequirePermission("admins.edit")
+    @Delete(":id/portal-access")
+    removePortalAccess(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string) {
+        return this.residents.removePortalAccess(companyCode, user.sub, id);
     }
 }

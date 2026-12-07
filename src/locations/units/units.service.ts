@@ -4,7 +4,7 @@
  *          Also holds the shared unit rules used by other services
  *          (LevelsService, BuildingsService, ResidentsService):
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
- *          assertPlace and assertNoAssets (used by the Maintenance module's AssetsService).
+ *          assertPlace, assertNoAssets and assertNoWorkOrders (Maintenance module tables, read only).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
@@ -79,6 +79,7 @@ export class UnitsService {
         const unit = await this.findInCompany(companyCode, id);
         await this.assertNoResidents({ id: unit.id });
         await this.assertNoAssets({ unitId: unit.id });
+        await this.assertNoWorkOrders({ unitId: unit.id });
         await this.prisma.unit.delete({ where: { id } });
         return { ok: true };
     }
@@ -170,6 +171,18 @@ export class UnitsService {
             const label = assets.length === 1 ? "asset is" : "assets are";
             throw new ConflictException(
                 `${assets.length} ${label} installed here (${listNumbers(assets.map((a) => a.assetCode), 3)}) — move or delete them first`,
+            );
+        }
+    }
+
+    // Places with work orders can't be deleted (WorkOrder → Building / Level / Unit is NoAction).
+    // Message: "2 work orders are linked here (WO-000003, WO-000007) — delete or move them first"
+    async assertNoWorkOrders(where: Prisma.WorkOrderWhereInput) {
+        const orders = await this.prisma.workOrder.findMany({ where, select: { woNumber: true }, orderBy: { woNumber: "asc" } });
+        if (orders.length > 0) {
+            const label = orders.length === 1 ? "work order is" : "work orders are";
+            throw new ConflictException(
+                `${orders.length} ${label} linked here (${listNumbers(orders.map((o) => o.woNumber), 3)}) — delete or move them first`,
             );
         }
     }

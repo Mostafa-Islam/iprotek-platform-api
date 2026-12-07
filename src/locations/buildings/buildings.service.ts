@@ -66,7 +66,7 @@ export class BuildingsService {
     }
 
     // Deletes a building; its levels and units go too (onDelete: Cascade in the schema).
-    // Not while any unit has residents, or the building has assets (move or delete them first).
+    // Not while any unit has residents, or the building has assets / work orders (move or delete them first).
     async remove(companyCode: string, id: string) {
         const building = await this.prisma.building.findFirst({
             where: { id, company: { code: companyCode } },
@@ -75,6 +75,7 @@ export class BuildingsService {
         if (!building) throw new NotFoundException("Building not found");
         await this.units.assertNoResidents({ buildingId: building.id });
         await this.units.assertNoAssets({ buildingId: building.id });
+        await this.units.assertNoWorkOrders({ buildingId: building.id });
 
         await this.prisma.building.delete({ where: { id } });
         return { ok: true };

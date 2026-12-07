@@ -2,11 +2,14 @@
  * File: prisma/seed.ts
  * Purpose: Fills the database with starting data for development:
  *          the IMS company, its 4 default roles (src/roles/default-roles.ts), buildings, levels
- *          and units, residents, staff, categories (asset, part, work order, PM) and assets.
+ *          and units, residents, staff (2 technicians with a portal login), categories (asset, part,
+ *          work order, PM), assets, ~25 work orders with their activity timeline, one resident with a
+ *          portal login (Requester role) and 11 work requests in every status (2 converted to work orders).
  *          Stops at once if a default role uses a permission missing from src/auth/permission-list.ts.
  *          Safe to run again: it deletes IMS first, then recreates it.
  *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
- *          Warranty dates are relative to TODAY, so "expired" / "expiring soon" stay true on every run.
+ *          Warranty and due dates are relative to TODAY, so "expired" / "overdue" stay true on every run.
+ *          Assets with a work order IN_PROGRESS / ON_HOLD end up UNDER_MAINTENANCE (same rule as the API).
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -18,6 +21,8 @@ import {
     type Prisma,
     type RecordStatus,
     type ResidentType,
+    type WorkOrderPriority,
+    type WorkOrderStatus,
 } from "../src/generated/prisma/client.js";
 import { hash } from "bcryptjs";
 import { createDefaultRoles, unknownDefaultPermissions } from "../src/roles/default-roles.js";
@@ -84,8 +89,10 @@ async function main() {
         throw new Error(`Default roles use permissions missing from src/auth/permission-list.ts: ${unknown.join(", ")}`);
     }
 
-    // Remove old IMS data. Assets and residents first (their location links are NoAction),
+    // Remove old IMS data. Work requests, work orders, assets and residents first (their links are NoAction),
     // then the company (cascade deletes buildings, levels, units, roles, users, staff, categories)
+    await prisma.workRequest.deleteMany({ where: { company: { code: "TNT-0001" } } });
+    await prisma.workOrder.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.asset.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.resident.deleteMany({ where: { company: { code: "TNT-0001" } } });
     await prisma.company.deleteMany({ where: { code: "TNT-0001" } });
@@ -181,12 +188,18 @@ async function main() {
     const occupiedCount = await refreshAllOccupancy(company.id);
     const staffCount = await seedStaff(company.id);
     const assetCount = await seedAssets(company.id);
+    const logins = await seedTechnicianLogins(company.id);
+    const workOrderCount = await seedWorkOrders(company.id);
+    const resident = await seedResidentLogin(company.id);
+    const requestCount = await seedWorkRequests(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
             `${residentCount} residents, ${occupiedCount} occupied units, ` +
-            `${staffCount} staff, ${CATEGORIES.length + OTHER_CATEGORIES.length} categories, ${assetCount} assets`,
+            `${staffCount} staff (${logins} with portal login), ${CATEGORIES.length + OTHER_CATEGORIES.length} categories, ` +
+            `${assetCount} assets, ${workOrderCount + 2} work orders, ${requestCount} work requests`,
     );
+    console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 }
 
 // ---------- Residents ----------
@@ -423,7 +436,8 @@ async function seedAssets(companyId: string) {
             // i = asset counter → fixed patterns for warranty and status
             const i = rows.length;
             const warranty = i % 9 === 0 ? -(15 + i) : i % 9 === 4 ? 5 + (i % 20) : 200 + ((i * 53) % 700);
-            const status: AssetStatus = i === 25 ? "DISPOSED" : i === 15 || i === 33 ? "OUT_OF_SERVICE" : i % 10 === 7 ? "UNDER_MAINTENANCE" : "ACTIVE";
+            // UNDER_MAINTENANCE is never set here: the work orders below set it (like the API)
+            const status: AssetStatus = i === 25 ? "DISPOSED" : i === 15 || i === 33 ? "OUT_OF_SERVICE" : "ACTIVE";
             const purchase = new Date(Date.UTC(2021 + (i % 4), i % 12, 1 + (i % 27)));
 
             rows.push({
@@ -451,6 +465,321 @@ async function seedAssets(companyId: string) {
 
     await prisma.asset.createMany({ data: rows });
     return rows.length;
+}
+
+// ---------- Staff portal logins (core) ----------
+
+// EMP-0001 Rajesh Kumar and EMP-0002 Mohammed Rafiq log in as technicians (password Tech@1234)
+async function seedTechnicianLogins(companyId: string) {
+    const technician = await prisma.role.findFirstOrThrow({ where: { companyId, name: "Technician" }, select: { id: true } });
+    const staff = await prisma.staff.findMany({
+        where: { companyId, employeeId: { in: ["EMP-0001", "EMP-0002"] } },
+        select: { id: true, name: true, email: true, phone: true, jobTitle: true, buildings: { select: { id: true } } },
+    });
+    const passwordHash = await hash("Tech@1234", 10);
+
+    for (const s of staff) {
+        const user = await prisma.user.create({
+            data: {
+                companyId,
+                roleId: technician.id,
+                email: s.email!,
+                name: s.name,
+                jobTitle: s.jobTitle,
+                phone: s.phone,
+                passwordHash,
+                status: "ACTIVE",
+                buildings: { connect: s.buildings }, // same buildings as the staff record
+            },
+        });
+        await prisma.staff.update({ where: { id: s.id }, data: { userId: user.id } });
+    }
+    return staff.length;
+}
+
+// ---------- Work orders (Maintenance module) ----------
+
+// One seeded work order. "where": an asset name (its place is used), a unit number, or a level code.
+type WorkOrderSeed = {
+    title: string;
+    category: string; // WORK_ORDER category code
+    status: WorkOrderStatus;
+    priority: WorkOrderPriority;
+    building: number; // index into BUILDINGS
+    asset?: string;
+    unit?: string;
+    level?: string;
+    due?: number; // days from today (negative = past)
+    assign: number[]; // index into STAFF
+    requester?: "resident" | string; // a resident of the building, or a typed name
+};
+
+const WORK_ORDERS: WorkOrderSeed[] = [
+    { title: "AC not cooling in U-0301", category: "REP", status: "IN_PROGRESS", priority: "HIGH", building: 0, asset: "Split AC Unit", due: 2, assign: [0], requester: "resident" },
+    { title: "Chiller high-pressure alarm", category: "TRBL", status: "IN_PROGRESS", priority: "URGENT", building: 1, asset: "Rooftop Chiller", due: -1, assign: [0, 3], requester: "Building manager" },
+    { title: "Quarterly generator load test", category: "TEST", status: "OPEN", priority: "MEDIUM", building: 0, asset: "Standby Generator", due: 7, assign: [1] },
+    { title: "Fire alarm panel fault light", category: "INSP", status: "ON_HOLD", priority: "HIGH", building: 0, asset: "Fire Alarm Control Panel", due: -3, assign: [4], requester: "Security desk" },
+    { title: "Elevator 2 door sensor", category: "REP", status: "IN_PROGRESS", priority: "HIGH", building: 1, asset: "Passenger Elevator 2", due: 1, assign: [5], requester: "resident" },
+    { title: "Booster pump making noise", category: "MAINT", status: "OPEN", priority: "MEDIUM", building: 2, asset: "Domestic Water Booster Pump", due: -5, assign: [1] },
+    { title: "Lobby lights flickering", category: "REP", status: "COMPLETED", priority: "LOW", building: 0, unit: "A-G01", due: -2, assign: [1], requester: "Front desk" },
+    { title: "Replace AC filters — Floor 3", category: "SERV", status: "CLOSED", priority: "LOW", building: 0, asset: "Split AC Unit", due: -10, assign: [0] },
+    { title: "Water leak under kitchen sink", category: "REP", status: "OPEN", priority: "HIGH", building: 2, unit: "U-0502", due: 1, assign: [], requester: "resident" },
+    { title: "CCTV camera offline in the lobby", category: "TRBL", status: "OPEN", priority: "MEDIUM", building: 3, asset: "CCTV Network Video Recorder", due: 3, assign: [3], requester: "Security desk" },
+    { title: "Sump pump float switch", category: "REP", status: "CANCELLED", priority: "LOW", building: 0, asset: "Sump Pump", assign: [0] },
+    { title: "Network switch port failures", category: "TRBL", status: "IN_PROGRESS", priority: "MEDIUM", building: 1, asset: "Core Network Switch", due: 4, assign: [0], requester: "IT team" },
+    { title: "Main LV board thermal scan", category: "INSP", status: "COMPLETED", priority: "MEDIUM", building: 1, asset: "Main LV Distribution Board", due: -4, assign: [0, 3] },
+    { title: "Gym treadmill belt slipping", category: "REP", status: "OPEN", priority: "LOW", building: 2, asset: "Gym Treadmill", due: 10, assign: [6], requester: "resident" },
+    { title: "Repaint corridor walls — Floor 5", category: "MAINT", status: "OPEN", priority: "LOW", building: 3, level: "05", due: 14, assign: [6] },
+    { title: "Deep cleaning after renovation", category: "CLEAN", status: "COMPLETED", priority: "MEDIUM", building: 0, unit: "U-0401", due: -1, assign: [7, 8], requester: "resident" },
+    { title: "Install new door lock", category: "INST", status: "OPEN", priority: "MEDIUM", building: 3, unit: "U-0702", due: -2, assign: [6], requester: "resident" },
+    { title: "Chiller annual service", category: "SERV", status: "ON_HOLD", priority: "MEDIUM", building: 2, asset: "Chiller", due: 5, assign: [3] },
+    { title: "Elevator emergency phone test", category: "TEST", status: "CLOSED", priority: "MEDIUM", building: 3, asset: "Passenger Elevator 2", due: -8, assign: [5] },
+    { title: "Fire panel battery replacement", category: "MAINT", status: "COMPLETED", priority: "HIGH", building: 1, asset: "Fire Alarm Control Panel", due: -6, assign: [4, 0] },
+    { title: "Blocked drain in parking B1", category: "REP", status: "IN_PROGRESS", priority: "MEDIUM", building: 3, level: "B1", due: 0, assign: [2], requester: "Parking attendant" },
+    { title: "Booster pump pressure check", category: "INSP", status: "OPEN", priority: "LOW", building: 1, asset: "Domestic Water Booster Pump", due: 6, assign: [2] },
+    { title: "Office AC thermostat reset", category: "REP", status: "CANCELLED", priority: "LOW", building: 1, asset: "Split AC Unit", assign: [0], requester: "resident" },
+    { title: "Rooftop chiller vibration", category: "TRBL", status: "IN_PROGRESS", priority: "HIGH", building: 0, asset: "Rooftop Chiller", due: -2, assign: [0] },
+    { title: "Generator fuel top-up", category: "SERV", status: "CLOSED", priority: "MEDIUM", building: 2, asset: "Standby Generator", due: -12, assign: [1] },
+];
+
+async function seedWorkOrders(companyId: string) {
+    const HOUR = 3_600_000;
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const categories = await prisma.category.findMany({ where: { companyId, type: "WORK_ORDER" }, select: { id: true, code: true } });
+    const staff = await prisma.staff.findMany({ where: { companyId }, orderBy: { employeeId: "asc" }, select: { id: true, name: true, user: { select: { id: true, name: true } } } });
+    const buildings = await prisma.building.findMany({
+        where: { companyId },
+        orderBy: { code: "asc" },
+        select: {
+            id: true,
+            levels: { select: { id: true, code: true } },
+            units: { select: { id: true, number: true, levelId: true } },
+            assets: { select: { id: true, name: true, assetCode: true, levelId: true, unitId: true, status: true } },
+            residents: { where: { status: "ACTIVE" }, orderBy: { name: "asc" }, select: { id: true } },
+        },
+    });
+    const busyAssets = new Set<string>();
+
+    for (const [i, w] of WORK_ORDERS.entries()) {
+        const b = buildings[w.building];
+
+        // Place: from the asset, the unit or the level
+        const asset = w.asset ? b.assets.find((a) => a.name === w.asset) : undefined;
+        const unit = w.unit ? b.units.find((u) => u.number === w.unit) : undefined;
+        const levelId = asset?.levelId ?? unit?.levelId ?? (w.level ? b.levels.find((l) => l.code === w.level)?.id : undefined) ?? null;
+        const unitId = asset?.unitId ?? unit?.id ?? null;
+
+        const assignees = w.assign.map((n) => staff[n]);
+        // Status changes are done by the first assignee if they can log in, otherwise by the admin
+        const worker = assignees[0]?.user ?? admin;
+        const created = new Date(fromToday(-(30 - i)).getTime() + 8 * HOUR);
+        const started = new Date(created.getTime() + 24 * HOUR);
+        const completed = new Date(fromToday(-(i % 5)).getTime() + 10 * HOUR); // recent → "completed this month"
+        const isStarted = w.status !== "OPEN" && w.status !== "CANCELLED";
+        const isDone = w.status === "COMPLETED" || w.status === "CLOSED";
+        const hours = 1.5 + (i % 4);
+
+        // Timeline rows, oldest first
+        const activity: Prisma.WorkOrderActivityCreateWithoutWorkOrderInput[] = [];
+        const add = (type: Prisma.WorkOrderActivityCreateWithoutWorkOrderInput["type"], message: string, at: Date, by: { id: string; name: string } | null) =>
+            activity.push({ type, message, createdAt: at, actorName: by?.name ?? "System", ...(by ? { user: { connect: { id: by.id } } } : {}) });
+
+        add("CREATED", `Created WO-${String(i + 1).padStart(6, "0")}`, created, admin);
+        if (assignees.length) add("ASSIGNED", `Assigned to ${assignees.map((s) => s.name).join(", ")}`, new Date(created.getTime() + HOUR), admin);
+        if (w.status === "CANCELLED") add("STATUS_CHANGED", "Open → Cancelled: Not needed any more", new Date(created.getTime() + 3 * HOUR), admin);
+        if (isStarted) {
+            add("STATUS_CHANGED", "Open → In Progress", started, worker);
+            if (asset && asset.status === "ACTIVE") add("UPDATED", `Asset ${asset.assetCode} set to Under Maintenance`, started, null);
+        }
+        if (w.status === "ON_HOLD") add("STATUS_CHANGED", "In Progress → On Hold: Waiting for spare parts", new Date(started.getTime() + 4 * HOUR), worker);
+        if (i % 4 === 0) add("COMMENT", "Please keep the resident updated when the work is done.", new Date(created.getTime() + 2 * HOUR), admin);
+        if (isDone) {
+            add("STATUS_CHANGED", "In Progress → Completed: Work done and tested", completed, worker);
+            if (asset && asset.status === "ACTIVE") add("UPDATED", `Asset ${asset.assetCode} back to Active`, completed, null);
+        }
+        if (w.status === "CLOSED") add("STATUS_CHANGED", "Completed → Closed", new Date(completed.getTime() + HOUR), admin);
+
+        // A resident of the building, or a typed name
+        const resident = w.requester === "resident" ? b.residents[i % Math.max(b.residents.length, 1)] : undefined;
+
+        await prisma.workOrder.create({
+            data: {
+                companyId,
+                woNumber: `WO-${String(i + 1).padStart(6, "0")}`,
+                title: w.title,
+                description: `${w.title}. Reported on ${created.toISOString().slice(0, 10)}.`,
+                categoryId: categories.find((c) => c.code === w.category)?.id ?? null,
+                priority: w.priority,
+                status: w.status,
+                buildingId: b.id,
+                levelId,
+                unitId,
+                assetId: asset?.id ?? null,
+                dueDate: w.due === undefined ? null : fromToday(w.due),
+                requesterResidentId: resident?.id ?? null,
+                requesterName: w.requester && w.requester !== "resident" ? w.requester : null,
+                createdById: admin.id,
+                createdAt: created,
+                startedAt: isStarted ? started : null,
+                completedAt: isDone ? completed : null,
+                completionNotes: isDone ? "Work done and tested" : null,
+                laborHours: isDone ? hours : null,
+                laborCost: isDone ? hours * 75 : null,
+                closedAt: w.status === "CLOSED" ? new Date(completed.getTime() + HOUR) : null,
+                closedById: w.status === "CLOSED" ? admin.id : null,
+                assignees: { connect: assignees.map((s) => ({ id: s.id })) },
+                activity: { create: activity },
+            },
+        });
+
+        // Work is happening on the asset → Under Maintenance (same rule as AssetsService.refreshStatus)
+        if (asset && (w.status === "IN_PROGRESS" || w.status === "ON_HOLD")) busyAssets.add(asset.id);
+    }
+
+    await prisma.asset.updateMany({ where: { id: { in: [...busyAssets] }, status: "ACTIVE" }, data: { status: "UNDER_MAINTENANCE" } });
+    return WORK_ORDERS.length;
+}
+
+// ---------- Resident portal login (Requester role) ----------
+
+// The first ACTIVE Unit Owner with an email in Pearl Tower gets a login (password Resident@123)
+async function seedResidentLogin(companyId: string) {
+    const role = await prisma.role.findFirstOrThrow({ where: { companyId, name: "Requester" }, select: { id: true } });
+    const resident = await prisma.resident.findFirstOrThrow({
+        where: { companyId, type: "owner", status: "ACTIVE", email: { not: null }, building: { code: "BLD-001" } },
+        orderBy: { name: "asc" },
+        select: { id: true, name: true, email: true, phone: true, buildingId: true, unitId: true, unit: { select: { levelId: true } } },
+    });
+    const user = await prisma.user.create({
+        data: {
+            companyId,
+            roleId: role.id,
+            email: resident.email!,
+            name: resident.name,
+            phone: resident.phone,
+            passwordHash: await hash("Resident@123", 10),
+            status: "ACTIVE",
+            buildings: { connect: { id: resident.buildingId } },
+        },
+    });
+    await prisma.resident.update({ where: { id: resident.id }, data: { userId: user.id } });
+    return { ...resident, email: resident.email!, userId: user.id, levelId: resident.unit.levelId };
+}
+
+// ---------- Work requests (Maintenance module) ----------
+
+type ResidentLogin = Awaited<ReturnType<typeof seedResidentLogin>>;
+
+// by: "resident" = the seeded resident (their unit unless "area"), "rajesh" = staff EMP-0001 (Pearl Tower)
+type RequestSeed = {
+    title: string;
+    by: "resident" | "rajesh";
+    status: "SUBMITTED" | "APPROVED" | "REJECTED" | "CONVERTED" | "CANCELLED";
+    category: string;
+    priority?: WorkOrderPriority;
+    area?: string; // a common area of Pearl Tower instead of the resident's unit
+    reason?: string; // rejection reason
+    workOrderStatus?: WorkOrderStatus; // CONVERTED → status of the new work order
+};
+
+const WORK_REQUESTS: RequestSeed[] = [
+    { title: "Kitchen tap dripping", by: "resident", status: "SUBMITTED", category: "REP", priority: "MEDIUM" },
+    { title: "Gym air conditioning too weak", by: "resident", status: "SUBMITTED", category: "SERV", area: "A-G02" },
+    { title: "Loose handrail in the staircase", by: "rajesh", status: "SUBMITTED", category: "REP", priority: "HIGH", area: "A-G01" },
+    { title: "Lobby door closes too fast", by: "resident", status: "SUBMITTED", category: "REP", area: "A-G01", priority: "LOW" },
+    { title: "Balcony door hard to close", by: "resident", status: "APPROVED", category: "REP", priority: "MEDIUM" },
+    { title: "Plant room smells of fuel", by: "rajesh", status: "APPROVED", category: "INSP", priority: "URGENT", area: "A-G03" },
+    { title: "Paint my living room", by: "resident", status: "REJECTED", category: "MAINT", reason: "Painting inside a unit is the owner's responsibility under the building rules." },
+    { title: "Replace the lobby sofa", by: "rajesh", status: "REJECTED", category: "OTH", area: "A-G01", reason: "Not a maintenance item — sent to the facilities budget instead." },
+    { title: "No hot water in the bathroom", by: "resident", status: "CONVERTED", category: "REP", priority: "HIGH", workOrderStatus: "IN_PROGRESS" },
+    { title: "Water leaking from the ceiling", by: "resident", status: "CONVERTED", category: "REP", priority: "URGENT", workOrderStatus: "COMPLETED" },
+    { title: "Doorbell not working", by: "resident", status: "CANCELLED", category: "REP", priority: "LOW" },
+];
+
+async function seedWorkRequests(companyId: string, resident: ResidentLogin) {
+    const HOUR = 3_600_000;
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const rajesh = await prisma.staff.findFirstOrThrow({ where: { companyId, employeeId: "EMP-0001" }, select: { id: true, name: true, userId: true } });
+    const categories = await prisma.category.findMany({ where: { companyId, type: "WORK_ORDER" }, select: { id: true, code: true } });
+    const areas = await prisma.unit.findMany({ where: { buildingId: resident.buildingId, category: "AREA" }, select: { id: true, number: true, levelId: true } });
+    let woNumber = await prisma.workOrder.count({ where: { companyId } });
+
+    for (const [i, r] of WORK_REQUESTS.entries()) {
+        const area = r.area ? areas.find((a) => a.number === r.area) : undefined;
+        const byResident = r.by === "resident";
+        const created = new Date(fromToday(-(14 - i)).getTime() + 9 * HOUR);
+        const reviewed = new Date(created.getTime() + 5 * HOUR);
+        const requestNumber = `WR-${String(i + 1).padStart(6, "0")}`;
+        const place = {
+            buildingId: resident.buildingId,
+            levelId: area?.levelId ?? (byResident ? resident.levelId : null),
+            unitId: area?.id ?? (byResident ? resident.unitId : null),
+        };
+        const categoryId = categories.find((c) => c.code === r.category)?.id ?? null;
+
+        // Converted → a new work order created from the request (same data, linked both ways)
+        let workOrderId: string | null = null;
+        if (r.status === "CONVERTED") {
+            woNumber += 1;
+            const done = r.workOrderStatus === "COMPLETED";
+            const number = `WO-${String(woNumber).padStart(6, "0")}`;
+            const wo = await prisma.workOrder.create({
+                data: {
+                    companyId,
+                    woNumber: number,
+                    title: r.title,
+                    description: `${r.title}. Reported by ${resident.name} (${requestNumber}).`,
+                    categoryId,
+                    priority: r.priority ?? null,
+                    status: r.workOrderStatus ?? "OPEN",
+                    ...place,
+                    requesterResidentId: resident.id,
+                    createdById: admin.id,
+                    createdAt: reviewed,
+                    startedAt: new Date(reviewed.getTime() + 20 * HOUR),
+                    completedAt: done ? new Date(reviewed.getTime() + 30 * HOUR) : null,
+                    completionNotes: done ? "Pipe joint replaced and ceiling dried" : null,
+                    assignees: { connect: { id: rajesh.id } },
+                    activity: {
+                        create: [
+                            { type: "CREATED", message: `Created ${number}`, actorName: admin.name, user: { connect: { id: admin.id } }, createdAt: reviewed },
+                            { type: "UPDATED", message: `Created from request ${requestNumber} (by ${resident.name})`, actorName: admin.name, user: { connect: { id: admin.id } }, createdAt: reviewed },
+                            { type: "ASSIGNED", message: `Assigned to ${rajesh.name}`, actorName: admin.name, user: { connect: { id: admin.id } }, createdAt: reviewed },
+                            { type: "STATUS_CHANGED", message: "Open → In Progress", actorName: rajesh.name, createdAt: new Date(reviewed.getTime() + 20 * HOUR) },
+                            ...(done
+                                ? [{ type: "STATUS_CHANGED" as const, message: "In Progress → Completed: Pipe joint replaced and ceiling dried", actorName: rajesh.name, createdAt: new Date(reviewed.getTime() + 30 * HOUR) }]
+                                : []),
+                        ],
+                    },
+                },
+            });
+            workOrderId = wo.id;
+        }
+
+        const reviewedStatus = r.status === "APPROVED" || r.status === "REJECTED" || r.status === "CONVERTED";
+        await prisma.workRequest.create({
+            data: {
+                companyId,
+                requestNumber,
+                title: r.title,
+                description: `${r.title}. Please check as soon as possible.`,
+                categoryId,
+                priority: r.priority ?? null,
+                status: r.status,
+                ...place,
+                requestedById: byResident ? resident.userId : rajesh.userId,
+                requesterName: byResident ? resident.name : rajesh.name,
+                requesterResidentId: byResident ? resident.id : null,
+                requesterStaffId: byResident ? null : rajesh.id,
+                reviewedById: reviewedStatus ? admin.id : null,
+                reviewedAt: reviewedStatus ? reviewed : null,
+                rejectionReason: r.reason ?? null,
+                workOrderId,
+                createdAt: created,
+            },
+        });
+    }
+    return WORK_REQUESTS.length;
 }
 
 // Run, then always close the connection

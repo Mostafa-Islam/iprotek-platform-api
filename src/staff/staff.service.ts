@@ -6,22 +6,33 @@
  *          - employee ID (EMP-0001) generated here, unique per company (one automatic retry on a race)
  *          - email unique per company when given
  *          - every building must belong to the company (400)
+ *          - portal access = a User (login) linked by Staff.userId (one staff ↔ one user), rules in
+ *            PortalAccessService (shared with residents): give / resend link / remove (login INACTIVE, kept)
+ *          - deactivating staff also deactivates their login
+ *          - staff with ANY work order can't be deleted (409 → deactivate instead);
+ *            deleting staff with a login deactivates the login in the same transaction
+ *          Core reads the work-order table through Prisma only for that guard (CLAUDE.md §3.1).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../generated/prisma/client.js";
 import { nextCode, withCodeRetry } from "../common/codes.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
+import { PortalAccessService } from "../auth/portal-access.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import type { StaffDto, StaffFilterDto } from "./staff.schema.js";
 
-// Buildings read back with each staff member (names for the list)
+// Buildings read back with each staff member (names for the list) + the login status ("Portal" badge)
 const LIST_INCLUDE = {
     buildings: { select: { id: true, code: true, name: true }, orderBy: { code: "asc" } },
+    user: { select: { status: true } },
 } satisfies Prisma.StaffInclude;
 
 @Injectable()
 export class StaffService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly portal: PortalAccessService, // core: login rules shared with residents
+    ) { }
 
     // Staff of the company, optionally working in one building / with one skill / one status
     findAll(companyCode: string, filter: StaffFilterDto) {
@@ -79,25 +90,73 @@ export class StaffService {
         );
     }
 
-    // Activate / deactivate (e.g. left the company)
+    // Activate / deactivate (e.g. left the company). Deactivating also locks their login;
+    // activating does NOT restore it ("Give portal access" does).
     async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE") {
-        await this.findInCompany(companyCode, id);
-        return this.prisma.staff.update({ where: { id }, data: { status } });
+        const staff = await this.findInCompany(companyCode, id);
+        return this.prisma.$transaction(async (tx) => {
+            if (status === "INACTIVE" && staff.userId) await this.portal.lock(tx, staff.userId);
+            return tx.staff.update({ where: { id }, data: { status } });
+        });
     }
 
-    // Deletes a staff member
+    // Deletes a staff member — not while they have ANY work order (their name is in its history)
     async remove(companyCode: string, id: string) {
-        await this.findInCompany(companyCode, id);
-        // TODO (Step 21): block delete while the staff member has work orders (409) — deactivate instead
-        await this.prisma.staff.delete({ where: { id } });
+        const staff = await this.findInCompany(companyCode, id);
+        const workOrders = await this.prisma.workOrder.count({ where: { assignees: { some: { id } } } });
+        if (workOrders > 0) {
+            throw new ConflictException(`${staff.name} has ${workOrders} work order(s) — deactivate instead of deleting`);
+        }
+        await this.prisma.$transaction(async (tx) => {
+            if (staff.userId) await this.portal.lock(tx, staff.userId); // the login stays, inactive
+            await tx.staff.delete({ where: { id } });
+        });
         return { ok: true };
+    }
+
+    // ---------- Portal access (login) — rules live once in PortalAccessService ----------
+
+    // Gives the staff member a login (staff must be ACTIVE). Returns the activation token, or null when re-activated.
+    async grantPortalAccess(companyCode: string, id: string, roleId: string) {
+        const staff = await this.prisma.staff.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: {
+                name: true, email: true, phone: true, jobTitle: true, idType: true, idNumber: true, status: true, companyId: true,
+                buildings: { select: { id: true } },
+                user: { select: { id: true, status: true, passwordHash: true } },
+            },
+        });
+        if (!staff) throw new NotFoundException("Staff member not found");
+        if (staff.status !== "ACTIVE") throw new BadRequestException("Activate this staff member first");
+
+        return this.portal.grant(
+            companyCode,
+            { ...staff, label: "staff member", buildingIds: staff.buildings.map((b) => b.id) },
+            roleId,
+            (tx, userId) => tx.staff.update({ where: { id }, data: { userId } }),
+        );
+    }
+
+    // New activation link for a login that was never activated
+    async resendPortalLink(companyCode: string, id: string) {
+        const staff = await this.findInCompany(companyCode, id);
+        return this.portal.resendLink(staff.userId);
+    }
+
+    // The login becomes INACTIVE and stays linked (its name stays on work orders and activity)
+    async removePortalAccess(companyCode: string, currentUserId: string, id: string) {
+        const staff = await this.findInCompany(companyCode, id);
+        return this.portal.remove(staff, currentUserId);
     }
 
     // ---------- Private helpers ----------
 
     // Staff member of this company by id (from the URL) → 404 if missing
     private async findInCompany(companyCode: string, id: string) {
-        const staff = await this.prisma.staff.findFirst({ where: { id, company: { code: companyCode } }, select: { id: true } });
+        const staff = await this.prisma.staff.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: { id: true, name: true, userId: true },
+        });
         if (!staff) throw new NotFoundException("Staff member not found");
         return staff;
     }

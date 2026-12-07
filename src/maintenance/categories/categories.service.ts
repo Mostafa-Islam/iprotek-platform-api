@@ -3,7 +3,7 @@
  * Purpose: Categories of the company for 4 types: ASSET, PART, WORK_ORDER, PM
  *          (managed in Settings → Categories).
  *          Rules: name (any case) and code unique per company AND type (409);
- *          type and code can't change; a category in use can't be deleted (409).
+ *          type and code can't change; a category in use (assets, work orders) can't be deleted (409).
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { CategoryType } from "../../generated/prisma/client.js";
@@ -23,10 +23,10 @@ export class CategoriesService {
         const rows = await this.prisma.category.findMany({
             where: { company: { code: companyCode }, ...(filter.type ? { type: filter.type } : {}) },
             orderBy: [{ type: "asc" }, { name: "asc" }],
-            include: { _count: { select: { assets: true } } },
+            include: { _count: { select: { assets: true, workOrders: true } } },
         });
-        // TODO (Steps 21+): add work orders / parts / PM plans to usedBy
-        return rows.map(({ _count, ...c }) => ({ ...c, usedBy: _count.assets }));
+        // TODO (parts, PPM): add their counts to usedBy
+        return rows.map(({ _count, ...c }) => ({ ...c, usedBy: _count.assets + _count.workOrders }));
     }
 
     async create(companyCode: string, dto: CategoryDto) {
@@ -58,7 +58,11 @@ export class CategoriesService {
         if (assets > 0) {
             throw new ConflictException(`This category is used by ${assets} asset(s) — move them to another category first`);
         }
-        // TODO (Steps 21+): same check for work orders, parts and PM plans
+        const workOrders = await this.prisma.workOrder.count({ where: { categoryId: id } });
+        if (workOrders > 0) {
+            throw new ConflictException(`This category is used by ${workOrders} work order(s) — move them to another category first`);
+        }
+        // TODO (parts, PPM): same check for parts and PM plans
         await this.prisma.category.delete({ where: { id } });
         return { ok: true };
     }

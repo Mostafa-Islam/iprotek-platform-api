@@ -4,12 +4,13 @@
  *          unit occupancy in sync.
  */
 import { Module } from "@nestjs/common";
+import { AuthModule } from "../auth/auth.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { ResidentsController } from "./residents.controller.js";
 import { ResidentsService } from "./residents.service.js";
 
 @Module({
-    imports: [LocationsModule],
+    imports: [LocationsModule, AuthModule], // UnitsService · PortalAccessService
     controllers: [ResidentsController],
     providers: [ResidentsService],
 })

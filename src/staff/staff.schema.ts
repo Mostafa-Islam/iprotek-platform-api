@@ -38,7 +38,11 @@ export const staffFilterSchema = z.object({
     status: z.enum(["ACTIVE", "INACTIVE"]).optional(),
 });
 
+// Body of POST /staff/:id/portal-access: the role of the new login (the form preselects Technician)
+export const portalAccessSchema = z.object({ roleId: z.uuid("Select a role") });
+
 // TypeScript types made from the schemas
 export type StaffDto = z.infer<typeof staffSchema>;
 export type StaffStatusDto = z.infer<typeof staffStatusSchema>;
 export type StaffFilterDto = z.infer<typeof staffFilterSchema>;
+export type PortalAccessDto = z.infer<typeof portalAccessSchema>;

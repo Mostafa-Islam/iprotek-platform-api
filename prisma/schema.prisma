@@ -36,7 +36,7 @@ enum ResidentType {
   tenant_member
 }
 
-// Asset lifecycle. Step 21: UNDER_MAINTENANCE will be set/cleared automatically by work orders.
+// Asset lifecycle. UNDER_MAINTENANCE is set / cleared automatically by work orders (never by hand).
 enum AssetStatus {
   ACTIVE
   UNDER_MAINTENANCE
@@ -82,8 +82,10 @@ model Company {
   settings CompanySetting[]
 
   // Maintenance module
-  categories Category[]
-  assets     Asset[]
+  categories   Category[]
+  assets       Asset[]
+  workOrders   WorkOrder[]
+  workRequests WorkRequest[]
 }
 
 // Building owned by one company
@@ -107,13 +109,15 @@ model Building {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  levels    Level[]
-  units     Unit[]
-  admins    User[] // admins with access to this building ("assigned" scope)
-  residents Resident[]
-  staff     Staff[]    @relation("StaffBuildings") // staff who work in this building
-  assets    Asset[]
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  levels       Level[]
+  units        Unit[]
+  admins       User[] // admins with access to this building ("assigned" scope)
+  residents    Resident[]
+  staff        Staff[]       @relation("StaffBuildings") // staff who work in this building
+  assets       Asset[]
+  workOrders   WorkOrder[]
+  workRequests WorkRequest[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -130,10 +134,12 @@ model Level {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
-  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
-  units    Unit[]
-  assets   Asset[]
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building     Building      @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  units        Unit[]
+  assets       Asset[]
+  workOrders   WorkOrder[]
+  workRequests WorkRequest[]
 
   @@unique([buildingId, code])
   @@index([companyId])
@@ -157,8 +163,10 @@ model Unit {
   building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
   level    Level    @relation(fields: [levelId], references: [id], onDelete: Cascade)
 
-  residents Resident[] // people living in / owning / renting this unit
-  assets    Asset[] // equipment installed here (AC, pumps…)
+  residents    Resident[] // people living in / owning / renting this unit
+  assets       Asset[] // equipment installed here (AC, pumps…)
+  workOrders   WorkOrder[]
+  workRequests WorkRequest[]
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -185,11 +193,17 @@ model User {
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
 
-  company         Company?         @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  role            Role?            @relation(fields: [roleId], references: [id], onDelete: SetNull)
-  buildings       Building[] // building access (many-to-many, Prisma creates the join table)
-  staff           Staff? // optional: this login belongs to a staff member (no UI yet)
-  settingsUpdated CompanySetting[] // settings this admin saved last
+  company              Company?            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role                 Role?               @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  buildings            Building[] // building access (many-to-many, Prisma creates the join table)
+  staff                Staff? // optional: this login belongs to a staff member (no UI yet)
+  settingsUpdated      CompanySetting[] // settings this admin saved last
+  workOrdersCreated    WorkOrder[]         @relation("WorkOrderCreatedBy")
+  workOrdersClosed     WorkOrder[]         @relation("WorkOrderClosedBy")
+  workOrderActivity    WorkOrderActivity[]
+  resident             Resident?           @relation("ResidentLogin") // login of a resident (portal access)
+  workRequestsMade     WorkRequest[]       @relation("WorkRequestRequestedBy")
+  workRequestsReviewed WorkRequest[]       @relation("WorkRequestReviewedBy")
 
   @@index([companyId])
 }
@@ -230,6 +244,7 @@ model Resident {
   tags       String[]
   status     RecordStatus @default(ACTIVE) // PENDING = invited to the app (later)
   appMember  Boolean      @default(true) // has the mobile app → "Members" tab
+  userId     String?      @unique // portal login (Requester role) — one resident ↔ one user
   moveInDate DateTime?    @db.Date
   leaseStart DateTime?    @db.Date // tenant types only
   leaseEnd   DateTime?    @db.Date
@@ -241,6 +256,10 @@ model Resident {
   company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   building Building @relation(fields: [buildingId], references: [id], onDelete: NoAction)
   unit     Unit     @relation(fields: [unitId], references: [id], onDelete: NoAction)
+
+  workOrdersRequested WorkOrder[] // work orders this resident asked for
+  workRequests        WorkRequest[] // work requests this resident sent
+  user                User?         @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
   @@index([companyId])
@@ -266,13 +285,15 @@ model Staff {
   idNumber   String?
   skills     String[] // Electrical, Plumbing, HVAC… (list in staff.schema.ts)
   status     RecordStatus @default(ACTIVE)
-  userId     String?      @unique // optional link to an admin login (no UI yet)
+  userId     String?      @unique // portal login (Staff → Give portal access)
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
 
-  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  user      User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
-  buildings Building[] @relation("StaffBuildings") // where they work (many-to-many)
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  buildings    Building[]    @relation("StaffBuildings") // where they work (many-to-many)
+  workOrders   WorkOrder[]   @relation("WorkOrderAssignees") // work orders assigned to them
+  workRequests WorkRequest[] // work requests this staff member sent
 
   @@unique([companyId, employeeId])
   @@unique([companyId, email])
@@ -302,8 +323,10 @@ model Category {
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  assets  Asset[] // only for type ASSET (checked by the API)
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  assets       Asset[] // only for type ASSET (checked by the API)
+  workOrders   WorkOrder[] // only for type WORK_ORDER (checked by the API)
+  workRequests WorkRequest[] // only for type WORK_ORDER
 
   @@unique([companyId, type, name])
   @@unique([companyId, type, code])
@@ -342,6 +365,8 @@ model Asset {
   level    Level?   @relation(fields: [levelId], references: [id], onDelete: NoAction)
   unit     Unit?    @relation(fields: [unitId], references: [id], onDelete: NoAction)
 
+  workOrders WorkOrder[]
+
   @@unique([companyId, assetCode])
   @@index([companyId])
   @@index([categoryId])
@@ -367,4 +392,172 @@ model CompanySetting {
 
   @@unique([companyId, key])
   @@index([companyId])
+}
+
+// ---------- Maintenance module: work orders ----------
+
+enum WorkOrderPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+// Flow (enforced by the API, src/maintenance/work-orders/work-order-status.ts):
+// OPEN → IN_PROGRESS ↔ ON_HOLD → COMPLETED → CLOSED (approval); COMPLETED → IN_PROGRESS (reopen);
+// OPEN / IN_PROGRESS / ON_HOLD → CANCELLED. CLOSED and CANCELLED are final.
+enum WorkOrderStatus {
+  OPEN
+  IN_PROGRESS
+  ON_HOLD
+  COMPLETED
+  CLOSED
+  CANCELLED
+}
+
+enum WorkOrderActivityType {
+  CREATED
+  UPDATED
+  STATUS_CHANGED
+  ASSIGNED
+  COMMENT
+}
+
+// Work order = a job for staff: where (building / level / unit / asset), what, who, by when
+model WorkOrder {
+  id                  String             @id @default(uuid())
+  companyId           String
+  woNumber            String // WO-000001, generated by the API, unique per company
+  title               String
+  description         String?
+  categoryId          String? // Category of type WORK_ORDER
+  priority            WorkOrderPriority? // null = no priority (field optional / disabled in settings)
+  status              WorkOrderStatus    @default(OPEN)
+  buildingId          String
+  levelId             String?
+  unitId              String?
+  assetId             String? // must be in the same building
+  dueDate             DateTime?          @db.Date
+  requesterResidentId String? // a resident…
+  requesterName       String? // …or a typed name (never both)
+  createdById         String?
+  startedAt           DateTime? // first time IN_PROGRESS
+  completedAt         DateTime? // cleared on reopen
+  closedAt            DateTime?
+  closedById          String?
+  laborHours          Decimal?           @db.Decimal(6, 2) // only when "includeLaborCosts" is on
+  laborCost           Decimal?           @db.Decimal(12, 2) // QAR
+  completionNotes     String?
+  signatureName       String? // typed name on close (when "requireSignatureOnClose" is on)
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  // NoAction like assets / residents (company delete still cascades); users SetNull so deleting
+  // an admin keeps the work order (names stay in the activity timeline)
+  company   Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category  Category?           @relation(fields: [categoryId], references: [id], onDelete: NoAction)
+  building  Building            @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  level     Level?              @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit      Unit?               @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  asset     Asset?              @relation(fields: [assetId], references: [id], onDelete: NoAction)
+  requester Resident?           @relation(fields: [requesterResidentId], references: [id], onDelete: NoAction)
+  createdBy User?               @relation("WorkOrderCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  closedBy  User?               @relation("WorkOrderClosedBy", fields: [closedById], references: [id], onDelete: SetNull)
+  assignees Staff[]             @relation("WorkOrderAssignees") // many-to-many
+  activity  WorkOrderActivity[]
+  request   WorkRequest? // the work request it was converted from (if any)
+
+  @@unique([companyId, woNumber])
+  @@index([companyId])
+  @@index([status])
+  @@index([buildingId])
+  @@index([assetId])
+}
+
+// Timeline of a work order (first step towards audit trails)
+model WorkOrderActivity {
+  id          String                @id @default(uuid())
+  workOrderId String
+  type        WorkOrderActivityType
+  message     String
+  userId      String? // null = done by the system (e.g. asset status automation)
+  actorName   String // copy of the name at that time ("System" for automation) → survives user delete
+  createdAt   DateTime              @default(now())
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  user      User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([workOrderId])
+}
+
+// ---------- Maintenance module: work requests ----------
+
+// Flow (enforced by the API, src/maintenance/work-requests/work-request-status.ts):
+// SUBMITTED → APPROVED → CONVERTED; SUBMITTED → CONVERTED; SUBMITTED / APPROVED → REJECTED;
+// SUBMITTED → CANCELLED (the requester withdraws it). REJECTED / CONVERTED / CANCELLED are final.
+enum WorkRequestStatus {
+  SUBMITTED
+  APPROVED
+  REJECTED
+  CONVERTED
+  CANCELLED
+}
+
+// Work request = a problem reported by a requester (resident or staff with a login).
+// A reviewer approves / rejects it or converts it into ONE work order.
+model WorkRequest {
+  id                  String             @id @default(uuid())
+  companyId           String
+  requestNumber       String // WR-000001, generated by the API, unique per company
+  title               String
+  description         String
+  categoryId          String? // Category of type WORK_ORDER
+  priority            WorkOrderPriority? // the requester's suggestion
+  status              WorkRequestStatus  @default(SUBMITTED)
+  buildingId          String
+  levelId             String?
+  unitId              String? // their unit or a common area
+  requestedById       String? // the requester's login (SetNull: the copy below keeps the name)
+  requesterName       String // copy of the requester's name
+  requesterResidentId String? // filled from the login when it belongs to a resident…
+  requesterStaffId    String? // …or to a staff member
+  reviewedById        String?
+  reviewedAt          DateTime?
+  rejectionReason     String?
+  workOrderId         String?            @unique // set once on conversion → never twice
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  company           Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category          Category?          @relation(fields: [categoryId], references: [id], onDelete: NoAction)
+  building          Building           @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  level             Level?             @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit              Unit?              @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  requestedBy       User?              @relation("WorkRequestRequestedBy", fields: [requestedById], references: [id], onDelete: SetNull)
+  reviewedBy        User?              @relation("WorkRequestReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  requesterResident Resident?          @relation(fields: [requesterResidentId], references: [id], onDelete: SetNull)
+  requesterStaff    Staff?             @relation(fields: [requesterStaffId], references: [id], onDelete: SetNull)
+  workOrder         WorkOrder?         @relation(fields: [workOrderId], references: [id], onDelete: NoAction)
+  photos            WorkRequestPhoto[]
+
+  @@unique([companyId, requestNumber])
+  @@index([companyId])
+  @@index([status])
+  @@index([buildingId])
+  @@index([requestedById])
+}
+
+// Photo of a work request; the file is on disk (StorageService, uploads/), only its name is here
+model WorkRequestPhoto {
+  id            String   @id @default(uuid())
+  workRequestId String
+  fileName      String // original name (shown)
+  storedName    String // path inside the storage, e.g. work-requests/<company>/<uuid>.jpg
+  mimeType      String // image/jpeg | image/png | image/webp (from the magic bytes)
+  size          Int // bytes
+  createdAt     DateTime @default(now())
+
+  workRequest WorkRequest @relation(fields: [workRequestId], references: [id], onDelete: Cascade)
+
+  @@index([workRequestId])
 }

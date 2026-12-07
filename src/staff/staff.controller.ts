@@ -6,16 +6,24 @@
  *          POST   /staff                             → add (EMP-0001 generated)     (staff.create)
  *          PATCH  /staff/:id                         → edit                         (staff.edit)
  *          PATCH  /staff/:id/status                  → activate / deactivate        (staff.edit)
- *          DELETE /staff/:id                         → delete                       (staff.delete)
+ *          DELETE /staff/:id                         → delete (not with work orders) (staff.delete)
+ *          POST   /staff/:id/portal-access           → give a login {roleId}        (admins.create)
+ *          POST   /staff/:id/portal-access/resend    → new activation link          (admins.edit)
+ *          DELETE /staff/:id/portal-access           → login becomes inactive       (admins.edit)
+ *          (A login is an admin account → the admins permissions apply.)
  */
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import type { JwtPayload } from "../auth/auth.types.js";
+import { CurrentUser } from "../auth/current-user.decorator.js";
 import { RequirePermission } from "../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../common/zod-validation.pipe.js";
 import {
+    portalAccessSchema,
     staffFilterSchema,
     staffSchema,
     staffStatusSchema,
+    type PortalAccessDto,
     type StaffDto,
     type StaffFilterDto,
     type StaffStatusDto,
@@ -69,5 +77,30 @@ export class StaffController {
     @Delete(":id")
     remove(@CurrentCompany() companyCode: string, @Param("id", ParseUUIDPipe) id: string) {
         return this.staff.remove(companyCode, id);
+    }
+
+    // ---------- Portal access (a login = an admin account) ----------
+
+    @RequirePermission("admins.create")
+    @Post(":id/portal-access")
+    grantPortalAccess(
+        @CurrentCompany() companyCode: string,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Body(new ZodValidationPipe(portalAccessSchema)) dto: PortalAccessDto,
+    ) {
+        return this.staff.grantPortalAccess(companyCode, id, dto.roleId);
+    }
+
+    @RequirePermission("admins.edit")
+    @HttpCode(200)
+    @Post(":id/portal-access/resend")
+    resendPortalLink(@CurrentCompany() companyCode: string, @Param("id", ParseUUIDPipe) id: string) {
+        return this.staff.resendPortalLink(companyCode, id);
+    }
+
+    @RequirePermission("admins.edit")
+    @Delete(":id/portal-access")
+    removePortalAccess(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string) {
+        return this.staff.removePortalAccess(companyCode, user.sub, id);
     }
 }

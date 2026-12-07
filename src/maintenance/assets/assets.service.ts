@@ -6,15 +6,21 @@
  *          - category must be the company's AND of type ASSET (400)
  *          - location: building of the company, level in that building, unit on that level (400)
  *            → UnitsService.assertPlace (core rule, shared)
- *          - status is edited by hand for now.
- *            Step 21: UNDER_MAINTENANCE will be set/cleared automatically by work orders.
+ *          - status ACTIVE / OUT_OF_SERVICE / DISPOSED is manual; UNDER_MAINTENANCE belongs to work orders:
+ *            refreshStatus() sets it while a work order on the asset is IN_PROGRESS / ON_HOLD and clears it
+ *            after; a manual change to or from UNDER_MAINTENANCE → 400
+ *          - an asset with work orders can't be deleted (409) or moved to another building while a
+ *            work order is still open (409)
  */
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { AssetDto, AssetFilterDto } from "./asset.schema.js";
+
+// Shown when someone tries to set / clear Under Maintenance by hand
+const AUTO_STATUS_MESSAGE = "Under Maintenance is set automatically by work orders — it can't be changed by hand";
 
 // "2026-03-01" → Date; empty → null
 const toDate = (d?: string | null) => (d ? new Date(d) : null);
@@ -53,6 +59,7 @@ export class AssetsService {
 
     // Adds an asset with the next free asset code
     async create(companyCode: string, dto: AssetDto) {
+        if (dto.status === "UNDER_MAINTENANCE") throw new BadRequestException(AUTO_STATUS_MESSAGE);
         const place = await this.units.assertPlace(companyCode, dto);
         await this.assertCategory(companyCode, dto.categoryId);
 
@@ -67,7 +74,19 @@ export class AssetsService {
 
     // Edits an asset (the code never changes; it may move to another place)
     async update(companyCode: string, id: string, dto: AssetDto) {
-        await this.findInCompany(companyCode, id);
+        const current = await this.findInCompany(companyCode, id);
+
+        // Under Maintenance is owned by work orders: no manual change to or from it
+        if ((current.status === "UNDER_MAINTENANCE") !== (dto.status === "UNDER_MAINTENANCE")) {
+            throw new BadRequestException(AUTO_STATUS_MESSAGE);
+        }
+
+        // Moving to another building would leave its open work orders in the old one
+        if (dto.buildingId !== current.buildingId) {
+            const open = await this.prisma.workOrder.count({ where: { assetId: id, status: { in: ["OPEN", "IN_PROGRESS", "ON_HOLD"] } } });
+            if (open > 0) throw new ConflictException(`This asset has ${open} open work order(s) — finish or cancel them before moving it to another building`);
+        }
+
         const { companyId: _companyId, ...place } = await this.units.assertPlace(companyCode, dto);
         await this.assertCategory(companyCode, dto.categoryId);
         return this.prisma.asset.update({ where: { id }, data: { ...toData(dto), ...place } });
@@ -76,16 +95,40 @@ export class AssetsService {
     // Deletes an asset
     async remove(companyCode: string, id: string) {
         await this.findInCompany(companyCode, id);
-        // TODO (Step 21): block delete while the asset has work orders / PPM plans (409) — dispose instead
+        const orders = await this.prisma.workOrder.count({ where: { assetId: id } });
+        if (orders > 0) throw new ConflictException(`This asset has ${orders} work order(s) — set it to Disposed instead of deleting`);
+        // TODO (PPM): same check for PPM plans
         await this.prisma.asset.delete({ where: { id } });
         return { ok: true };
+    }
+
+    // Work-order automation (called inside the work order's transaction), per asset:
+    // a work order IN_PROGRESS / ON_HOLD → ACTIVE becomes UNDER_MAINTENANCE;
+    // none left → UNDER_MAINTENANCE goes back to ACTIVE. OUT_OF_SERVICE / DISPOSED are never touched.
+    // Returns the changes, so the work order can log them in its activity.
+    async refreshStatus(tx: Prisma.TransactionClient, assetIds: (string | null | undefined)[]) {
+        const changes: { assetCode: string; status: "ACTIVE" | "UNDER_MAINTENANCE" }[] = [];
+        for (const assetId of new Set(assetIds.filter((a): a is string => !!a))) {
+            const asset = await tx.asset.findUnique({ where: { id: assetId }, select: { status: true, assetCode: true } });
+            if (!asset) continue;
+            const busy = await tx.workOrder.count({ where: { assetId, status: { in: ["IN_PROGRESS", "ON_HOLD"] } } });
+            const next = busy > 0 && asset.status === "ACTIVE" ? "UNDER_MAINTENANCE" : busy === 0 && asset.status === "UNDER_MAINTENANCE" ? "ACTIVE" : null;
+            if (next) {
+                await tx.asset.update({ where: { id: assetId }, data: { status: next } });
+                changes.push({ assetCode: asset.assetCode, status: next });
+            }
+        }
+        return changes;
     }
 
     // ---------- Private helpers ----------
 
     // Asset of this company by id (from the URL) → 404
     private async findInCompany(companyCode: string, id: string) {
-        const asset = await this.prisma.asset.findFirst({ where: { id, company: { code: companyCode } }, select: { id: true } });
+        const asset = await this.prisma.asset.findFirst({
+            where: { id, company: { code: companyCode } },
+            select: { id: true, status: true, buildingId: true },
+        });
         if (!asset) throw new NotFoundException("Asset not found");
         return asset;
     }

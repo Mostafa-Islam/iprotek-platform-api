@@ -4,10 +4,11 @@
  *          the seed uses it for IMS now; the Super Admin "create company" will reuse it later.
  *          - Full Access Administrator (locked, "*", scope all) — the only one that can edit settings
  *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance
- *          - Technician (scope own): work orders view / edit, assets view, PPM view
+ *          - Technician (scope own): work orders view / edit, assets view, PPM view, send work requests
  *          - Auditor (scope all): every *.view and *.export
+ *          - Requester (scope own): send work requests and see only their own (residents' logins)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
- *          Note: the "own" scope is stored but not enforced yet (comes with work orders).
+ *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
 import type { DataScope, Prisma } from "../generated/prisma/client.js";
 import { ALL_PERMISSIONS, modulePermissions } from "../auth/permission-list.js";
@@ -48,7 +49,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Works on the work orders assigned to them",
         scope: "own",
         locked: false,
-        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view"],
+        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "work-requests.view", "work-requests.create"],
     },
     {
         name: "Auditor",
@@ -56,6 +57,13 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         scope: "all",
         locked: false,
         permissions: ALL_PERMISSIONS.filter((p) => p.endsWith(".view") || p.endsWith(".export")),
+    },
+    {
+        name: "Requester",
+        description: "Residents and others who report problems: sends work requests and sees only their own",
+        scope: "own",
+        locked: false,
+        permissions: ["work-requests.view", "work-requests.create"],
     },
 ];
 

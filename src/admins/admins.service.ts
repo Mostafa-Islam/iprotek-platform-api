@@ -5,12 +5,9 @@
  *          Never returns passwordHash.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
-import { hashToken, newToken } from "../auth/token.util.js";
+import { ACTIVATION_LINK_MS, hashToken, newToken } from "../auth/token.util.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import type { AdminDto } from "./admin.schema.js";
-
-// Activation links work for 7 days
-const LINK_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class AdminsService {
@@ -37,6 +34,8 @@ export class AdminsService {
                 updatedAt: true,
                 lastLoginAt: true,
                 buildings: { select: { id: true } },
+                staff: { select: { employeeId: true } }, // linked staff member → "Staff" badge
+                resident: { select: { unit: { select: { number: true } } } }, // linked resident → "Resident" badge
             },
         });
     }
@@ -59,7 +58,7 @@ export class AdminsService {
                 email,
                 status: "PENDING", // becomes ACTIVE when they set a password
                 activationTokenHash: hashToken(token),
-                activationExpiresAt: new Date(Date.now() + LINK_LIFETIME_MS),
+                activationExpiresAt: new Date(Date.now() + ACTIVATION_LINK_MS),
                 company: { connect: { code: companyCode } },
                 role: { connect: { id: roleId } },
                 buildings: { connect: buildingIds.map((id) => ({ id })) },
@@ -127,7 +126,7 @@ export class AdminsService {
             where: { id },
             data: {
                 activationTokenHash: hashToken(token),
-                activationExpiresAt: new Date(Date.now() + LINK_LIFETIME_MS),
+                activationExpiresAt: new Date(Date.now() + ACTIVATION_LINK_MS),
             },
         });
 

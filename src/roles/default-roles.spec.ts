@@ -37,4 +37,10 @@ describe("default roles", () => {
     it("has no duplicate permission names in the list", () => {
         expect(new Set(ALL_PERMISSIONS).size).toBe(ALL_PERMISSIONS.length);
     });
+
+    it("give the Requester only work-request view / create with the own scope", () => {
+        const requester = DEFAULT_ROLES.find((r) => r.name === "Requester")!;
+        expect(requester.scope).toBe("own");
+        expect([...requester.permissions].sort()).toEqual(["work-requests.create", "work-requests.view"]);
+    });
 });

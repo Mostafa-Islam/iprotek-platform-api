@@ -19,6 +19,7 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         assets: CRUD,
         categories: ["view", "create", "edit", "delete"],
         "work-orders": ALL,
+        "work-requests": ["view", "create", "approve"], // approve = review: approve / reject / convert
         ppm: ALL,
         "spare-parts": CRUD,
     },
