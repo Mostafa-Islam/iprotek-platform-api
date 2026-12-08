@@ -9,9 +9,11 @@
  *          Every change refreshes unit.occupied in the same transaction (UnitsService.refreshOccupancy).
  *          Portal access (login, Requester role) via PortalAccessService — same rules as staff;
  *          deactivating or deleting a resident locks their login.
+ *          create takes an optional `db` (a caller's transaction, used by bulk import); it never touches logins.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, RecordStatus, ResidentType } from "../generated/prisma/client.js";
+import { inTransaction, type Db } from "../common/db.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
 import { UnitsService } from "../locations/units/units.service.js";
 import { PortalAccessService } from "../auth/portal-access.service.js";
@@ -76,14 +78,15 @@ export class ResidentsService {
     }
 
     // Adds a resident (ACTIVE) and marks the unit as occupied
-    async create(companyCode: string, dto: ResidentDto) {
-        const unit = await this.findUnit(companyCode, dto.unitId);
-        await this.assertEmailFree(unit.companyId, dto.email);
-        await this.assertRules(unit, dto.type);
+    // db = a caller's transaction (bulk import: an owner earlier in the file counts for a member later)
+    async create(companyCode: string, dto: ResidentDto, db: Db = this.prisma) {
+        const unit = await this.findUnit(companyCode, dto.unitId, db);
+        await this.assertEmailFree(unit.companyId, dto.email, undefined, db);
+        await this.assertRules(unit, dto.type, undefined, db);
 
         return withUniqueCheck(
             () =>
-                this.prisma.$transaction(async (tx) => {
+                inTransaction(db, async (tx) => {
                     const resident = await tx.resident.create({
                         data: { ...toData(dto), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id },
                     });
@@ -215,8 +218,8 @@ export class ResidentsService {
     }
 
     // Unit from the BODY: must be in this company (400) and a real unit, not a common area (400)
-    private async findUnit(companyCode: string, unitId: string) {
-        const unit = await this.prisma.unit.findFirst({
+    private async findUnit(companyCode: string, unitId: string, db: Db = this.prisma) {
+        const unit = await db.unit.findFirst({
             where: { id: unitId, company: { code: companyCode } },
             select: { id: true, number: true, category: true, buildingId: true, companyId: true },
         });
@@ -228,12 +231,12 @@ export class ResidentsService {
     }
 
     // One current Owner / Master Tenant per unit; members need their current primary
-    private async assertRules(unit: { id: string; number: string }, type: ResidentType, exceptId?: string) {
+    private async assertRules(unit: { id: string; number: string }, type: ResidentType, exceptId?: string, db: Db = this.prisma) {
         const notMe = exceptId ? { id: { not: exceptId } } : {};
 
         // Primary types: only one current holder per unit
         if (MEMBERS_OF[type]) {
-            const existing = await this.prisma.resident.findFirst({
+            const existing = await db.resident.findFirst({
                 where: { unitId: unit.id, type, status: { in: CURRENT }, ...notMe },
                 select: { name: true },
             });
@@ -243,7 +246,7 @@ export class ResidentsService {
         // Member types: the matching primary must live there
         const primary = PRIMARY_OF[type];
         if (primary) {
-            const found = await this.prisma.resident.count({ where: { unitId: unit.id, type: primary, status: { in: CURRENT } } });
+            const found = await db.resident.count({ where: { unitId: unit.id, type: primary, status: { in: CURRENT } } });
             if (found === 0) throw new BadRequestException(`Add an active ${LABEL[primary]} to ${unit.number} first`);
         }
     }
@@ -264,9 +267,9 @@ export class ResidentsService {
     }
 
     // Email is unique per company when given (except this resident when editing)
-    private async assertEmailFree(companyId: string, email?: string | null, exceptId?: string) {
+    private async assertEmailFree(companyId: string, email?: string | null, exceptId?: string, db: Db = this.prisma) {
         if (!email) return;
-        const taken = await this.prisma.resident.findFirst({
+        const taken = await db.resident.findFirst({
             where: { companyId, email: email.toLowerCase(), ...(exceptId ? { id: { not: exceptId } } : {}) },
             select: { id: true },
         });

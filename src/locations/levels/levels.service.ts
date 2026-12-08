@@ -2,8 +2,10 @@
  * File: src/locations/levels/levels.service.ts
  * Purpose: Reads, creates, renames and deletes levels (floors), always filtered by company.
  *          Unit rules (building check, unique numbers, units with residents) come from UnitsService.
+ *          create takes an optional `db` (a caller's transaction, used by bulk import).
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { inTransaction, type Db } from "../../common/db.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { UnitsService } from "../units/units.service.js";
@@ -45,19 +47,20 @@ export class LevelsService {
     }
 
     // Creates a level with its units. One transaction: if anything fails, nothing is saved.
-    async create(companyCode: string, dto: CreateLevelDto) {
+    // db = a caller's transaction (bulk import); default = a new transaction.
+    async create(companyCode: string, dto: CreateLevelDto, db: Db = this.prisma) {
         // Building from the body must be in this company → 400 otherwise
-        const building = await this.units.findBuilding(companyCode, dto.buildingId);
+        const building = await this.units.findBuilding(companyCode, dto.buildingId, db);
 
         // Level code unique in the building, unit numbers unique in the building
-        await this.assertCodeFree(building.id, dto.code);
-        await this.units.assertNumbersFree(building.id, dto.units.map((u) => u.number));
+        await this.assertCodeFree(building.id, dto.code, db);
+        await this.units.assertNumbersFree(building.id, dto.units.map((u) => u.number), undefined, db);
 
         const { units, buildingId: _, ...levelData } = dto;
 
         return withUniqueCheck(
             () =>
-                this.prisma.$transaction(async (tx) => {
+                inTransaction(db, async (tx) => {
                     // 1. The level
                     const level = await tx.level.create({
                         data: { ...levelData, companyId: building.companyId, buildingId: building.id },
@@ -112,8 +115,8 @@ export class LevelsService {
     }
 
     // Level code must be unique inside the building (B1, G, 03, R…)
-    private async assertCodeFree(buildingId: string, code: string) {
-        const exists = await this.prisma.level.findFirst({ where: { buildingId, code }, select: { id: true } });
+    private async assertCodeFree(buildingId: string, code: string, db: Db = this.prisma) {
+        const exists = await db.level.findFirst({ where: { buildingId, code }, select: { id: true } });
         if (exists) throw new ConflictException(`Level code "${code}" already exists in this building`);
     }
 }

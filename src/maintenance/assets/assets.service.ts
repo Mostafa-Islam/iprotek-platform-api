@@ -13,10 +13,12 @@
  *            work order is still open (409)
  *          - PPM: an asset in any PPM plan can't be deleted or moved to another building (409); an asset in an
  *            ACTIVE plan can't be set to Disposed (409) — pause or edit the plan first
+ *          create takes an optional `db` (a caller's transaction, used by bulk import).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
+import { isTransaction, type Db } from "../../common/db.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { AssetDto, AssetFilterDto } from "./asset.schema.js";
@@ -60,18 +62,23 @@ export class AssetsService {
     }
 
     // Adds an asset with the next free asset code
-    async create(companyCode: string, dto: AssetDto) {
+    // db = a caller's transaction (bulk import); default = the shared client
+    async create(companyCode: string, dto: AssetDto, db: Db = this.prisma) {
         if (dto.status === "UNDER_MAINTENANCE") throw new BadRequestException(AUTO_STATUS_MESSAGE);
-        const place = await this.units.assertPlace(companyCode, dto);
-        await this.assertCategory(companyCode, dto.categoryId);
+        const place = await this.units.assertPlace(companyCode, dto, db);
+        await this.assertCategory(companyCode, dto.categoryId, db);
 
         // The code is read again on the retry, so a double click gets the next code instead of an error
-        return withCodeRetry(async () => {
-            const used = await this.prisma.asset.findMany({ where: { companyId: place.companyId }, select: { assetCode: true } });
-            return this.prisma.asset.create({
-                data: { ...toData(dto), ...place, assetCode: nextCode("AST-", 5, used.map((a) => a.assetCode)) },
-            });
-        });
+        return withCodeRetry(
+            async () => {
+                const used = await db.asset.findMany({ where: { companyId: place.companyId }, select: { assetCode: true } });
+                return db.asset.create({
+                    data: { ...toData(dto), ...place, assetCode: nextCode("AST-", 5, used.map((a) => a.assetCode)) },
+                });
+            },
+            undefined,
+            !isTransaction(db),
+        );
     }
 
     // Edits an asset (the code never changes; it may move to another place)
@@ -151,8 +158,8 @@ export class AssetsService {
     }
 
     // Category from the BODY must be this company's (400) and an ASSET category (400)
-    private async assertCategory(companyCode: string, categoryId: string) {
-        const category = await this.prisma.category.findFirst({ where: { id: categoryId, company: { code: companyCode } }, select: { type: true } });
+    private async assertCategory(companyCode: string, categoryId: string, db: Db = this.prisma) {
+        const category = await db.category.findFirst({ where: { id: categoryId, company: { code: companyCode } }, select: { type: true } });
         if (!category) throw new BadRequestException("Category not found in your company");
         if (category.type !== "ASSET") throw new BadRequestException("Select an asset category");
     }

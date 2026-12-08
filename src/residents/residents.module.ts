@@ -13,5 +13,6 @@ import { ResidentsService } from "./residents.service.js";
     imports: [LocationsModule, AuthModule], // UnitsService · PortalAccessService
     controllers: [ResidentsController],
     providers: [ResidentsService],
+    exports: [ResidentsService], // bulk import (core) creates residents with the same rules
 })
 export class ResidentsModule { }

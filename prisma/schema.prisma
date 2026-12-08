@@ -81,6 +81,9 @@ model Company {
   // Core: settings (key → JSON)
   settings CompanySetting[]
 
+  // Core: bulk import jobs (Settings → Import)
+  importJobs ImportJob[]
+
   // Maintenance module
   categories     Category[]
   assets         Asset[]
@@ -222,6 +225,7 @@ model User {
   workOrderTasksDone   WorkOrderTask[]     @relation("WorkOrderTaskDoneBy")
   partMovements        PartMovement[] // stock movements this user made
   workOrderPartsIssued WorkOrderPart[]     @relation("WorkOrderPartIssuedBy")
+  importJobs           ImportJob[] // bulk imports this user uploaded
 
   @@index([companyId])
 }
@@ -898,4 +902,53 @@ model WorkOrderPart {
   @@index([companyId])
   @@index([workOrderId])
   @@index([partId])
+}
+
+// ---------- Core: bulk import (Settings → Import) ----------
+
+// What an import file creates (one Excel template each)
+enum ImportEntity {
+  UNITS
+  RESIDENTS
+  STAFF
+  ASSETS
+  VENDORS
+  PARTS
+}
+
+// PREVIEW = uploaded and checked, nothing saved yet (1 hour); IMPORTED / FAILED / EXPIRED are final
+enum ImportStatus {
+  PREVIEW
+  IMPORTED
+  FAILED
+  EXPIRED
+}
+
+// One uploaded file: the parsed rows wait here between "preview" and "commit", so the data can't change
+// in between. The rows (personal data) are cleared once the job is final; the counts stay as history.
+model ImportJob {
+  id             String       @id @default(uuid())
+  companyId      String
+  entity         ImportEntity
+  fileName       String
+  status         ImportStatus @default(PREVIEW)
+  rows           Json? // cell text per row ({ column: text }), null once final
+  rowErrors      Json         @default("[]") // preview problems: [{ row, column, message }]
+  totalRows      Int
+  validRows      Int
+  errorRows      Int
+  createdCount   Int          @default(0)
+  skippedCount   Int          @default(0)
+  createdCodes   String[]     @default([]) // codes made by the commit (EMP-0011…), for the summary
+  failureMessage String? // why the commit failed (FAILED)
+  createdById    String?
+  createdByName  String // copy of the name → survives a user delete
+  createdAt      DateTime     @default(now())
+  expiresAt      DateTime // PREVIEW is valid until then (1 hour)
+  committedAt    DateTime?
+
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdBy User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([companyId, createdAt])
 }

@@ -5,9 +5,12 @@
  *          (LevelsService, BuildingsService, ResidentsService):
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
  *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans and assertNoStores (Maintenance module tables, read only).
+ *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
+ *          used by bulk import — src/common/db.ts).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
+import type { Db } from "../../common/db.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { CreateUnitsDto, UpdateUnitDto } from "./unit.schema.js";
@@ -31,13 +34,14 @@ export class UnitsService {
         return unit;
     }
 
-    // Creates many units on one or more levels of one building (one insert = all or nothing)
-    async create(companyCode: string, dto: CreateUnitsDto) {
-        const building = await this.findBuilding(companyCode, dto.buildingId);
+    // Creates many units on one or more levels of one building (one insert = all or nothing).
+    // db = a caller's transaction (bulk import); default = the shared client.
+    async create(companyCode: string, dto: CreateUnitsDto, db: Db = this.prisma) {
+        const building = await this.findBuilding(companyCode, dto.buildingId, db);
 
         // Every levelId must be a level of THIS building (so also of this company)
         const levelIds = [...new Set(dto.units.map((u) => u.levelId))];
-        const levels = await this.prisma.level.findMany({
+        const levels = await db.level.findMany({
             where: { id: { in: levelIds }, buildingId: building.id },
             select: { id: true },
         });
@@ -45,12 +49,12 @@ export class UnitsService {
             throw new BadRequestException("One or more levels are not in this building");
         }
 
-        await this.assertNumbersFree(building.id, dto.units.map((u) => u.number));
+        await this.assertNumbersFree(building.id, dto.units.map((u) => u.number), undefined, db);
 
         // Same company + building on every row
         const result = await withUniqueCheck(
             () =>
-                this.prisma.unit.createMany({
+                db.unit.createMany({
                     data: dto.units.map((u) => ({ ...u, companyId: building.companyId, buildingId: building.id })),
                 }),
             "Some unit numbers were just used by someone else — reload and try again",
@@ -89,8 +93,8 @@ export class UnitsService {
     // ---------- Shared rules (also used by LevelsService) ----------
 
     // Building of this company, by id. Used for ids coming in the BODY → 400 (not 404)
-    async findBuilding(companyCode: string, buildingId: string) {
-        const building = await this.prisma.building.findFirst({
+    async findBuilding(companyCode: string, buildingId: string, db: Db = this.prisma) {
+        const building = await db.building.findFirst({
             where: { id: buildingId, company: { code: companyCode } },
             select: { id: true, companyId: true },
         });
@@ -100,7 +104,7 @@ export class UnitsService {
 
     // Unit numbers are unique per building: checks duplicates inside the list AND in the database.
     // exceptId = the unit being edited (it may keep its own number)
-    async assertNumbersFree(buildingId: string, numbers: string[], exceptId?: string) {
+    async assertNumbersFree(buildingId: string, numbers: string[], exceptId?: string, db: Db = this.prisma) {
         // Same number twice in the request (a number whose first position isn't this one)
         const repeated = [...new Set(numbers.filter((n, i) => numbers.indexOf(n) !== i))];
         if (repeated.length > 0) {
@@ -108,7 +112,7 @@ export class UnitsService {
         }
 
         // Numbers already in the building
-        const used = await this.prisma.unit.findMany({
+        const used = await db.unit.findMany({
             where: { buildingId, number: { in: numbers }, ...(exceptId ? { id: { not: exceptId } } : {}) },
             select: { number: true },
             orderBy: { number: "asc" },
@@ -146,18 +150,18 @@ export class UnitsService {
 
     // A place from the BODY (asset location): building of this company, optional level in that
     // building, optional unit on that level (a common area is fine). Anything else → 400.
-    async assertPlace(companyCode: string, place: { buildingId: string; levelId?: string | null; unitId?: string | null }) {
-        const building = await this.findBuilding(companyCode, place.buildingId);
+    async assertPlace(companyCode: string, place: { buildingId: string; levelId?: string | null; unitId?: string | null }, db: Db = this.prisma) {
+        const building = await this.findBuilding(companyCode, place.buildingId, db);
 
         if (place.unitId && !place.levelId) throw new BadRequestException("Select the level of the unit");
 
         if (place.levelId) {
-            const level = await this.prisma.level.findFirst({ where: { id: place.levelId, buildingId: building.id }, select: { id: true } });
+            const level = await db.level.findFirst({ where: { id: place.levelId, buildingId: building.id }, select: { id: true } });
             if (!level) throw new BadRequestException("Level not found in this building");
         }
 
         if (place.unitId) {
-            const unit = await this.prisma.unit.findFirst({ where: { id: place.unitId, levelId: place.levelId ?? undefined }, select: { id: true } });
+            const unit = await db.unit.findFirst({ where: { id: place.unitId, levelId: place.levelId ?? undefined }, select: { id: true } });
             if (!unit) throw new BadRequestException("Unit not found on this level");
         }
 

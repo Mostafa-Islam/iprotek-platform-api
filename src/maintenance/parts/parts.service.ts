@@ -13,16 +13,19 @@
  *          - receiving sets the part's unit cost to the latest price; every movement keeps its own cost
  *          - an INACTIVE part can't be received or issued (400)
  *          - a part with stock movements can't be deleted (409 → deactivate)
+ *          create takes an optional `db` (a caller's transaction, used by bulk import); openingStock() = the
+ *          import's "Opening stock" receipt (a RECEIVE movement through StockService, like a normal receipt).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { DataScopeService } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
+import { isTransaction, type Db } from "../../common/db.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { workOrderScopeFilter } from "../work-orders/work-orders.service.js";
 import type { AdjustDto, PartDto, PartFilterDto, ReceiveDto, TransferDto } from "./part.schema.js";
 import { formatQuantity, quantityError, round2, stockStatus, type PartUnit } from "./stock-math.js";
-import { StockService } from "./stock.service.js";
+import { StockService, type StockActor } from "./stock.service.js";
 
 // Names and stock read back with every part
 const PART_INCLUDE = {
@@ -156,11 +159,12 @@ export class PartsService {
     // ---------- Write: catalog ----------
 
     // New part (ACTIVE, no stock yet) with the next PRT code
-    async create(companyCode: string, dto: PartDto) {
-        const companyId = await this.assertRelations(companyCode, dto);
+    // db = a caller's transaction (bulk import); default = the shared client
+    async create(companyCode: string, dto: PartDto, db: Db = this.prisma) {
+        const companyId = await this.assertRelations(companyCode, dto, undefined, db);
         return withCodeRetry(async () => {
-            const used = await this.prisma.part.findMany({ where: { companyId }, select: { partCode: true } });
-            return this.prisma.part.create({
+            const used = await db.part.findMany({ where: { companyId }, select: { partCode: true } });
+            return db.part.create({
                 data: {
                     ...toData(dto),
                     companyId,
@@ -169,7 +173,7 @@ export class PartsService {
                 },
                 select: { id: true, partCode: true },
             });
-        });
+        }, undefined, !isTransaction(db));
     }
 
     // Edits a part (code never changes; the unit only while there is no stock history)
@@ -269,6 +273,22 @@ export class PartsService {
         });
     }
 
+    // Bulk import: "Opening stock" of a part just created in the import's transaction = a RECEIVE into one
+    // store at the part's unit cost (same rules as a receipt: ACTIVE store, quantity fits the unit)
+    async openingStock(tx: Prisma.TransactionClient, partId: string, storeId: string, quantity: number, actor: StockActor) {
+        const part = await tx.part.findUniqueOrThrow({ where: { id: partId }, select: STOCK_SELECT });
+        this.assertQuantity(quantity, part.unit);
+        await this.stock.move(tx, {
+            companyId: part.companyId,
+            part,
+            move: { type: "RECEIVE", storeId, quantity },
+            unitCost: Number(part.unitCost),
+            reference: "Opening stock",
+            note: "Bulk import",
+            actor,
+        });
+    }
+
     // ---------- Private helpers ----------
 
     // Part of this company by id (from the URL) → 404
@@ -302,22 +322,22 @@ export class PartsService {
 
     // Ids from the BODY: category (PART), default vendor (ACTIVE when newly chosen), compatible assets → 400.
     // Returns the company id.
-    private async assertRelations(companyCode: string, dto: PartDto, currentVendorId?: string | null) {
-        const company = await this.prisma.company.findUnique({ where: { code: companyCode }, select: { id: true } });
+    private async assertRelations(companyCode: string, dto: PartDto, currentVendorId?: string | null, db: Db = this.prisma) {
+        const company = await db.company.findUnique({ where: { code: companyCode }, select: { id: true } });
         if (!company) throw new NotFoundException("Company not found");
 
-        const category = await this.prisma.category.findFirst({ where: { id: dto.categoryId, companyId: company.id }, select: { type: true } });
+        const category = await db.category.findFirst({ where: { id: dto.categoryId, companyId: company.id }, select: { type: true } });
         if (!category || category.type !== "PART") throw new BadRequestException("Select a part category");
 
         if (dto.defaultVendorId) {
-            const vendor = await this.prisma.vendor.findFirst({ where: { id: dto.defaultVendorId, companyId: company.id }, select: { status: true, name: true } });
+            const vendor = await db.vendor.findFirst({ where: { id: dto.defaultVendorId, companyId: company.id }, select: { status: true, name: true } });
             if (!vendor) throw new BadRequestException("Vendor not found in your company");
             if (vendor.status !== "ACTIVE" && dto.defaultVendorId !== currentVendorId) throw new BadRequestException(`${vendor.name} is inactive`);
         }
 
         const assetIds = [...new Set(dto.compatibleAssetIds)];
         if (assetIds.length) {
-            const found = await this.prisma.asset.count({ where: { id: { in: assetIds }, companyId: company.id } });
+            const found = await db.asset.count({ where: { id: { in: assetIds }, companyId: company.id } });
             if (found !== assetIds.length) throw new BadRequestException("One or more assets are not in your company");
         }
 

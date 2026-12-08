@@ -15,10 +15,11 @@ import { ResidentsModule } from "./residents/residents.module.js";
 import { StaffModule } from "./staff/staff.module.js";
 import { SettingsModule } from "./settings/settings.module.js";
 import { MaintenanceModule } from "./maintenance/maintenance.module.js";
+import { ImportModule } from "./import/import.module.js";
 @Module({
   // Database client available everywhere.
-  // Core: Locations, Roles, Admins, Residents, Staff, Settings · Modules: Maintenance
-  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, MaintenanceModule],
+  // Core: Locations, Roles, Admins, Residents, Staff, Settings, Import · Modules: Maintenance
+  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, ImportModule, MaintenanceModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })

@@ -9,10 +9,12 @@
  *          - INACTIVE = not offered for new work orders, receipts or as a default vendor
  *          - a vendor used by parts, stock receipts or work orders can't be deleted (409 → deactivate)
  *          Vendors belong to the whole company (no data scope), like categories.
+ *          create takes an optional `db` (a caller's transaction, used by bulk import).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
+import { isTransaction, type Db } from "../../common/db.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { VendorDto, VendorFilterDto } from "./vendor.schema.js";
@@ -69,12 +71,13 @@ export class VendorsService {
     }
 
     // New vendor (ACTIVE) with the next VEN code
-    async create(companyCode: string, dto: VendorDto) {
-        const companyId = await this.assertServices(companyCode, dto.serviceIds);
-        await this.assertFree(companyId, dto);
+    // db = a caller's transaction (bulk import); default = the shared client
+    async create(companyCode: string, dto: VendorDto, db: Db = this.prisma) {
+        const companyId = await this.assertServices(companyCode, dto.serviceIds, db);
+        await this.assertFree(companyId, dto, undefined, db);
         return withCodeRetry(async () => {
-            const used = await this.prisma.vendor.findMany({ where: { companyId }, select: { vendorCode: true } });
-            return this.prisma.vendor.create({
+            const used = await db.vendor.findMany({ where: { companyId }, select: { vendorCode: true } });
+            return db.vendor.create({
                 data: {
                     ...toData(dto),
                     companyId,
@@ -83,7 +86,7 @@ export class VendorsService {
                 },
                 select: { id: true, vendorCode: true, name: true },
             });
-        });
+        }, undefined, !isTransaction(db));
     }
 
     // Edits a vendor (the code never changes); "set" replaces the services
@@ -129,24 +132,24 @@ export class VendorsService {
     }
 
     // Services from the BODY must be WORK_ORDER categories of this company → 400. Returns the company id.
-    private async assertServices(companyCode: string, serviceIds: string[]) {
-        const company = await this.prisma.company.findUnique({ where: { code: companyCode }, select: { id: true } });
+    private async assertServices(companyCode: string, serviceIds: string[], db: Db = this.prisma) {
+        const company = await db.company.findUnique({ where: { code: companyCode }, select: { id: true } });
         if (!company) throw new NotFoundException("Company not found");
         const ids = [...new Set(serviceIds)];
         if (ids.length) {
-            const found = await this.prisma.category.count({ where: { id: { in: ids }, companyId: company.id, type: "WORK_ORDER" } });
+            const found = await db.category.count({ where: { id: { in: ids }, companyId: company.id, type: "WORK_ORDER" } });
             if (found !== ids.length) throw new BadRequestException("Services must be work-order categories of your company");
         }
         return company.id;
     }
 
     // Name (any case) and email unique per company (except this vendor when editing) → 409
-    private async assertFree(companyId: string, dto: VendorDto, exceptId?: string) {
+    private async assertFree(companyId: string, dto: VendorDto, exceptId?: string, db: Db = this.prisma) {
         const notMe = exceptId ? { id: { not: exceptId } } : {};
-        const name = await this.prisma.vendor.findFirst({ where: { companyId, name: { equals: dto.name, mode: "insensitive" }, ...notMe }, select: { id: true } });
+        const name = await db.vendor.findFirst({ where: { companyId, name: { equals: dto.name, mode: "insensitive" }, ...notMe }, select: { id: true } });
         if (name) throw new ConflictException(`A vendor named "${dto.name}" already exists`);
         if (dto.email) {
-            const email = await this.prisma.vendor.findFirst({ where: { companyId, email: dto.email.toLowerCase(), ...notMe }, select: { id: true } });
+            const email = await db.vendor.findFirst({ where: { companyId, email: dto.email.toLowerCase(), ...notMe }, select: { id: true } });
             if (email) throw new ConflictException(`Email "${dto.email}" is already used by another vendor`);
         }
     }

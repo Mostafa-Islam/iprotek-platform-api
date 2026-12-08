@@ -12,10 +12,12 @@
  *          - staff with ANY work order can't be deleted (409 → deactivate instead);
  *            deleting staff with a login deactivates the login in the same transaction
  *          Core reads the work-order table through Prisma only for that guard (CLAUDE.md §3.1).
+ *          create takes an optional `db` (a caller's transaction, used by bulk import); it never touches logins.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../generated/prisma/client.js";
 import { nextCode, withCodeRetry } from "../common/codes.js";
+import { isTransaction, type Db } from "../common/db.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
 import { PortalAccessService } from "../auth/portal-access.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
@@ -56,14 +58,15 @@ export class StaffService {
     }
 
     // Adds a staff member (ACTIVE) with the next free employee ID
-    async create(companyCode: string, dto: StaffDto) {
-        await this.assertBuildings(companyCode, dto.buildingIds);
-        await this.assertEmailFree(companyCode, dto.email);
+    // db = a caller's transaction (bulk import); default = the shared client
+    async create(companyCode: string, dto: StaffDto, db: Db = this.prisma) {
+        await this.assertBuildings(companyCode, dto.buildingIds, db);
+        await this.assertEmailFree(companyCode, dto.email, undefined, db);
 
         // The code is read again on the retry, so a double click gets EMP-0008 instead of an error
         return withCodeRetry(async () => {
-            const used = await this.prisma.staff.findMany({ where: { company: { code: companyCode } }, select: { employeeId: true } });
-            return this.prisma.staff.create({
+            const used = await db.staff.findMany({ where: { company: { code: companyCode } }, select: { employeeId: true } });
+            return db.staff.create({
                 data: {
                     ...toData(dto),
                     employeeId: nextCode("EMP-", 4, used.map((s) => s.employeeId)),
@@ -71,7 +74,7 @@ export class StaffService {
                     buildings: { connect: dto.buildingIds.map((id) => ({ id })) },
                 },
             });
-        });
+        }, undefined, !isTransaction(db));
     }
 
     // Edits a staff member (the employee ID never changes); "set" replaces the building list
@@ -168,17 +171,17 @@ export class StaffService {
     }
 
     // Every building id from the BODY must belong to this company → 400
-    private async assertBuildings(companyCode: string, buildingIds: string[]) {
+    private async assertBuildings(companyCode: string, buildingIds: string[], db: Db = this.prisma) {
         const ids = [...new Set(buildingIds)];
         if (ids.length === 0) return;
-        const found = await this.prisma.building.count({ where: { id: { in: ids }, company: { code: companyCode } } });
+        const found = await db.building.count({ where: { id: { in: ids }, company: { code: companyCode } } });
         if (found !== ids.length) throw new BadRequestException("One or more buildings are not in your company");
     }
 
     // Email is unique per company when given (except this staff member when editing)
-    private async assertEmailFree(companyCode: string, email?: string | null, exceptId?: string) {
+    private async assertEmailFree(companyCode: string, email?: string | null, exceptId?: string, db: Db = this.prisma) {
         if (!email) return;
-        const taken = await this.prisma.staff.findFirst({
+        const taken = await db.staff.findFirst({
             where: { company: { code: companyCode }, email: email.toLowerCase(), ...(exceptId ? { id: { not: exceptId } } : {}) },
             select: { id: true },
         });
