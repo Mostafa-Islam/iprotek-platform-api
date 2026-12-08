@@ -2,10 +2,11 @@
  * File: src/maintenance/vendors/vendor.schema.ts
  * Purpose: Rules for the POST /vendors and PATCH /vendors/:id body, PATCH /vendors/:id/status and the GET filters.
  *          The vendor code (VEN-0001) is NOT in the body: the API generates it.
- *          Qatar rules: a +974 phone has 8 digits; the CR number (Commercial Registration) is digits,
+ *          Qatar rules: the phone rule from src/common/qatar.ts (+974 = 8 digits); the CR number (Commercial Registration) is digits,
  *          optionally with a branch ("12345/2").
  */
 import { z } from "zod";
+import { checkPhone } from "../../common/qatar.js";
 
 export const vendorSchema = z
     .object({
@@ -23,13 +24,8 @@ export const vendorSchema = z
         address: z.string().trim().max(300).nullish(),
         notes: z.string().trim().max(1000).nullish(),
     })
-    .superRefine((d, ctx) => {
-        // Qatar numbers have 8 digits (same rule as config/qatar.ts on the front end)
-        const [code, ...rest] = d.phone.split(" ");
-        if (code === "+974" && rest.join("").replace(/\D/g, "").length !== 8) {
-            ctx.addIssue({ code: "custom", path: ["phone"], message: "Qatar numbers have 8 digits" });
-        }
-    });
+    // "+974 44123456": country code, space, 7–12 digits; +974 = 8 digits
+    .superRefine((d, ctx) => checkPhone(d.phone, ctx));
 
 // Body of PATCH /vendors/:id/status
 export const vendorStatusSchema = z.object({ status: z.enum(["ACTIVE", "INACTIVE"]) });

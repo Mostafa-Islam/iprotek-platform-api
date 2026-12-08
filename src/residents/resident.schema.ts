@@ -3,8 +3,10 @@
  * Purpose: Rules for the POST /residents and PATCH /residents/:id body, and PATCH /residents/:id/status.
  *          Optional fields accept null = "clear this field". Dates are "YYYY-MM-DD".
  *          The building is NOT in the body: it is taken from the unit.
+ *          Qatar rules (phone, QID, ID type + number) from src/common/qatar.ts.
  */
 import { z } from "zod";
+import { checkQatarRules, idTypeField } from "../common/qatar.js";
 
 // Same values as the ResidentType enum in schema.prisma
 export const RESIDENT_TYPES = ["owner", "member", "master_tenant", "tenant_member"] as const;
@@ -22,7 +24,7 @@ export const residentSchema = z
         name: z.string().trim().min(2).max(100),
         email: z.email("Enter a valid email address").nullish(),
         phone: z.string().trim().min(7).max(30), // e.g. "+974 55123456"
-        idType: z.string().trim().max(30).nullish(),
+        idType: idTypeField,
         idNumber: z.string().trim().max(30).nullish(),
         tags: z.array(z.string().trim().max(30)).max(10),
         appMember: z.boolean(),
@@ -31,10 +33,8 @@ export const residentSchema = z
         leaseEnd: date,
     })
     .superRefine((d, ctx) => {
-        // QID is 11 digits
-        if (d.idType === "QID" && !/^\d{11}$/.test(d.idNumber ?? "")) {
-            ctx.addIssue({ code: "custom", path: ["idNumber"], message: "QID must be 11 digits" });
-        }
+        // +974 = 8 digits, QID = 11 digits, ID type and number together
+        checkQatarRules(d, ctx);
         // Lease dates only for tenants
         const isTenant = TENANT_TYPES.includes(d.type);
         if (!isTenant && (d.leaseStart || d.leaseEnd)) {

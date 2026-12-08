@@ -6,10 +6,11 @@
  *          zod issues → columns. No database here → unit-tested in row-helpers.spec.ts.
  */
 import type { z } from "zod";
+import { ID_TYPES } from "../common/qatar.js";
 import type { ImportColumn, RowCells, RowIssue, StoredRow, UniqueRule } from "./import.types.js";
 
-// ID types (same list as the front end config/qatar.ts)
-export const ID_TYPES = ["QID", "Passport", "Employee ID", "Work Permit", "Driving License", "Other"] as const;
+// ID types for the templates (the one list is in src/common/qatar.ts)
+export { ID_TYPES };
 
 // A valid-looking id, used only so the schema still checks the other columns when a code was not found
 // (that problem is already listed); never saved
@@ -133,25 +134,19 @@ export class RowReader {
         return picked;
     }
 
-    // Phone as the forms store it ("+974 55123456"), or null when empty. Same rule as the person forms
-    // (front end config/qatar.ts): +974 = 8 digits, other countries 7 to 12 digits.
+    // Phone written as the forms store it ("+974 55123456"), or null when empty. Only reformatted here:
+    // the rules (+974 = 8 digits…) are checked by the entity's schema (src/common/qatar.ts)
     phone(key: string): string | null {
         const value = this.text(key);
-        if (value === null) return null;
-        const phone = normalizePhone(value);
-        const [code, digits = ""] = phone.split(" ");
-        if (code === "+974" && digits.length !== 8) this.add(key, "Qatar numbers have 8 digits");
-        else if (!/^\d{7,12}$/.test(digits)) this.add(key, "Write the phone as +974 55123456 (country code, space, 7 to 12 digits)");
-        return phone;
+        return value === null ? null : normalizePhone(value);
     }
 
-    // ID type + number: a known type, and both or neither (same rule as the person forms)
+    // ID type + number as typed; the type's spelling is fixed ("qid" → "QID"). The rules (known type,
+    // QID = 11 digits, both or neither) are checked by the entity's schema (src/common/qatar.ts)
     idFields(typeKey: string, numberKey: string): { idType: string | null; idNumber: string | null } {
-        const idType = this.option(typeKey, ID_TYPES.map((t) => ({ value: t, label: t })));
-        const idNumber = this.text(numberKey);
-        if (this.text(typeKey) && !idNumber) this.add(numberKey, "Enter the ID number");
-        if (!this.text(typeKey) && idNumber) this.add(typeKey, "Select the ID type");
-        return { idType, idNumber };
+        const typed = this.text(typeKey);
+        const idType = typed === null ? null : (ID_TYPES.find((t) => sameText(t, typed)) ?? typed);
+        return { idType, idNumber: this.text(numberKey) };
     }
 
     // Result for parse(): the body when there were no problems

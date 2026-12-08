@@ -70,24 +70,22 @@ describe("cell values", () => {
 
 describe("RowReader", () => {
     it("collects one problem per wrong column and keeps the good values", () => {
-        const r = new RowReader({ cost: "abc", when: "2026-13-01", member: "maybe", phone: "5512", kind: "x", ok: "Yes" });
+        const r = new RowReader({ cost: "abc", when: "2026-13-01", member: "maybe", kind: "x", ok: "Yes" });
         expect(r.number("cost")).toBeNull();
         expect(r.date("when")).toBeNull();
         expect(r.yesNo("member", false)).toBe(false);
-        r.phone("phone");
         r.option("kind", [{ value: "A", label: "Alpha" }]);
         expect(r.yesNo("ok", false)).toBe(true);
-        expect(r.issues.map((i) => i.column)).toEqual(["cost", "when", "member", "phone", "kind"]);
-        expect(r.issues.find((i) => i.column === "phone")?.message).toBe("Qatar numbers have 8 digits");
+        expect(r.issues.map((i) => i.column)).toEqual(["cost", "when", "member", "kind"]);
     });
 
-    it("needs ID type and number together, from the known types", () => {
-        const r = new RowReader({ idType: "QID", idNumber: "" });
-        r.idFields("idType", "idNumber");
-        expect(r.issues).toEqual([{ column: "idNumber", message: "Enter the ID number" }]);
-        const other = new RowReader({ idType: "Visa", idNumber: "1" });
-        other.idFields("idType", "idNumber");
-        expect(other.issues[0].column).toBe("idType");
+    // The Qatar rules are the schema's (src/common/qatar.ts) → the reader only reformats, no issues
+    it("reformats phones and ID types without checking the rules", () => {
+        const r = new RowReader({ phone: "5512", idType: "qid", idNumber: "", other: "Visa" });
+        expect(r.phone("phone")).toBe("+974 5512");
+        expect(r.idFields("idType", "idNumber")).toEqual({ idType: "QID", idNumber: null });
+        expect(r.idFields("other", "idNumber")).toEqual({ idType: "Visa", idNumber: null });
+        expect(r.issues).toEqual([]);
     });
 
     it("returns the body only when there were no problems", () => {

@@ -3,8 +3,10 @@
  * Purpose: Rules for the POST /staff and PATCH /staff/:id body, PATCH /staff/:id/status,
  *          and the GET /staff filters. Optional fields accept null = "clear this field".
  *          The employee ID (EMP-0001) is NOT in the body: the API generates it.
+ *          Qatar rules (phone, QID, ID type + number) from src/common/qatar.ts.
  */
 import { z } from "zod";
+import { checkQatarRules, idTypeField } from "../common/qatar.js";
 
 // Skills a staff member can have (same list as features/staff/types.ts on the front end)
 export const STAFF_SKILLS = ["Electrical", "Plumbing", "HVAC", "Carpentry", "Painting", "Cleaning", "Fire Safety", "Elevator", "General"] as const;
@@ -16,17 +18,13 @@ export const staffSchema = z
         department: z.string().trim().min(2).max(60),
         phone: z.string().trim().min(7).max(30), // e.g. "+974 55123456"
         email: z.email("Enter a valid email address").nullish(),
-        idType: z.string().trim().max(30).nullish(),
+        idType: idTypeField,
         idNumber: z.string().trim().max(30).nullish(),
         skills: z.array(z.enum(STAFF_SKILLS)).max(STAFF_SKILLS.length),
         buildingIds: z.array(z.uuid()).max(200), // where they work (may be empty)
     })
-    .superRefine((d, ctx) => {
-        // QID is 11 digits
-        if (d.idType === "QID" && !/^\d{11}$/.test(d.idNumber ?? "")) {
-            ctx.addIssue({ code: "custom", path: ["idNumber"], message: "QID must be 11 digits" });
-        }
-    });
+    // +974 = 8 digits, QID = 11 digits, ID type and number together
+    .superRefine(checkQatarRules);
 
 // Body of PATCH /staff/:id/status
 export const staffStatusSchema = z.object({ status: z.enum(["ACTIVE", "INACTIVE"]) });
