@@ -39,7 +39,10 @@ import {
     type WorkOrderFilterDto,
 } from "./work-order.schema.js";
 import { WorkOrdersService } from "./work-orders.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("work-orders")
 export class WorkOrdersController {
     constructor(private readonly workOrders: WorkOrdersService) { }

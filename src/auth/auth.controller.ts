@@ -1,7 +1,7 @@
 /**
  * File: src/auth/auth.controller.ts
- * Purpose: POST /auth/login → token
- *          GET  /auth/me    → the logged-in user (from the token)
+ * Purpose: POST /auth/login → token (+ kind: company / platform)
+ *          GET  /auth/me    → the logged-in user (any portal: company, platform or support visit)
  */
 import { Body, Controller, Get, HttpCode, Param, Post } from "@nestjs/common";
 import { z } from "zod";
@@ -9,6 +9,7 @@ import { ZodValidationPipe } from "../common/zod-validation.pipe.js";
 import { AuthService } from "./auth.service.js";
 import type { JwtPayload } from "./auth.types.js";
 import { CurrentUser } from "./current-user.decorator.js";
+import { AnyPortal } from "./portal.decorators.js";
 import { Public } from "./public.decorator.js";
 
 // Login body rules
@@ -41,9 +42,10 @@ export class AuthController {
     }
 
     // GET /auth/me → logged-in user's profile
+    @AnyPortal()
     @Get("me")
     me(@CurrentUser() user: JwtPayload) {
-        return this.auth.me(user.sub);
+        return this.auth.me(user);
     }
     // GET /auth/activate/:token → { name, email } or 404
     @Public()

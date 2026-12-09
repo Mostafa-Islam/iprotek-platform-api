@@ -30,8 +30,8 @@ export class ImportController {
     constructor(private readonly imports: ImportService) { }
 
     @Get("entities")
-    entities(@CurrentUser() user: JwtPayload) {
-        return this.imports.entities(user.sub);
+    entities(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload) {
+        return this.imports.entities(companyCode, user.sub);
     }
 
     @Get("jobs")

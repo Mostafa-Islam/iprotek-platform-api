@@ -1,7 +1,8 @@
 /**
  * File: src/maintenance/ppm/ppm-scheduler.service.ts
  * Purpose: Runs the PPM generator on a timer inside the API (no extra package):
- *          10 seconds after start-up, then every PPM_SCHEDULER_MINUTES minutes (default 60), for every company.
+ *          10 seconds after start-up, then every PPM_SCHEDULER_MINUTES minutes (default 60), for every ACTIVE company
+ *          that has the "maintenance" module today (PpmGeneratorService.runAll).
  *          PPM_SCHEDULER=off turns it off (the e2e tests do). Running often or on several API instances is safe:
  *          the generator claims each plan with a conditional update and ppmKey is unique.
  *          Later (several servers / heavy load): move to a real job queue.

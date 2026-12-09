@@ -16,10 +16,13 @@ import { StaffModule } from "./staff/staff.module.js";
 import { SettingsModule } from "./settings/settings.module.js";
 import { MaintenanceModule } from "./maintenance/maintenance.module.js";
 import { ImportModule } from "./import/import.module.js";
+import { PlatformModule } from "./platform/platform.module.js";
+import { SubscriptionsModule } from "./subscriptions/subscriptions.module.js";
 @Module({
   // Database client available everywhere.
-  // Core: Locations, Roles, Admins, Residents, Staff, Settings, Import · Modules: Maintenance
-  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, ImportModule, MaintenanceModule],
+  // Core: Locations, Roles, Admins, Residents, Staff, Settings, Subscriptions, Import · Super Admin portal: Platform
+  // · Modules: Maintenance
+  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, PlatformModule, MaintenanceModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })

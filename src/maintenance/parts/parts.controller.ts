@@ -39,7 +39,10 @@ import {
     type TransferDto,
 } from "./part.schema.js";
 import { PartsService } from "./parts.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("parts")
 export class PartsController {
     constructor(private readonly parts: PartsService) { }

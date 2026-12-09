@@ -15,7 +15,10 @@ import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { vendorFilterSchema, vendorSchema, vendorStatusSchema, type VendorDto, type VendorFilterDto, type VendorStatusDto } from "./vendor.schema.js";
 import { VendorsService } from "./vendors.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("vendors")
 export class VendorsController {
     constructor(private readonly vendors: VendorsService) { }

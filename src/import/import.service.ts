@@ -10,11 +10,15 @@
  *            transaction; the job is claimed first (updateMany where status = PREVIEW) → a second commit is 409.
  *            A row that passed the preview but fails now → nothing imported, job FAILED, 409.
  *          - Rows (personal data) are removed from the job once it is IMPORTED / FAILED / EXPIRED.
+ *          - A module's entities (assets, vendors, parts → "maintenance") need the module in the company's
+ *            subscription: hidden from the lists, 403 on the routes.
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { Prisma, type ImportEntity, type ImportJob } from "../generated/prisma/client.js";
 import { actorCan, DataScopeService, type Actor } from "../auth/data-scope.js";
 import { PrismaService } from "../prisma/prisma.service.js";
+import { moduleLabel } from "../subscriptions/module-list.js";
+import { SubscriptionsService } from "../subscriptions/subscriptions.service.js";
 import { commitRows, ImportRowError, rehearseRows } from "./import-engine.js";
 import { ImportRegistry } from "./import-registry.js";
 import type { ImportContext, ImportEntityKey, Importer, RowIssue, StoredRow } from "./import.types.js";
@@ -64,17 +68,15 @@ export class ImportService {
         private readonly prisma: PrismaService,
         private readonly registry: ImportRegistry,
         private readonly scopes: DataScopeService, // core: permissions + data scope + name
+        private readonly subscriptions: SubscriptionsService, // core: the company's modules
     ) { }
 
     // ---------- Read ----------
 
     // Entities this user can import (their create permission), with the columns for the wizard
-    async entities(userId: string) {
+    async entities(companyCode: string, userId: string) {
         const actor = await this.scopes.actor(userId);
-        return this.registry
-            .all()
-            .filter((i) => actorCan(actor, i.permission))
-            .map((i) => ({
+        return (await this.usable(companyCode, actor)).map((i) => ({
                 key: i.key,
                 label: i.label,
                 permission: i.permission,
@@ -94,7 +96,7 @@ export class ImportService {
         const companyId = await this.companyId(companyCode);
         const actor = await this.scopes.actor(userId);
         await this.expireOld(companyId);
-        const entities = this.registry.all().filter((i) => actorCan(actor, i.permission)).map((i) => toEnum(i.key));
+        const entities = (await this.usable(companyCode, actor)).map((i) => toEnum(i.key));
         const jobs = await this.prisma.importJob.findMany({
             where: { companyId, entity: { in: entities } },
             orderBy: { createdAt: "desc" },
@@ -199,12 +201,22 @@ export class ImportService {
 
     // ---------- Private helpers ----------
 
-    // Importer + the user's create permission for it (403) + company id + actor
+    // Importer + the user's create permission for it (403) + its module in the subscription (403)
+    // + company id + actor
     private async allowed(companyCode: string, userId: string, key: ImportEntityKey): Promise<{ importer: Importer; companyId: string; actor: Actor }> {
         const importer = this.registry.get(key);
         const actor = await this.scopes.actor(userId);
+        if (importer.module && !(await this.subscriptions.hasModule(companyCode, importer.module))) {
+            throw new ForbiddenException(`Your company's subscription doesn't include ${moduleLabel(importer.module)}`);
+        }
         if (!actorCan(actor, importer.permission)) throw new ForbiddenException(`You don't have permission: ${importer.permission}`);
         return { importer, companyId: await this.companyId(companyCode), actor };
+    }
+
+    // Importers this user may use: their create permission + the module in the company's subscription
+    private async usable(companyCode: string, actor: Actor): Promise<Importer[]> {
+        const modules = await this.subscriptions.allActive(companyCode);
+        return this.registry.all().filter((i) => actorCan(actor, i.permission) && (!i.module || modules.includes(i.module)));
     }
 
     private async companyId(companyCode: string) {

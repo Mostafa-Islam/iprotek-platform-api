@@ -41,6 +41,7 @@ export class PartsImporter implements Importer<PartRow>, OnModuleInit {
     readonly key = "parts" as const;
     readonly label = "Spare Parts";
     readonly permission = "spare-parts.create";
+    readonly module = "maintenance"; // hidden / refused (403) when the company's subscription doesn't include it
     readonly columns = COLUMNS;
 
     constructor(

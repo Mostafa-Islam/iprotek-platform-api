@@ -17,6 +17,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { withCodeRetry } from "../../common/codes.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { SubscriptionsService } from "../../subscriptions/subscriptions.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { OPEN_STATUSES } from "../work-orders/work-order-status.js";
 import { WorkOrdersService } from "../work-orders/work-orders.service.js";
@@ -65,13 +66,16 @@ export class PpmGeneratorService {
         private readonly prisma: PrismaService,
         private readonly settings: SettingsService, // core: company time zone
         private readonly workOrders: WorkOrdersService, // same module: creates the work orders
+        private readonly subscriptions: SubscriptionsService, // core: is "maintenance" in the company's plan?
     ) { }
 
-    // Scheduler: every company, each with its own "today"
+    // Scheduler: every ACTIVE company that has the maintenance module today, each with its own "today"
+    // (suspended companies and companies without the module are skipped; their plans stay as they are)
     async runAll(): Promise<RunResult> {
-        const companies = await this.prisma.company.findMany({ select: { code: true } });
+        const companies = await this.prisma.company.findMany({ where: { status: "ACTIVE" }, select: { code: true } });
         const total: RunResult = { plans: 0, workOrders: [] };
         for (const c of companies) {
+            if (!(await this.subscriptions.hasModule(c.code, "maintenance"))) continue;
             const result = await this.runCompany(c.code, await this.settings.companyToday(c.code));
             total.plans += result.plans;
             total.workOrders.push(...result.workOrders);

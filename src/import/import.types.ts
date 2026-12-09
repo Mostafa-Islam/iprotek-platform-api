@@ -55,6 +55,7 @@ export interface Importer<D = unknown> {
     readonly key: ImportEntityKey;
     readonly label: string; // "Staff"
     readonly permission: string; // its create permission ("staff.create")
+    readonly module?: string; // sellable module it belongs to ("maintenance"); none = core
     readonly columns: ImportColumn[];
     readonly unique?: UniqueRule[];
     // Dropdown lists for the template, from THIS company's data (building codes in the user's scope, category codes…)

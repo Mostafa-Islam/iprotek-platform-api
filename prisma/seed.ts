@@ -8,8 +8,11 @@
  *          8 PPM plans (2 paused) with their generated work orders (on time, late, overdue, "previous still open"),
  *          6 vendors (1 inactive), 2 stores, 32 parts (some low / out of stock) with receipts, a transfer, a count
  *          correction, parts issued on 10 work orders (one cancelled → returned) and 4 work orders done by vendors.
+ *          Super Admin portal (Step 26): 2 platform logins (Platform Owner + Platform Support), IMS with the
+ *          "maintenance" module enabled, and a second demo company TNT-0002 WITHOUT maintenance (1 building,
+ *          1 admin) to check isolation and module hiding.
  *          Stops at once if a default role uses a permission missing from src/auth/permission-list.ts.
- *          Safe to run again: it deletes IMS first, then recreates it.
+ *          Safe to run again: it deletes IMS, TNT-0002 and the 2 platform logins first, then recreates them.
  *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
  *          Warranty and due dates are relative to TODAY, so "expired" / "overdue" stay true on every run.
  *          Assets with a work order IN_PROGRESS / ON_HOLD end up UNDER_MAINTENANCE (same rule as the API).
@@ -95,23 +98,43 @@ async function main() {
         throw new Error(`Default roles use permissions missing from src/auth/permission-list.ts: ${unknown.join(", ")}`);
     }
 
-    // Remove old IMS data. Stock movements, work requests, work orders, assets and residents first (their links are NoAction),
-    // then the company (cascade deletes buildings, levels, units, roles, users, staff, categories, parts, stores, vendors)
-    await prisma.partMovement.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.workRequest.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.workOrder.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.ppmPlan.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.part.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.store.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.vendor.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.asset.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.resident.deleteMany({ where: { company: { code: "TNT-0001" } } });
-    await prisma.company.deleteMany({ where: { code: "TNT-0001" } });
+    // Remove old data of the seeded companies (IMS and the demo company). Stock movements, work requests, work orders,
+    // assets and residents first (their links are NoAction), then the company (cascade deletes buildings, levels,
+    // units, roles, users, staff, categories, parts, stores, vendors, modules, support visits)
+    for (const code of ["TNT-0001", DEMO_COMPANY.code]) {
+        const where = { company: { code } };
+        await prisma.partMovement.deleteMany({ where });
+        await prisma.workRequest.deleteMany({ where });
+        await prisma.workOrder.deleteMany({ where });
+        await prisma.ppmPlan.deleteMany({ where });
+        await prisma.part.deleteMany({ where });
+        await prisma.store.deleteMany({ where });
+        await prisma.vendor.deleteMany({ where });
+        await prisma.asset.deleteMany({ where });
+        await prisma.resident.deleteMany({ where });
+        await prisma.company.deleteMany({ where: { code } });
+    }
+    // Platform logins (no company → not removed by the cascade)
+    await prisma.user.deleteMany({ where: { email: { in: PLATFORM_USERS.map((u) => u.email) } } });
 
-    // The first company on the platform
+    // The first company on the platform (profile as the Super Admin portal shows it)
     const company = await prisma.company.create({
-        data: { code: "TNT-0001", name: "IMS Facilities & Projects Management" },
+        data: {
+            code: "TNT-0001",
+            name: "IMS Facilities & Projects Management",
+            nameAr: "آي إم إس لإدارة المرافق والمشاريع",
+            crNumber: "123456",
+            contactName: "IMS Admin",
+            contactEmail: "admin@ims.qa",
+            phone: "+974 44001122",
+            city: "Doha",
+            zone: "25",
+            street: "C Ring Road",
+            buildingNo: "88",
+        },
     });
+    // Subscription: Asset & Maintenance (the only built sellable module)
+    await prisma.companyModule.create({ data: { companyId: company.id, module: "maintenance", enabled: true, notes: "Seed: full IMS demo" } });
     // The 4 default roles (same function the Super Admin "create company" will use);
     // returns the locked Full Access role
     const fullAccess = await createDefaultRoles(prisma, company.id);
@@ -214,6 +237,69 @@ async function main() {
             `${ppm.plans} PPM plans, ${stock.vendors} vendors, ${stock.stores} stores, ${stock.parts} parts (${stock.issued} issued on work orders)`,
     );
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
+
+    // ---------- Super Admin portal ----------
+    await seedPlatformUsers();
+    const demo = await seedDemoCompany();
+    console.log(`Seeded ${DEMO_COMPANY.name} (${DEMO_COMPANY.code}, no Asset & Maintenance): 1 building, ${demo.units} units`);
+    console.log(`Platform logins: ${PLATFORM_USERS.map((u) => `${u.email} / ${u.password} (${u.role})`).join(" · ")} · demo admin: ${DEMO_COMPANY.adminEmail} / Admin@123`);
+}
+
+// ---------- Super Admin portal: platform logins + demo company ----------
+
+// iProtek staff (companyId null): Platform Owner (everything) and Platform Support (view + read-only visits)
+const PLATFORM_USERS = [
+    { email: "platform@iprotek.qa", name: "iProtek Platform Owner", password: "Platform@123", role: "OWNER" as const },
+    { email: "support@iprotek.qa", name: "iProtek Support", password: "Support@123", role: "SUPPORT" as const },
+];
+
+async function seedPlatformUsers() {
+    for (const u of PLATFORM_USERS) {
+        await prisma.user.create({
+            data: { email: u.email, name: u.name, jobTitle: "iProtek", platformRole: u.role, passwordHash: await hash(u.password, 10) },
+        });
+    }
+}
+
+// Second company WITHOUT the maintenance module: proves isolation (IMS never sees it) and module hiding
+const DEMO_COMPANY = { code: "TNT-0002", name: "Demo Facilities W.L.L.", adminEmail: "admin@demo.qa" };
+
+async function seedDemoCompany() {
+    const company = await prisma.company.create({
+        data: { code: DEMO_COMPANY.code, name: DEMO_COMPANY.name, contactName: "Demo Admin", contactEmail: DEMO_COMPANY.adminEmail, phone: "+974 44009900", city: "Doha", zone: "40" },
+    });
+    // Same default roles as every company; the admin gets Full Access (no CompanyModule row → core only)
+    const fullAccess = await createDefaultRoles(prisma, company.id);
+    await prisma.user.create({
+        data: {
+            companyId: company.id,
+            roleId: fullAccess.id,
+            email: DEMO_COMPANY.adminEmail,
+            name: "Demo Admin",
+            jobTitle: "Company Administrator",
+            passwordHash: await hash("Admin@123", 10),
+        },
+    });
+
+    // One building: Ground (lobby) + 2 floors of 4 apartments (same numbering style as IMS)
+    const building = await prisma.building.create({
+        data: { companyId: company.id, code: "BLD-001", name: "Demo Tower", type: "residential", city: "Doha", zone: "40", street: "Al Waab St", buildingNo: "5" },
+    });
+    let units = 0;
+    for (const lv of [
+        { code: "G", name: "Ground Floor", sortOrder: 0 },
+        { code: "01", name: "Level 1", sortOrder: 1 },
+        { code: "02", name: "Level 2", sortOrder: 2 },
+    ]) {
+        const level = await prisma.level.create({ data: { companyId: company.id, buildingId: building.id, ...lv } });
+        const rows =
+            lv.code === "G"
+                ? [{ number: "A-G01", category: "AREA" as const, type: "lobby" }]
+                : Array.from({ length: 4 }, (_, i) => ({ number: `U-${lv.code}${pad2(i + 1)}`, category: "UNIT" as const, type: "apartment" }));
+        await prisma.unit.createMany({ data: rows.map((u) => ({ companyId: company.id, buildingId: building.id, levelId: level.id, ...u })) });
+        units += rows.length;
+    }
+    return { units };
 }
 
 // ---------- Residents ----------

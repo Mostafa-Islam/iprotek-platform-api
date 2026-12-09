@@ -99,9 +99,10 @@ const WORK_ORDER_DEFAULTS: z.infer<typeof workOrdersSchema> = {
 
 // ---------- Registry ----------
 
+// "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
 export const SETTINGS = {
-    general: { schema: generalSchema, defaults: GENERAL_DEFAULTS },
-    "work-orders": { schema: workOrdersSchema, defaults: WORK_ORDER_DEFAULTS },
+    general: { schema: generalSchema, defaults: GENERAL_DEFAULTS, module: undefined },
+    "work-orders": { schema: workOrdersSchema, defaults: WORK_ORDER_DEFAULTS, module: "maintenance" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;
@@ -109,3 +110,6 @@ export type SettingValue<K extends SettingKey> = z.infer<(typeof SETTINGS)[K]["s
 
 // "general" → true, "foo" → false
 export const isSettingKey = (key: string): key is SettingKey => Object.hasOwn(SETTINGS, key);
+
+// Module of a key ("work-orders" → "maintenance"); core keys and unknown keys → undefined
+export const settingModule = (key: string): string | undefined => (isSettingKey(key) ? SETTINGS[key].module : undefined);

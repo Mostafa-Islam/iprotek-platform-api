@@ -13,7 +13,10 @@ import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { storeSchema, type StoreDto } from "./store.schema.js";
 import { StoresService } from "./stores.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("stores")
 export class StoresController {
     constructor(private readonly stores: StoresService) { }

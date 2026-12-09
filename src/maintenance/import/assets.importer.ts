@@ -52,6 +52,7 @@ export class AssetsImporter implements Importer<AssetDto>, OnModuleInit {
     readonly key = "assets" as const;
     readonly label = "Assets";
     readonly permission = "assets.create";
+    readonly module = "maintenance"; // hidden / refused (403) when the company's subscription doesn't include it
     readonly columns = COLUMNS;
 
     constructor(

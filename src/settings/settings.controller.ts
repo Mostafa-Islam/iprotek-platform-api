@@ -3,16 +3,19 @@
  * Purpose: Company settings routes (core). Keys and their rules: settings.registry.ts.
  *          GET  /settings/:key  → value (defaults + saved), updatedAt, updatedByName   (settings.view)
  *          PUT  /settings/:key  → save the whole value (400 if invalid)                (settings.edit)
- *          Unknown key → 404.
+ *          Unknown key → 404. A module's key (e.g. "work-orders" → maintenance) → 403 without the module.
  */
 import { Body, Controller, Get, Param, Put } from "@nestjs/common";
 import type { JwtPayload } from "../auth/auth.types.js";
 import { CurrentUser } from "../auth/current-user.decorator.js";
 import { RequirePermission } from "../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../common/current-company.decorator.js";
+import { RequireModule } from "../subscriptions/require-module.decorator.js";
+import { settingModule } from "./settings.registry.js";
 import { SettingsService } from "./settings.service.js";
 
 @Controller("settings")
+@RequireModule((request) => settingModule(String(request.params.key ?? "")))
 export class SettingsController {
     constructor(private readonly settings: SettingsService) { }
 

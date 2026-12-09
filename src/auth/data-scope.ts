@@ -9,9 +9,12 @@
  *          scopeWhere() turns the scope into a Prisma filter with a per-module mapping;
  *          allowsBuilding() checks a building used in a write.
  *          Records outside the scope are treated as "not found" (404) by the services.
+ *          iProtek staff inside a company (support visit): scope "all", permissions of the visit's mode,
+ *          name "<name> (iProtek support)" in timelines and stock movements.
  */
 import { Injectable, UnauthorizedException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
+import { supportPermissions } from "./platform-permissions.js";
 
 export type DataScope =
     | { kind: "all" }
@@ -56,12 +59,24 @@ export class DataScopeService {
             select: {
                 name: true,
                 status: true,
+                platformRole: true, // iProtek staff → support visit
                 role: { select: { scope: true, enabled: true, permissions: true } },
                 buildings: { select: { id: true } },
                 staff: { select: { id: true } },
             },
         });
         if (!user) throw new UnauthorizedException("User no longer exists");
+
+        // iProtek staff: only through their open support visit (one at a time; the PortalGuard checked it)
+        if (user.platformRole) {
+            const session = await this.prisma.supportSession.findFirst({
+                where: { platformUserId: userId, endedAt: null, expiresAt: { gt: new Date() } },
+                orderBy: { startedAt: "desc" },
+                select: { mode: true },
+            });
+            if (!session) return { userId, name: user.name, staffId: null, permissions: [], scope: { kind: "own", userId: "", staffId: null } };
+            return { userId, name: `${user.name} (iProtek support)`, staffId: null, permissions: supportPermissions(session.mode), scope: { kind: "all" } };
+        }
 
         const staffId = user.staff?.id ?? null;
         // Same rule as PermissionsGuard: inactive user or disabled role → nothing

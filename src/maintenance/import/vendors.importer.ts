@@ -30,6 +30,7 @@ export class VendorsImporter implements Importer<VendorDto>, OnModuleInit {
     readonly key = "vendors" as const;
     readonly label = "Vendors";
     readonly permission = "vendors.create";
+    readonly module = "maintenance"; // hidden / refused (403) when the company's subscription doesn't include it
     readonly columns = COLUMNS;
     readonly unique = [
         { columns: ["name"], label: "name" },

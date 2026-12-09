@@ -19,7 +19,10 @@ import {
     type UpdateCategoryDto,
 } from "./category.schema.js";
 import { CategoriesService } from "./categories.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("categories")
 export class CategoriesController {
     constructor(private readonly categories: CategoriesService) { }

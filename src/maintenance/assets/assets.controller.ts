@@ -14,7 +14,10 @@ import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { assetFilterSchema, assetSchema, type AssetDto, type AssetFilterDto } from "./asset.schema.js";
 import { AssetsService } from "./assets.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("assets")
 export class AssetsController {
     constructor(private readonly assets: AssetsService) { }

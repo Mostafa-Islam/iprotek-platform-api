@@ -50,7 +50,10 @@ import {
     type WorkRequestFilterDto,
 } from "./work-request.schema.js";
 import { WorkRequestsService, type UploadedPhoto } from "./work-requests.service.js";
+import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
+// Module "maintenance": 403 when the company's subscription doesn't include it
+@RequireModule("maintenance")
 @Controller("work-requests")
 export class WorkRequestsController {
     constructor(private readonly requests: WorkRequestsService) { }
