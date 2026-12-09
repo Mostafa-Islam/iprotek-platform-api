@@ -12,9 +12,15 @@
  *          - pause: no new work orders, existing ones untouched; resume: from today on
  *          - a plan with work orders can't be deleted (409 → pause it)
  *          - POST /ppm/run with asOf only when PPM_ALLOW_ASOF=true (400 otherwise)
+ *          Audit log (AuditService, same transaction): create, edit (changed fields), pause / resume, delete.
+ *          Work orders made by the generator are audited as "System" (WorkOrdersService.createFromPlan).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
+import { withNameLabel, withPlaceLabel } from "../../audit/audit-labels.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { allowsBuilding, DataScopeService, scopeWhere, type Actor, type DataScope } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { UnitsService } from "../../locations/units/units.service.js";
@@ -69,6 +75,7 @@ export class PpmService {
         private readonly settings: SettingsService, // core: company time zone
         private readonly scopes: DataScopeService, // core: data scope
         private readonly generator: PpmGeneratorService, // same module
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // ---------- Read ----------
@@ -222,21 +229,32 @@ export class PpmService {
         // The number is read again on the retry, so a double click gets the next number instead of an error
         return withCodeRetry(async () => {
             const used = await this.prisma.ppmPlan.findMany({ where: { companyId: place.companyId }, select: { planNumber: true } });
-            return this.prisma.ppmPlan.create({
-                data: {
-                    ...toData(dto),
+            return this.prisma.$transaction(async (tx) => {
+                const plan = await tx.ppmPlan.create({
+                    data: {
+                        ...toData(dto),
+                        companyId: place.companyId,
+                        planNumber: nextCode("PPM-", 4, used.map((p) => p.planNumber)),
+                        buildingId: place.buildingId,
+                        levelId: place.levelId,
+                        unitId: place.unitId,
+                        nextDueDate,
+                        createdById: actor.userId,
+                        assets: { connect: dto.assetIds.map((id) => ({ id })) },
+                        assignees: { connect: assigneeIds(dto).map((id) => ({ id })) },
+                        tasks: { create: dto.tasks.map((title, sortOrder) => ({ title, sortOrder })) },
+                    },
+                    select: { id: true, planNumber: true },
+                });
+                await this.audit.log(tx, {
                     companyId: place.companyId,
-                    planNumber: nextCode("PPM-", 4, used.map((p) => p.planNumber)),
-                    buildingId: place.buildingId,
-                    levelId: place.levelId,
-                    unitId: place.unitId,
-                    nextDueDate,
-                    createdById: actor.userId,
-                    assets: { connect: dto.assetIds.map((id) => ({ id })) },
-                    assignees: { connect: assigneeIds(dto).map((id) => ({ id })) },
-                    tasks: { create: dto.tasks.map((title, sortOrder) => ({ title, sortOrder })) },
-                },
-                select: { id: true, planNumber: true },
+                    action: "CREATE",
+                    entityType: AUDIT_ENTITY.ppmPlan,
+                    entityId: plan.id,
+                    entityCode: plan.planNumber,
+                    summary: `Created PPM plan ${plan.planNumber}: ${dto.title} (${dto.assetIds.length} asset(s), first due ${isoDate(nextDueDate)})`,
+                });
+                return plan;
             });
         });
     }
@@ -255,6 +273,32 @@ export class PpmService {
             current.frequencyUnit !== dto.frequencyUnit || current.interval !== dto.interval || isoDate(current.startDate) !== dto.startDate;
         const nextDueDate = scheduleChanged ? await this.nextFromToday(companyCode, id, scheduleOf(dto)) : current.nextDueDate;
 
+        // Audit: changed fields with readable values (place, categories, assets, assignees, checklist)
+        const before = await this.prisma.ppmPlan.findUniqueOrThrow({
+            where: { id },
+            include: {
+                assets: { select: { id: true, assetCode: true } },
+                assignees: { select: { id: true, name: true } },
+                tasks: { select: { title: true }, orderBy: { sortOrder: "asc" } },
+            },
+        });
+        const nextPlace = { buildingId: place.buildingId, levelId: place.levelId, unitId: place.unitId };
+        const changes = diffChanges(before, { ...toData(dto), ...nextPlace, nextDueDate });
+        await withPlaceLabel(this.prisma, changes, before, nextPlace);
+        const categoryName = async (cid: string) => (await this.prisma.category.findUnique({ where: { id: cid }, select: { name: true } }))?.name;
+        await withNameLabel(changes, "categoryId", "category", categoryName);
+        await withNameLabel(changes, "workOrderCategoryId", "workOrderCategory", categoryName);
+        const sameList = (a: string[], b: string[]) => [...a].sort().join() === [...b].sort().join();
+        if (!sameList(before.assets.map((a) => a.id), dto.assetIds)) {
+            const codes = await this.prisma.asset.findMany({ where: { id: { in: dto.assetIds } }, select: { assetCode: true } });
+            changes.assets = { from: before.assets.map((a) => a.assetCode).sort(), to: codes.map((a) => a.assetCode).sort() };
+        }
+        if (!sameList(before.assignees.map((a) => a.id), assigneeIds(dto))) {
+            const names = await this.prisma.staff.findMany({ where: { id: { in: assigneeIds(dto) } }, select: { name: true } });
+            changes.assignees = { from: before.assignees.map((a) => a.name).sort(), to: names.map((s) => s.name).sort() };
+        }
+        if (before.tasks.map((t) => t.title).join("\n") !== dto.tasks.join("\n")) changes.checklist = { from: before.tasks.map((t) => t.title), to: dto.tasks };
+
         await this.prisma.$transaction(async (tx) => {
             await tx.ppmTask.deleteMany({ where: { planId: id } });
             await tx.ppmPlan.update({
@@ -270,6 +314,9 @@ export class PpmService {
                     tasks: { create: dto.tasks.map((title, sortOrder) => ({ title, sortOrder })) },
                 },
             });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.ppmPlan, entityId: id, entityCode: current.planNumber, summary: `Edited PPM plan ${current.planNumber}`, changes });
+            }
         });
         return { ok: true };
     }
@@ -279,7 +326,17 @@ export class PpmService {
         const actor = await this.scopes.actor(userId);
         const plan = await this.findVisible(companyCode, actor, id);
         if (plan.status === "PAUSED") throw new ConflictException(`${plan.planNumber} is already paused`);
-        await this.prisma.ppmPlan.update({ where: { id }, data: { status: "PAUSED", pausedAt: new Date(), pausedById: actor.userId } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.ppmPlan.update({ where: { id }, data: { status: "PAUSED", pausedAt: new Date(), pausedById: actor.userId } });
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.ppmPlan,
+                entityId: id,
+                entityCode: plan.planNumber,
+                summary: `Paused PPM plan ${plan.planNumber}`,
+                changes: { status: { from: "ACTIVE", to: "PAUSED" } },
+            });
+        });
         return { ok: true };
     }
 
@@ -289,7 +346,17 @@ export class PpmService {
         const plan = await this.findVisible(companyCode, actor, id);
         if (plan.status === "ACTIVE") throw new ConflictException(`${plan.planNumber} is already active`);
         const nextDueDate = await this.nextFromToday(companyCode, id, scheduleOf(plan));
-        await this.prisma.ppmPlan.update({ where: { id }, data: { status: "ACTIVE", pausedAt: null, pausedById: null, nextDueDate } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.ppmPlan.update({ where: { id }, data: { status: "ACTIVE", pausedAt: null, pausedById: null, nextDueDate } });
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.ppmPlan,
+                entityId: id,
+                entityCode: plan.planNumber,
+                summary: `Resumed PPM plan ${plan.planNumber} (next due ${isoDate(nextDueDate)})`,
+                changes: { status: { from: "PAUSED", to: "ACTIVE" }, nextDueDate: { from: isoDate(plan.nextDueDate), to: isoDate(nextDueDate) } },
+            });
+        });
         return { ok: true, nextDueDate: isoDate(nextDueDate) };
     }
 
@@ -320,7 +387,10 @@ export class PpmService {
         const plan = await this.findVisible(companyCode, actor, id);
         const orders = await this.prisma.workOrder.count({ where: { ppmPlanId: id } });
         if (orders > 0) throw new ConflictException(`${plan.planNumber} has ${orders} work order(s) — pause it instead of deleting`);
-        await this.prisma.ppmPlan.delete({ where: { id } }); // checklist goes with it (cascade)
+        await this.prisma.$transaction(async (tx) => {
+            await tx.ppmPlan.delete({ where: { id } }); // checklist goes with it (cascade)
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.ppmPlan, entityId: id, entityCode: plan.planNumber, summary: `Deleted PPM plan ${plan.planNumber}` });
+        });
         return { ok: true };
     }
 

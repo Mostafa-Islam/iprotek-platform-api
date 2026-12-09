@@ -9,10 +9,12 @@
  *          - resendLink: new link for a login that was never activated (400 otherwise)
  *          - lock: INACTIVE + the unused link stops working (remove access, deactivate / delete the person)
  *          The callers (StaffService, ResidentsService) find the person and link the new user id.
+ *          Grant / new link / remove write a PORTAL_ACCESS audit row on the person (never the link itself).
  */
 import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
 import type { Prisma } from "../generated/prisma/client.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
+import { AuditService } from "../audit/audit.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { newActivation } from "./token.util.js";
 
@@ -30,27 +32,48 @@ export type PortalPerson = {
     user: { id: string; status: string; passwordHash: string | null } | null; // current login, if any
 };
 
+// The person record the audit row is about ("staff" + id + EMP-0001, "resident" + id + name)
+export type PortalAuditTarget = { entityType: string; entityId: string; entityCode: string | null; name: string };
+
 @Injectable()
 export class PortalAccessService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly audit: AuditService, // core audit log
+    ) { }
+
+    // One PORTAL_ACCESS row on the person (inside the change's transaction)
+    private logAccess(tx: Prisma.TransactionClient, target: PortalAuditTarget, summary: string) {
+        return this.audit.log(tx, { action: "PORTAL_ACCESS", entityType: target.entityType, entityId: target.entityId, entityCode: target.entityCode, summary });
+    }
 
     // Gives the person a login with this role. "link" stores the new user id on the person (same transaction).
     // Returns the activation token when a link is needed (null = re-activated, no link).
-    async grant(companyCode: string, person: PortalPerson, roleId: string, link: (tx: Prisma.TransactionClient, userId: string) => Promise<unknown>) {
-        const role = await this.prisma.role.findFirst({ where: { id: roleId, company: { code: companyCode } }, select: { id: true } });
+    async grant(
+        companyCode: string,
+        person: PortalPerson,
+        roleId: string,
+        link: (tx: Prisma.TransactionClient, userId: string) => Promise<unknown>,
+        target: PortalAuditTarget,
+    ) {
+        const role = await this.prisma.role.findFirst({ where: { id: roleId, company: { code: companyCode } }, select: { id: true, name: true } });
         if (!role) throw new BadRequestException("Role not found in your company");
 
         // Already linked: only an INACTIVE login can be given back
         if (person.user) {
             if (person.user.status !== "INACTIVE") throw new ConflictException(`${person.name} already has portal access`);
             const activation = person.user.passwordHash ? null : newActivation();
-            await this.prisma.user.update({
-                where: { id: person.user.id },
-                data: {
-                    roleId,
-                    status: activation ? "PENDING" : "ACTIVE",
-                    ...(activation ? { activationTokenHash: activation.activationTokenHash, activationExpiresAt: activation.activationExpiresAt } : {}),
-                },
+            const userId = person.user.id;
+            await this.prisma.$transaction(async (tx) => {
+                await tx.user.update({
+                    where: { id: userId },
+                    data: {
+                        roleId,
+                        status: activation ? "PENDING" : "ACTIVE",
+                        ...(activation ? { activationTokenHash: activation.activationTokenHash, activationExpiresAt: activation.activationExpiresAt } : {}),
+                    },
+                });
+                await this.logAccess(tx, target, `Gave portal access back to ${target.name} (${role.name})${activation ? " — activation link created" : ""}`);
             });
             return { userId: person.user.id, activationToken: activation?.token ?? null };
         }
@@ -83,6 +106,7 @@ export class PortalAccessService {
                         select: { id: true },
                     });
                     await link(tx, created.id);
+                    await this.logAccess(tx, target, `Gave portal access to ${target.name} (${role.name}, login ${email}) — activation link created`);
                     return created;
                 }),
             `Email "${email}" is already used by another login`,
@@ -91,22 +115,28 @@ export class PortalAccessService {
     }
 
     // New activation link for a login that was never activated (the old link stops working)
-    async resendLink(userId: string | null) {
+    async resendLink(userId: string | null, target: PortalAuditTarget) {
         const user = userId ? await this.prisma.user.findUnique({ where: { id: userId }, select: { status: true } }) : null;
         if (user?.status !== "PENDING") throw new BadRequestException("Only a login that is not activated yet needs a new link");
         const activation = newActivation();
-        await this.prisma.user.update({
-            where: { id: userId! },
-            data: { activationTokenHash: activation.activationTokenHash, activationExpiresAt: activation.activationExpiresAt },
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({
+                where: { id: userId! },
+                data: { activationTokenHash: activation.activationTokenHash, activationExpiresAt: activation.activationExpiresAt },
+            });
+            await this.logAccess(tx, target, `New portal activation link for ${target.name}`);
         });
         return { activationToken: activation.token };
     }
 
     // "Remove portal access": checks, then lock (the login stays linked so history keeps the name)
-    async remove(person: { name: string; userId: string | null }, currentUserId: string) {
+    async remove(person: { name: string; userId: string | null }, currentUserId: string, target: PortalAuditTarget) {
         if (!person.userId) throw new BadRequestException(`${person.name} has no portal access`);
         if (person.userId === currentUserId) throw new BadRequestException("You can't remove your own portal access");
-        await this.prisma.$transaction((tx) => this.lock(tx, person.userId!));
+        await this.prisma.$transaction(async (tx) => {
+            await this.lock(tx, person.userId!);
+            await this.logAccess(tx, target, `Removed portal access of ${target.name}`);
+        });
         return { ok: true };
     }
 

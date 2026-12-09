@@ -4,9 +4,13 @@
  *          Value = defaults merged with what the company saved (deep merge), so a new field added to
  *          a key later gets its default without a migration. A saved value that no longer fits the
  *          rules falls back to the defaults.
+ *          Saving writes an audit row (before → after of the changed fields) in the same transaction.
  */
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../generated/prisma/client.js";
+import { diffChanges } from "../audit/audit-redact.js";
+import { AuditService } from "../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../audit/audit.types.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { SETTINGS, isSettingKey, type SettingKey, type SettingValue } from "./settings.registry.js";
 
@@ -23,7 +27,10 @@ function deepMerge(base: unknown, over: unknown): unknown {
 
 @Injectable()
 export class SettingsService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly audit: AuditService, // core audit log (saving a setting)
+    ) { }
 
     // GET /settings/:key → value + who saved it last
     async get(companyCode: string, key: string) {
@@ -64,10 +71,21 @@ export class SettingsService {
 
         const company = await this.prisma.company.findUniqueOrThrow({ where: { code: companyCode }, select: { id: true } });
         const value = parsed.data as Prisma.InputJsonValue;
-        await this.prisma.companySetting.upsert({
-            where: { companyId_key: { companyId: company.id, key: settingKey } },
-            create: { companyId: company.id, key: settingKey, value, updatedById: userId },
-            update: { value, updatedById: userId },
+
+        // Before → after of the top-level fields (defaults included, so the first save shows real changes)
+        const before = (await this.get(companyCode, settingKey)).value as Record<string, unknown>;
+        const changes = diffChanges(before, parsed.data as Record<string, unknown>);
+
+        await this.prisma.$transaction(async (tx) => {
+            const row = await tx.companySetting.upsert({
+                where: { companyId_key: { companyId: company.id, key: settingKey } },
+                create: { companyId: company.id, key: settingKey, value, updatedById: userId },
+                update: { value, updatedById: userId },
+                select: { id: true },
+            });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.setting, entityId: row.id, entityCode: settingKey, summary: `Changed ${settingKey} settings`, changes });
+            }
         });
         return this.get(companyCode, settingKey);
     }

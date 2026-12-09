@@ -11,6 +11,9 @@
  *          Super Admin portal (Step 26): 2 platform logins (Platform Owner + Platform Support), IMS with the
  *          "maintenance" module enabled, and a second demo company TNT-0002 WITHOUT maintenance (1 building,
  *          1 admin) to check isolation and module hiding.
+ *          Audit log (Step 27): ~15 sample rows for IMS over the last 7 days (logins, a building edit, work-order
+ *          status changes, a settings change, a stock receipt, a support visit with one change, an import), so the
+ *          Audit Log page isn't empty — real changes made in the app add their own rows.
  *          Stops at once if a default role uses a permission missing from src/auth/permission-list.ts.
  *          Safe to run again: it deletes IMS, TNT-0002 and the 2 platform logins first, then recreates them.
  *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
@@ -243,6 +246,97 @@ async function main() {
     const demo = await seedDemoCompany();
     console.log(`Seeded ${DEMO_COMPANY.name} (${DEMO_COMPANY.code}, no Asset & Maintenance): 1 building, ${demo.units} units`);
     console.log(`Platform logins: ${PLATFORM_USERS.map((u) => `${u.email} / ${u.password} (${u.role})`).join(" · ")} · demo admin: ${DEMO_COMPANY.adminEmail} / Admin@123`);
+
+    // ---------- Audit log samples (after the platform users: one row is a support visit) ----------
+    const auditRows = await seedAuditLog(company.id);
+    console.log(`Seeded ${auditRows} sample audit log rows for ${company.code}`);
+}
+
+// ---------- Audit log (Step 27) ----------
+
+// ~15 sample rows over the last 7 days, written like AuditService.log() writes them (redacted, readable codes).
+// The company delete at the top of main() removes them again (AuditLog → Company is Cascade).
+async function seedAuditLog(companyId: string) {
+    const [adminUser, techUser, ownerUser, building, workOrder, part, store, settings] = await Promise.all([
+        prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true, email: true } }),
+        prisma.user.findFirstOrThrow({ where: { companyId, email: "rajesh.kumar@ims.qa" }, select: { id: true, name: true, email: true } }),
+        prisma.user.findFirstOrThrow({ where: { email: "platform@iprotek.qa" }, select: { id: true, name: true } }),
+        prisma.building.findFirstOrThrow({ where: { companyId }, orderBy: { code: "asc" }, select: { id: true, code: true, name: true } }),
+        prisma.workOrder.findFirstOrThrow({ where: { companyId, status: "IN_PROGRESS", ppmPlanId: null }, orderBy: { woNumber: "asc" }, select: { id: true, woNumber: true, title: true } }),
+        prisma.part.findFirstOrThrow({ where: { companyId }, orderBy: { partCode: "asc" }, select: { id: true, partCode: true, name: true } }),
+        prisma.store.findFirstOrThrow({ where: { companyId }, orderBy: { name: "asc" }, select: { name: true } }),
+        prisma.companySetting.findFirst({ where: { companyId, key: "work-orders" }, select: { id: true } }),
+    ]);
+
+    // A finished support visit of the Platform Owner (FULL, with a reason)
+    const visitStart = daysAgo(2, 10);
+    const visit = await prisma.supportSession.create({
+        data: {
+            companyId,
+            platformUserId: ownerUser.id,
+            userName: ownerUser.name,
+            mode: "FULL",
+            reason: "Ticket 1042: building name typo reported by IMS",
+            startedAt: visitStart,
+            expiresAt: new Date(visitStart.getTime() + 60 * 60 * 1000),
+            endedAt: new Date(visitStart.getTime() + 12 * 60 * 1000),
+        },
+        select: { id: true },
+    });
+
+    const admin = { actorType: "ADMIN" as const, actorId: adminUser.id, actorName: adminUser.name, ip: "10.0.0.21" };
+    const tech = { actorType: "STAFF" as const, actorId: techUser.id, actorName: techUser.name, ip: "10.0.0.47" };
+    const support = { actorType: "SUPPORT" as const, actorId: ownerUser.id, actorName: `${ownerUser.name} (iProtek support)`, supportSessionId: visit.id, ip: "10.0.0.99" };
+
+    const rows: Omit<Prisma.AuditLogCreateManyInput, "companyId">[] = [
+        { ...admin, action: "LOGIN", entityType: "user", entityId: adminUser.id, entityCode: adminUser.email, summary: `${adminUser.name} logged in`, createdAt: daysAgo(6, 8) },
+        {
+            ...admin, action: "UPDATE", entityType: "building", entityId: building.id, entityCode: building.code, summary: `Edited building ${building.name}`,
+            changes: { street: { from: "Al Sadd St", to: "Al Sadd Street" }, buildingNo: { from: "12", to: "14" } }, createdAt: daysAgo(6, 9),
+        },
+        {
+            ...admin, action: "UPDATE", entityType: "setting", entityId: settings?.id ?? null, entityCode: "work-orders", summary: "Changed work-orders settings",
+            changes: { autoAssignCreator: { from: false, to: true } }, createdAt: daysAgo(5, 11),
+        },
+        { ...tech, action: "LOGIN", entityType: "user", entityId: techUser.id, entityCode: techUser.email, summary: `${techUser.name} logged in`, createdAt: daysAgo(4, 7) },
+        {
+            ...tech, action: "STATUS_CHANGE", entityType: "work-order", entityId: workOrder.id, entityCode: workOrder.woNumber,
+            summary: `${workOrder.woNumber}: Open → In Progress — Started on site`, changes: { status: { from: "OPEN", to: "IN_PROGRESS" } }, createdAt: daysAgo(4, 8),
+        },
+        {
+            ...admin, action: "ASSIGN", entityType: "work-order", entityId: workOrder.id, entityCode: workOrder.woNumber,
+            summary: `${workOrder.woNumber}: Added ${techUser.name}`, changes: { assignees: { from: [], to: [techUser.name] } }, createdAt: daysAgo(4, 9),
+        },
+        {
+            ...admin, action: "STOCK_MOVEMENT", entityType: "part", entityId: part.id, entityCode: part.partCode,
+            summary: `Received 20 pcs of ${part.partCode} ${part.name} into ${store.name} — INV-2291`,
+            changes: { [`Stock in ${store.name}`]: { from: 5, to: 25 } }, createdAt: daysAgo(3, 10),
+        },
+        { ...admin, action: "IMPORT", entityType: "import", entityCode: "staff-import.xlsx", summary: `Imported 3 staff row(s) from "staff-import.xlsx"`, createdAt: daysAgo(3, 14) },
+        { ...support, action: "SUPPORT_VISIT", entityType: "support-visit", entityId: visit.id, summary: "iProtek support entered the company (full access) — Ticket 1042: building name typo reported by IMS", createdAt: visitStart },
+        {
+            ...support, action: "UPDATE", entityType: "building", entityId: building.id, entityCode: building.code, summary: `Edited building ${building.name}`,
+            changes: { name: { from: `${building.name} Towr`, to: building.name } }, createdAt: new Date(visitStart.getTime() + 5 * 60 * 1000),
+        },
+        { ...support, action: "SUPPORT_VISIT", entityType: "support-visit", entityId: visit.id, summary: "iProtek support left the company", createdAt: new Date(visitStart.getTime() + 12 * 60 * 1000) },
+        { ...admin, action: "LOGIN", entityType: "user", entityId: adminUser.id, entityCode: adminUser.email, summary: `${adminUser.name} logged in`, createdAt: daysAgo(1, 8) },
+        {
+            ...admin, action: "UPDATE", entityType: "work-order", entityId: workOrder.id, entityCode: workOrder.woNumber, summary: `Edited work order ${workOrder.woNumber}`,
+            changes: { priority: { from: "MEDIUM", to: "HIGH" } }, createdAt: daysAgo(1, 9),
+        },
+        { ...admin, action: "EXPORT", entityType: "audit-log", summary: "Exported 12 audit log row(s) to Excel", createdAt: daysAgo(1, 16) },
+        { ...tech, action: "LOGIN", entityType: "user", entityId: techUser.id, entityCode: techUser.email, summary: `${techUser.name} logged in`, createdAt: daysAgo(0, 7) },
+    ];
+    await prisma.auditLog.createMany({ data: rows.map((r) => ({ ...r, companyId })) });
+    return rows.length;
+}
+
+// A time "n days ago at hh:00" (server time; sample data only)
+function daysAgo(n: number, hour: number) {
+    const d = new Date();
+    d.setDate(d.getDate() - n);
+    d.setHours(hour, 0, 0, 0);
+    return d;
 }
 
 // ---------- Super Admin portal: platform logins + demo company ----------

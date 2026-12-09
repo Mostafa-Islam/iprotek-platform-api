@@ -2,8 +2,12 @@
  * File: src/locations/buildings/buildings.service.ts
  * Purpose: Reads and creates buildings in the database.
  *          Every query is filtered by company, so a company only sees its own data.
+ *          Create / edit / delete write an audit row in the same transaction (AuditService).
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { UnitsService } from "../units/units.service.js";
 import type { CreateBuildingDto } from "./create-building.schema.js";
@@ -14,6 +18,7 @@ export class BuildingsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly units: UnitsService, // shared rules: no delete while residents / assets remain
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // List of buildings with level/unit counts and occupancy
@@ -52,16 +57,26 @@ export class BuildingsService {
     // Code, levels and units are not part of the DTO, so they never change here.
     async update(companyCode: string, id: string, dto: UpdateBuildingDto) {
         // id + company: another company's building returns 404
-        const building = await this.prisma.building.findFirst({
-            where: { id, company: { code: companyCode } },
-            select: { id: true },
-        });
+        const building = await this.prisma.building.findFirst({ where: { id, company: { code: companyCode } } });
         if (!building) throw new NotFoundException("Building not found");
 
         // Empty Arabic name → null (cleared)
-        return this.prisma.building.update({
-            where: { id },
-            data: { ...dto, nameAr: dto.nameAr || null },
+        const data = { ...dto, nameAr: dto.nameAr || null };
+        const changes = diffChanges(building, data);
+
+        return this.prisma.$transaction(async (tx) => {
+            const updated = await tx.building.update({ where: { id }, data });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, {
+                    action: "UPDATE",
+                    entityType: AUDIT_ENTITY.building,
+                    entityId: id,
+                    entityCode: building.code,
+                    summary: `Edited building ${building.name}`,
+                    changes,
+                });
+            }
+            return updated;
         });
     }
 
@@ -70,7 +85,7 @@ export class BuildingsService {
     async remove(companyCode: string, id: string) {
         const building = await this.prisma.building.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true },
+            select: { id: true, code: true, name: true },
         });
         if (!building) throw new NotFoundException("Building not found");
         await this.units.assertNoResidents({ buildingId: building.id });
@@ -79,7 +94,16 @@ export class BuildingsService {
         await this.units.assertNoPpmPlans({ buildingId: building.id });
         await this.units.assertNoStores({ buildingId: building.id });
 
-        await this.prisma.building.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.building.delete({ where: { id } });
+            await this.audit.log(tx, {
+                action: "DELETE",
+                entityType: AUDIT_ENTITY.building,
+                entityId: id,
+                entityCode: building.code,
+                summary: `Deleted building ${building.name} with its levels and units`,
+            });
+        });
         return { ok: true };
     }
 
@@ -143,6 +167,14 @@ export class BuildingsService {
                 }
             }
 
+            const unitCount = levels.reduce((n, l) => n + l.units.length, 0);
+            await this.audit.log(tx, {
+                action: "CREATE",
+                entityType: AUDIT_ENTITY.building,
+                entityId: building.id,
+                entityCode: building.code,
+                summary: `Created building ${building.name} with ${levels.length} level(s) and ${unitCount} unit(s)`,
+            });
             return building;
         });
     }

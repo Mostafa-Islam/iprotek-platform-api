@@ -6,8 +6,13 @@
  *          Full Access with a 7-day activation link, modules — ONE transaction), edit, suspend / activate,
  *          subscriptions (CompanyModule), and a new activation link for a pending admin.
  *          No hard delete (to-do).
+ *          Every change is written into THAT company's audit log as PLATFORM ("<name> (iProtek)"), so the company
+ *          sees who created / edited / suspended it or changed its modules (never activation links).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { diffChanges } from "../audit/audit-redact.js";
+import { AuditService } from "../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../audit/audit.types.js";
 import { newActivation } from "../auth/token.util.js";
 import { nextCode, withCodeRetry } from "../common/codes.js";
 import type { Prisma } from "../generated/prisma/client.js";
@@ -15,7 +20,7 @@ import { PrismaService } from "../prisma/prisma.service.js";
 import { createDefaultRoles } from "../roles/default-roles.js";
 import { SETTINGS } from "../settings/settings.registry.js";
 import { SettingsService } from "../settings/settings.service.js";
-import { isModuleActive, SELLABLE_MODULES } from "../subscriptions/module-list.js";
+import { isModuleActive, moduleLabel, SELLABLE_MODULES } from "../subscriptions/module-list.js";
 import { SubscriptionsService } from "../subscriptions/subscriptions.service.js";
 import type { CompanyFilterDto, CompanyStatusDto, CreateCompanyDto, ModuleDto, UpdateCompanyDto } from "./platform.schema.js";
 
@@ -39,6 +44,7 @@ export class CompaniesService {
         private readonly prisma: PrismaService,
         private readonly settings: SettingsService, // time zone (General setting)
         private readonly subscriptions: SubscriptionsService, // active modules per company
+        private readonly audit: AuditService, // core audit log (into the company's own log)
     ) { }
 
     // ---------- Read ----------
@@ -174,6 +180,14 @@ export class CompaniesService {
                         data: modules.map((module) => ({ companyId: company.id, module, enabled: true, updatedById: platformUserId })),
                     });
                 }
+                await this.audit.log(tx, {
+                    companyId: company.id,
+                    action: "CREATE",
+                    entityType: AUDIT_ENTITY.company,
+                    entityId: company.id,
+                    entityCode: company.code,
+                    summary: `Created the company account ${profile.name} with first admin ${admin.name}${modules.length ? ` and ${modules.map(moduleLabel).join(", ")}` : ""}`,
+                });
                 return { ...company, adminId: user.id };
             }),
         );
@@ -185,8 +199,15 @@ export class CompaniesService {
     // ---------- Edit ----------
 
     async update(id: string, dto: UpdateCompanyDto) {
-        await this.findCompany(id);
-        await this.prisma.company.update({ where: { id }, data: dto });
+        const company = await this.findCompany(id);
+        const before = await this.prisma.company.findUniqueOrThrow({ where: { id } });
+        const changes = diffChanges(before, dto);
+        await this.prisma.$transaction(async (tx) => {
+            await tx.company.update({ where: { id }, data: dto });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, { companyId: id, action: "UPDATE", entityType: AUDIT_ENTITY.company, entityId: id, entityCode: company.code, summary: "Edited the company profile", changes });
+            }
+        });
         return this.findOne(id);
     }
 
@@ -197,12 +218,23 @@ export class CompaniesService {
         if (company.status === dto.status) {
             throw new ConflictException(dto.status === "INACTIVE" ? "This company is already suspended" : "This company is already active");
         }
-        await this.prisma.company.update({
-            where: { id },
-            data:
-                dto.status === "INACTIVE"
-                    ? { status: "INACTIVE", suspendedAt: new Date(), suspendedReason: dto.reason }
-                    : { status: "ACTIVE", suspendedAt: null, suspendedReason: null },
+        await this.prisma.$transaction(async (tx) => {
+            await tx.company.update({
+                where: { id },
+                data:
+                    dto.status === "INACTIVE"
+                        ? { status: "INACTIVE", suspendedAt: new Date(), suspendedReason: dto.reason }
+                        : { status: "ACTIVE", suspendedAt: null, suspendedReason: null },
+            });
+            await this.audit.log(tx, {
+                companyId: id,
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.company,
+                entityId: id,
+                entityCode: company.code,
+                summary: dto.status === "INACTIVE" ? `Suspended the company account — ${dto.reason}` : "Activated the company account again",
+                changes: { status: { from: company.status, to: dto.status } },
+            });
         });
         return this.findOne(id);
     }
@@ -210,7 +242,7 @@ export class CompaniesService {
     // Turn a sellable module on / off, with optional dates and notes. Off keeps every record and the role
     // permissions; on again restores them.
     async setModule(platformUserId: string, id: string, module: string, dto: ModuleDto) {
-        await this.findCompany(id);
+        const company = await this.findCompany(id);
         this.assertSellable([module], dto.enabled);
         const data = {
             enabled: dto.enabled,
@@ -219,23 +251,42 @@ export class CompaniesService {
             notes: dto.notes,
             updatedById: platformUserId,
         };
-        await this.prisma.companyModule.upsert({
-            where: { companyId_module: { companyId: id, module } },
-            create: { companyId: id, module, ...data },
-            update: data,
+        const before = await this.prisma.companyModule.findUnique({ where: { companyId_module: { companyId: id, module } } });
+        const changes = diffChanges(before ?? { enabled: false, startsAt: null, expiresAt: null, notes: null }, { enabled: data.enabled, startsAt: data.startsAt, expiresAt: data.expiresAt, notes: data.notes ?? null });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.companyModule.upsert({
+                where: { companyId_module: { companyId: id, module } },
+                create: { companyId: id, module, ...data },
+                update: data,
+            });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, {
+                    companyId: id,
+                    action: "UPDATE",
+                    entityType: AUDIT_ENTITY.company,
+                    entityId: id,
+                    entityCode: company.code,
+                    summary: `${dto.enabled ? "Subscription updated" : "Turned off"}: ${moduleLabel(module)}`,
+                    changes,
+                });
+            }
         });
         return this.findOne(id);
     }
 
     // New 7-day activation link for a PENDING admin of the company (no email sending yet)
     async newAdminLink(id: string, userId: string) {
-        const user = await this.prisma.user.findFirst({ where: { id: userId, companyId: id }, select: { status: true } });
+        const user = await this.prisma.user.findFirst({ where: { id: userId, companyId: id }, select: { status: true, name: true, email: true } });
         if (!user) throw new NotFoundException("Admin not found");
         if (user.status !== "PENDING") throw new ConflictException("This admin has already activated their account");
         const activation = newActivation();
-        await this.prisma.user.update({
-            where: { id: userId },
-            data: { activationTokenHash: activation.activationTokenHash, activationExpiresAt: activation.activationExpiresAt },
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({
+                where: { id: userId },
+                data: { activationTokenHash: activation.activationTokenHash, activationExpiresAt: activation.activationExpiresAt },
+            });
+            // The link itself is never logged
+            await this.audit.log(tx, { companyId: id, action: "UPDATE", entityType: AUDIT_ENTITY.admin, entityId: userId, entityCode: user.email, summary: `New activation link for ${user.name}` });
         });
         return { activationToken: activation.token };
     }

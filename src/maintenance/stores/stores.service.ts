@@ -9,6 +9,10 @@
  *          Stores belong to the whole company (no data scope), like categories.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { withPlaceLabel } from "../../audit/audit-labels.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
@@ -20,6 +24,7 @@ export class StoresService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly units: UnitsService, // core: place rules
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // Stores with their place names, how many parts they hold and the stock value (QAR)
@@ -64,20 +69,32 @@ export class StoresService {
         if (!company) throw new NotFoundException("Company not found");
         return withUniqueCheck(
             () =>
-                this.prisma.store.create({
-                    data: { name: dto.name, notes: dto.notes || null, status: dto.status, ...place, companyId: company.id },
-                    select: { id: true, name: true },
+                this.prisma.$transaction(async (tx) => {
+                    const store = await tx.store.create({
+                        data: { name: dto.name, notes: dto.notes || null, status: dto.status, ...place, companyId: company.id },
+                        select: { id: true, name: true },
+                    });
+                    await this.audit.log(tx, { action: "CREATE", entityType: AUDIT_ENTITY.store, entityId: store.id, entityCode: store.name, summary: `Added store ${store.name}` });
+                    return store;
                 }),
             `A store named "${dto.name}" already exists`,
         );
     }
 
     async update(companyCode: string, id: string, dto: StoreDto) {
-        await this.findInCompany(companyCode, id);
+        const store = await this.findInCompany(companyCode, id);
         const place = await this.placeOf(companyCode, dto);
         await this.assertNameFree(companyCode, dto.name, id);
+        const data = { name: dto.name, notes: dto.notes || null, status: dto.status, ...place };
+        const changes = await withPlaceLabel(this.prisma, diffChanges(store, data), store, place);
         await withUniqueCheck(
-            () => this.prisma.store.update({ where: { id }, data: { name: dto.name, notes: dto.notes || null, status: dto.status, ...place } }),
+            () =>
+                this.prisma.$transaction(async (tx) => {
+                    await tx.store.update({ where: { id }, data });
+                    if (Object.keys(changes).length) {
+                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.store, entityId: id, entityCode: dto.name, summary: `Edited store ${store.name}`, changes });
+                    }
+                }),
             `A store named "${dto.name}" already exists`,
         );
         return { ok: true };
@@ -88,7 +105,10 @@ export class StoresService {
         const store = await this.findInCompany(companyCode, id);
         const moves = await this.prisma.partMovement.count({ where: { OR: [{ storeId: id }, { toStoreId: id }] } });
         if (moves > 0) throw new ConflictException(`${store.name} has ${moves} stock movement(s) — deactivate it instead of deleting`);
-        await this.prisma.store.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.store.delete({ where: { id } });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.store, entityId: id, entityCode: store.name, summary: `Deleted store ${store.name}` });
+        });
         return { ok: true };
     }
 
@@ -96,7 +116,7 @@ export class StoresService {
 
     // Store of this company by id (from the URL) → 404
     private async findInCompany(companyCode: string, id: string) {
-        const store = await this.prisma.store.findFirst({ where: { id, company: { code: companyCode } }, select: { id: true, name: true } });
+        const store = await this.prisma.store.findFirst({ where: { id, company: { code: companyCode } } });
         if (!store) throw new NotFoundException("Store not found");
         return store;
     }

@@ -14,9 +14,13 @@
  *            the work order is created by WorkOrdersService in the same transaction as the link
  *          - photos: at most 5, 5 MB each, real JPG / PNG / WebP by magic bytes (400); requester only, SUBMITTED
  *          - the requester follows the linked work order through a read-only summary (no work-order permission)
+ *          - audit log (AuditService, same transaction): sent, withdrawn, approved, REJECT (with the reason), CONVERT
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, WorkRequestStatus } from "../../generated/prisma/client.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
+import type { AuditAction } from "../../generated/prisma/client.js";
 import { actorCan, allowsBuilding, DataScopeService, scopeWhere, type Actor, type DataScope } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { detectImageType } from "../../common/storage/image-type.js";
@@ -72,6 +76,7 @@ export class WorkRequestsService {
         private readonly scopes: DataScopeService, // core: data scope
         private readonly storage: StorageService, // core: photo files
         private readonly workOrders: WorkOrdersService, // same module: convert
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // ---------- Read ----------
@@ -160,20 +165,31 @@ export class WorkRequestsService {
 
         return withCodeRetry(async () => {
             const used = await this.prisma.workRequest.findMany({ where: { companyId: place.companyId }, select: { requestNumber: true } });
-            return this.prisma.workRequest.create({
-                data: {
-                    ...toData(dto),
+            return this.prisma.$transaction(async (tx) => {
+                const request = await tx.workRequest.create({
+                    data: {
+                        ...toData(dto),
+                        companyId: place.companyId,
+                        requestNumber: nextCode("WR-", 6, used.map((r) => r.requestNumber)),
+                        buildingId: place.buildingId,
+                        levelId: place.levelId,
+                        unitId: place.unitId,
+                        requestedById: actor.userId,
+                        requesterName: actor.name,
+                        requesterResidentId: who.resident?.id ?? null,
+                        requesterStaffId: who.staff?.id ?? null,
+                    },
+                    select: { id: true, requestNumber: true },
+                });
+                await this.audit.log(tx, {
                     companyId: place.companyId,
-                    requestNumber: nextCode("WR-", 6, used.map((r) => r.requestNumber)),
-                    buildingId: place.buildingId,
-                    levelId: place.levelId,
-                    unitId: place.unitId,
-                    requestedById: actor.userId,
-                    requesterName: actor.name,
-                    requesterResidentId: who.resident?.id ?? null,
-                    requesterStaffId: who.staff?.id ?? null,
-                },
-                select: { id: true, requestNumber: true },
+                    action: "CREATE",
+                    entityType: AUDIT_ENTITY.workRequest,
+                    entityId: request.id,
+                    entityCode: request.requestNumber,
+                    summary: `Sent work request ${request.requestNumber}: ${dto.title}`,
+                });
+                return request;
             });
         });
     }
@@ -196,7 +212,7 @@ export class WorkRequestsService {
     async cancel(companyCode: string, userId: string, id: string) {
         const actor = await this.scopes.actor(userId);
         const current = await this.findOwnSubmitted(companyCode, actor, id, "withdraw");
-        await this.moveStatus(current, "CANCELLED", {});
+        await this.moveStatus(current, "CANCELLED", {}, "STATUS_CHANGE", `Withdrew work request ${current.requestNumber}`);
         return { ok: true };
     }
 
@@ -205,14 +221,14 @@ export class WorkRequestsService {
     async approve(companyCode: string, userId: string, id: string) {
         const actor = await this.scopes.actor(userId);
         const current = await this.findVisible(companyCode, actor, id);
-        await this.moveStatus(current, "APPROVED", { reviewedById: actor.userId, reviewedAt: new Date() });
+        await this.moveStatus(current, "APPROVED", { reviewedById: actor.userId, reviewedAt: new Date() }, "STATUS_CHANGE", `Approved work request ${current.requestNumber}`);
         return { ok: true };
     }
 
     async reject(companyCode: string, userId: string, id: string, reason: string) {
         const actor = await this.scopes.actor(userId);
         const current = await this.findVisible(companyCode, actor, id);
-        await this.moveStatus(current, "REJECTED", { reviewedById: actor.userId, reviewedAt: new Date(), rejectionReason: reason });
+        await this.moveStatus(current, "REJECTED", { reviewedById: actor.userId, reviewedAt: new Date(), rejectionReason: reason }, "REJECT", `Rejected work request ${current.requestNumber} — ${reason}`);
         return { ok: true };
     }
 
@@ -231,6 +247,14 @@ export class WorkRequestsService {
             });
             if (linked.count !== 1) throw new ConflictException(`${current.requestNumber} is already converted to a work order`);
             await log(`Created from request ${current.requestNumber} (by ${current.requesterName})`);
+            await this.audit.log(tx, {
+                action: "CONVERT",
+                entityType: AUDIT_ENTITY.workRequest,
+                entityId: id,
+                entityCode: current.requestNumber,
+                summary: `Converted work request ${current.requestNumber} to work order ${wo.woNumber}`,
+                changes: { status: { from: current.status, to: "CONVERTED" }, workOrder: { from: null, to: wo.woNumber } },
+            });
         });
         return { workOrderId: created.id, woNumber: created.woNumber };
     }
@@ -323,10 +347,27 @@ export class WorkRequestsService {
     }
 
     // Status change along the flow; the WHERE on the old status stops two people changing it at once (409)
-    private async moveStatus(current: { id: string; requestNumber: string; status: WorkRequestStatus }, to: WorkRequestStatus, data: Prisma.WorkRequestUncheckedUpdateManyInput) {
+    // The audit row (action + summary) is written in the same transaction
+    private async moveStatus(
+        current: { id: string; requestNumber: string; status: WorkRequestStatus },
+        to: WorkRequestStatus,
+        data: Prisma.WorkRequestUncheckedUpdateManyInput,
+        action: AuditAction,
+        summary: string,
+    ) {
         if (!canMoveRequest(current.status, to)) throw new ConflictException(requestMoveError(current.requestNumber, current.status, to));
-        const changed = await this.prisma.workRequest.updateMany({ where: { id: current.id, status: current.status }, data: { ...data, status: to } });
-        if (changed.count !== 1) throw new ConflictException(`${current.requestNumber} was just changed by someone else — reload and try again`);
+        await this.prisma.$transaction(async (tx) => {
+            const changed = await tx.workRequest.updateMany({ where: { id: current.id, status: current.status }, data: { ...data, status: to } });
+            if (changed.count !== 1) throw new ConflictException(`${current.requestNumber} was just changed by someone else — reload and try again`);
+            await this.audit.log(tx, {
+                action,
+                entityType: AUDIT_ENTITY.workRequest,
+                entityId: current.id,
+                entityCode: current.requestNumber,
+                summary,
+                changes: { status: { from: current.status, to } },
+            });
+        });
         // TODO (notifications): tell the requester (approved / rejected with the reason / converted)
     }
 

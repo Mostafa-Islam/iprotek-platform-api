@@ -14,11 +14,17 @@
  *          - PPM: an asset in any PPM plan can't be deleted or moved to another building (409); an asset in an
  *            ACTIVE plan can't be set to Disposed (409) — pause or edit the plan first
  *          create takes an optional `db` (a caller's transaction, used by bulk import).
+ *          Create / edit / delete write an audit row with the same transaction (AuditService). The automatic
+ *          Under Maintenance switch is not audited (the work order's timeline records it).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
+import { withNameLabel, withPlaceLabel } from "../../audit/audit-labels.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
-import { isTransaction, type Db } from "../../common/db.js";
+import { inTransaction, isTransaction, type Db } from "../../common/db.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { AssetDto, AssetFilterDto } from "./asset.schema.js";
@@ -42,6 +48,7 @@ export class AssetsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly units: UnitsService, // core location rules
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // Assets of the company, with optional filters
@@ -72,8 +79,19 @@ export class AssetsService {
         return withCodeRetry(
             async () => {
                 const used = await db.asset.findMany({ where: { companyId: place.companyId }, select: { assetCode: true } });
-                return db.asset.create({
-                    data: { ...toData(dto), ...place, assetCode: nextCode("AST-", 5, used.map((a) => a.assetCode)) },
+                return inTransaction(db, async (tx) => {
+                    const asset = await tx.asset.create({
+                        data: { ...toData(dto), ...place, assetCode: nextCode("AST-", 5, used.map((a) => a.assetCode)) },
+                    });
+                    await this.audit.log(tx, {
+                        companyId: place.companyId,
+                        action: "CREATE",
+                        entityType: AUDIT_ENTITY.asset,
+                        entityId: asset.id,
+                        entityCode: asset.assetCode,
+                        summary: `Added asset ${asset.name} (${asset.assetCode})`,
+                    });
+                    return asset;
                 });
             },
             undefined,
@@ -104,16 +122,39 @@ export class AssetsService {
 
         const { companyId: _companyId, ...place } = await this.units.assertPlace(companyCode, dto);
         await this.assertCategory(companyCode, dto.categoryId);
-        return this.prisma.asset.update({ where: { id }, data: { ...toData(dto), ...place } });
+
+        // What changed (category by name, place as "PRL / 03 / U-0301")
+        const data = { ...toData(dto), ...place };
+        const changes = diffChanges(current, data);
+        await withPlaceLabel(this.prisma, changes, current, place);
+        await withNameLabel(changes, "categoryId", "category", async (cid) => (await this.prisma.category.findUnique({ where: { id: cid }, select: { name: true } }))?.name);
+
+        return this.prisma.$transaction(async (tx) => {
+            const asset = await tx.asset.update({ where: { id }, data });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, {
+                    action: changes.status && Object.keys(changes).length === 1 ? "STATUS_CHANGE" : "UPDATE",
+                    entityType: AUDIT_ENTITY.asset,
+                    entityId: id,
+                    entityCode: current.assetCode,
+                    summary: changes.status && Object.keys(changes).length === 1 ? `Changed status of ${asset.name} to ${dto.status}` : `Edited asset ${asset.name}`,
+                    changes,
+                });
+            }
+            return asset;
+        });
     }
 
     // Deletes an asset
     async remove(companyCode: string, id: string) {
-        await this.findInCompany(companyCode, id);
+        const asset = await this.findInCompany(companyCode, id);
         const orders = await this.prisma.workOrder.count({ where: onAsset(id) });
         if (orders > 0) throw new ConflictException(`This asset has ${orders} work order(s) — set it to Disposed instead of deleting`);
         await this.assertNoPlans(id, {}, "is in", "remove it from them before deleting it");
-        await this.prisma.asset.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.asset.delete({ where: { id } });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.asset, entityId: id, entityCode: asset.assetCode, summary: `Deleted asset ${asset.name}` });
+        });
         return { ok: true };
     }
 
@@ -140,10 +181,7 @@ export class AssetsService {
 
     // Asset of this company by id (from the URL) → 404
     private async findInCompany(companyCode: string, id: string) {
-        const asset = await this.prisma.asset.findFirst({
-            where: { id, company: { code: companyCode } },
-            select: { id: true, status: true, buildingId: true },
-        });
+        const asset = await this.prisma.asset.findFirst({ where: { id, company: { code: companyCode } } });
         if (!asset) throw new NotFoundException("Asset not found");
         return asset;
     }

@@ -18,11 +18,13 @@ import { MaintenanceModule } from "./maintenance/maintenance.module.js";
 import { ImportModule } from "./import/import.module.js";
 import { PlatformModule } from "./platform/platform.module.js";
 import { SubscriptionsModule } from "./subscriptions/subscriptions.module.js";
+import { AuditModule } from "./audit/audit.module.js";
 @Module({
   // Database client available everywhere.
-  // Core: Locations, Roles, Admins, Residents, Staff, Settings, Subscriptions, Import · Super Admin portal: Platform
+  // Core: Audit (global: AuditService + request context), Locations, Roles, Admins, Residents, Staff, Settings,
+  // Subscriptions, Import · Super Admin portal: Platform
   // · Modules: Maintenance
-  imports: [PrismaModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, PlatformModule, MaintenanceModule],
+  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, PlatformModule, MaintenanceModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })

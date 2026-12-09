@@ -15,12 +15,18 @@
  *          - a part with stock movements can't be deleted (409 → deactivate)
  *          create takes an optional `db` (a caller's transaction, used by bulk import); openingStock() = the
  *          import's "Opening stock" receipt (a RECEIVE movement through StockService, like a normal receipt).
+ *          Create / edit / status / delete write an audit row (AuditService); stock movements are audited once,
+ *          in StockService.move().
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
+import { withNameLabel } from "../../audit/audit-labels.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { DataScopeService } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
-import { isTransaction, type Db } from "../../common/db.js";
+import { inTransaction, isTransaction, type Db } from "../../common/db.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { workOrderScopeFilter } from "../work-orders/work-orders.service.js";
 import type { AdjustDto, PartDto, PartFilterDto, ReceiveDto, TransferDto } from "./part.schema.js";
@@ -45,6 +51,7 @@ export class PartsService {
         private readonly prisma: PrismaService,
         private readonly scopes: DataScopeService, // core: actor name + work-order scope
         private readonly stock: StockService, // same module: the only way stock changes
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // ---------- Read ----------
@@ -164,14 +171,18 @@ export class PartsService {
         const companyId = await this.assertRelations(companyCode, dto, undefined, db);
         return withCodeRetry(async () => {
             const used = await db.part.findMany({ where: { companyId }, select: { partCode: true } });
-            return db.part.create({
-                data: {
-                    ...toData(dto),
-                    companyId,
-                    partCode: nextCode("PRT-", 5, used.map((p) => p.partCode)),
-                    compatibleAssets: { connect: dto.compatibleAssetIds.map((id) => ({ id })) },
-                },
-                select: { id: true, partCode: true },
+            return inTransaction(db, async (tx) => {
+                const part = await tx.part.create({
+                    data: {
+                        ...toData(dto),
+                        companyId,
+                        partCode: nextCode("PRT-", 5, used.map((p) => p.partCode)),
+                        compatibleAssets: { connect: dto.compatibleAssetIds.map((id) => ({ id })) },
+                    },
+                    select: { id: true, partCode: true },
+                });
+                await this.audit.log(tx, { companyId, action: "CREATE", entityType: AUDIT_ENTITY.part, entityId: part.id, entityCode: part.partCode, summary: `Added part ${dto.name} (${part.partCode})` });
+                return part;
             });
         }, undefined, !isTransaction(db));
     }
@@ -184,17 +195,42 @@ export class PartsService {
             const moves = await this.prisma.partMovement.count({ where: { partId: id } });
             if (moves > 0) throw new BadRequestException("The unit can't change once the part has stock movements");
         }
-        await this.prisma.part.update({
-            where: { id },
-            data: { ...toData(dto), compatibleAssets: { set: dto.compatibleAssetIds.map((a) => ({ id: a })) } },
+        // What changed (category / default vendor by name; compatible assets by count)
+        const before = await this.prisma.part.findUniqueOrThrow({ where: { id }, include: { compatibleAssets: { select: { id: true } } } });
+        const changes = diffChanges(before, toData(dto));
+        await withNameLabel(changes, "categoryId", "category", async (cid) => (await this.prisma.category.findUnique({ where: { id: cid }, select: { name: true } }))?.name);
+        await withNameLabel(changes, "defaultVendorId", "defaultVendor", async (vid) => (await this.prisma.vendor.findUnique({ where: { id: vid }, select: { name: true } }))?.name);
+        const oldAssets = before.compatibleAssets.map((a) => a.id).sort().join();
+        if (oldAssets !== [...new Set(dto.compatibleAssetIds)].sort().join()) {
+            changes.compatibleAssets = { from: `${before.compatibleAssets.length} asset(s)`, to: `${new Set(dto.compatibleAssetIds).size} asset(s)` };
+        }
+
+        await this.prisma.$transaction(async (tx) => {
+            await tx.part.update({
+                where: { id },
+                data: { ...toData(dto), compatibleAssets: { set: dto.compatibleAssetIds.map((a) => ({ id: a })) } },
+            });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.part, entityId: id, entityCode: part.partCode, summary: `Edited part ${dto.name}`, changes });
+            }
         });
         return { ok: true };
     }
 
     // Activate / deactivate (inactive = no receipts or issues; the stock stays)
     async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE") {
-        await this.findInCompany(companyCode, id);
-        await this.prisma.part.update({ where: { id }, data: { status } });
+        const part = await this.findInCompany(companyCode, id);
+        await this.prisma.$transaction(async (tx) => {
+            await tx.part.update({ where: { id }, data: { status } });
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.part,
+                entityId: id,
+                entityCode: part.partCode,
+                summary: `${status === "ACTIVE" ? "Activated" : "Deactivated"} part ${part.name}`,
+                changes: { status: { from: part.status, to: status } },
+            });
+        });
         return { ok: true };
     }
 
@@ -203,7 +239,10 @@ export class PartsService {
         const part = await this.findInCompany(companyCode, id);
         const moves = await this.prisma.partMovement.count({ where: { partId: id } });
         if (moves > 0) throw new ConflictException(`${part.partCode} has ${moves} stock movement(s) — deactivate it instead of deleting`);
-        await this.prisma.part.delete({ where: { id } }); // stock rows (all 0) go with it
+        await this.prisma.$transaction(async (tx) => {
+            await tx.part.delete({ where: { id } }); // stock rows (all 0) go with it
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.part, entityId: id, entityCode: part.partCode, summary: `Deleted part ${part.name}` });
+        });
         return { ok: true };
     }
 
@@ -295,7 +334,7 @@ export class PartsService {
     private async findInCompany(companyCode: string, id: string) {
         const part = await this.prisma.part.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true, partCode: true, unit: true, defaultVendorId: true },
+            select: { id: true, partCode: true, name: true, status: true, unit: true, defaultVendorId: true },
         });
         if (!part) throw new NotFoundException("Part not found");
         return part;

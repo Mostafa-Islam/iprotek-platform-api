@@ -3,15 +3,23 @@
  * Purpose: Admins (users) of the logged-in user's company:
  *          list, create (pending + activation link), edit, change status, resend link, delete.
  *          Never returns passwordHash.
+ *          Every change writes an audit row with the same transaction (AuditService) — never the activation
+ *          link or a password; ID numbers are masked by the audit redact list.
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { ACTIVATION_LINK_MS, hashToken, newToken } from "../auth/token.util.js";
+import { diffChanges } from "../audit/audit-redact.js";
+import { AuditService } from "../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../audit/audit.types.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import type { AdminDto } from "./admin.schema.js";
 
 @Injectable()
 export class AdminsService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly audit: AuditService, // core audit log
+    ) { }
 
     // ---------- Read ----------
 
@@ -47,23 +55,33 @@ export class AdminsService {
         const email = dto.email.toLowerCase();
 
         await this.assertEmailFree(email);
-        await this.assertCompanyRelations(companyCode, roleId, buildingIds);
+        const role = await this.assertCompanyRelations(companyCode, roleId, buildingIds);
 
         // One-time activation link
         const token = newToken();
 
-        const user = await this.prisma.user.create({
-            data: {
-                ...data,
-                email,
-                status: "PENDING", // becomes ACTIVE when they set a password
-                activationTokenHash: hashToken(token),
-                activationExpiresAt: new Date(Date.now() + ACTIVATION_LINK_MS),
-                company: { connect: { code: companyCode } },
-                role: { connect: { id: roleId } },
-                buildings: { connect: buildingIds.map((id) => ({ id })) },
-            },
-            select: { id: true },
+        const user = await this.prisma.$transaction(async (tx) => {
+            const created = await tx.user.create({
+                data: {
+                    ...data,
+                    email,
+                    status: "PENDING", // becomes ACTIVE when they set a password
+                    activationTokenHash: hashToken(token),
+                    activationExpiresAt: new Date(Date.now() + ACTIVATION_LINK_MS),
+                    company: { connect: { code: companyCode } },
+                    role: { connect: { id: roleId } },
+                    buildings: { connect: buildingIds.map((id) => ({ id })) },
+                },
+                select: { id: true },
+            });
+            await this.audit.log(tx, {
+                action: "CREATE",
+                entityType: AUDIT_ENTITY.admin,
+                entityId: created.id,
+                entityCode: email,
+                summary: `Added admin ${dto.name} (${role.name}) — activation link created`,
+            });
+            return created;
         });
 
         // The plain token is returned only this once (to build the link)
@@ -83,17 +101,29 @@ export class AdminsService {
         }
 
         await this.assertEmailFree(email, id);
-        await this.assertCompanyRelations(companyCode, roleId, buildingIds);
+        const role = await this.assertCompanyRelations(companyCode, roleId, buildingIds);
 
-        await this.prisma.user.update({
-            where: { id },
-            data: {
-                ...data,
-                email,
-                role: { connect: { id: roleId } },
-                // "set" replaces the whole building list with the new one
-                buildings: { set: buildingIds.map((buildingId) => ({ id: buildingId })) },
-            },
+        // What changed: profile fields, role (by name), buildings (by code)
+        const changes = diffChanges(admin, { ...data, email });
+        if (roleId !== admin.roleId) changes.role = { from: admin.role?.name ?? null, to: role.name };
+        const before = admin.buildings.map((b) => b.code).sort();
+        const after = role.buildingCodes.sort();
+        if (before.join() !== after.join()) changes.buildings = { from: before, to: after };
+
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({
+                where: { id },
+                data: {
+                    ...data,
+                    email,
+                    role: { connect: { id: roleId } },
+                    // "set" replaces the whole building list with the new one
+                    buildings: { set: buildingIds.map((buildingId) => ({ id: buildingId })) },
+                },
+            });
+            if (Object.keys(changes).length) {
+                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.admin, entityId: id, entityCode: email, summary: `Edited admin ${dto.name}`, changes });
+            }
         });
 
         return { ok: true };
@@ -112,7 +142,17 @@ export class AdminsService {
             throw new BadRequestException("This admin hasn't set a password yet — resend the activation link");
         }
 
-        await this.prisma.user.update({ where: { id }, data: { status } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({ where: { id }, data: { status } });
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.admin,
+                entityId: id,
+                entityCode: admin.email,
+                summary: `${status === "ACTIVE" ? "Activated" : "Deactivated"} admin ${admin.name}`,
+                changes: { status: { from: admin.status, to: status } },
+            });
+        });
         return { ok: true };
     }
 
@@ -122,12 +162,16 @@ export class AdminsService {
         if (admin.status !== "PENDING") throw new BadRequestException("Only pending admins need an activation link");
 
         const token = newToken();
-        await this.prisma.user.update({
-            where: { id },
-            data: {
-                activationTokenHash: hashToken(token),
-                activationExpiresAt: new Date(Date.now() + ACTIVATION_LINK_MS),
-            },
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({
+                where: { id },
+                data: {
+                    activationTokenHash: hashToken(token),
+                    activationExpiresAt: new Date(Date.now() + ACTIVATION_LINK_MS),
+                },
+            });
+            // The link itself is never logged
+            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.admin, entityId: id, entityCode: admin.email, summary: `New activation link for ${admin.name}` });
         });
 
         return { activationToken: token };
@@ -137,8 +181,11 @@ export class AdminsService {
     async remove(companyCode: string, currentUserId: string, id: string) {
         if (id === currentUserId) throw new BadRequestException("You can't delete your own account");
 
-        await this.findInCompany(companyCode, id);
-        await this.prisma.user.delete({ where: { id } });
+        const admin = await this.findInCompany(companyCode, id);
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.delete({ where: { id } });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.admin, entityId: id, entityCode: admin.email, summary: `Deleted admin ${admin.name}` });
+        });
         return { ok: true };
     }
 
@@ -148,7 +195,12 @@ export class AdminsService {
     private async findInCompany(companyCode: string, id: string) {
         const admin = await this.prisma.user.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true, roleId: true, status: true, passwordHash: true },
+            select: {
+                id: true, name: true, email: true, jobTitle: true, phone: true, idType: true, idNumber: true, tags: true,
+                roleId: true, status: true, passwordHash: true,
+                role: { select: { name: true } },
+                buildings: { select: { code: true } },
+            },
         });
         if (!admin) throw new NotFoundException("Admin not found");
         return admin;
@@ -160,17 +212,19 @@ export class AdminsService {
         if (other && other.id !== exceptId) throw new ConflictException(`Email "${email}" is already used`);
     }
 
-    // The role and every building must belong to this company
+    // The role and every building must belong to this company (returns the role name + building codes for the audit log)
     private async assertCompanyRelations(companyCode: string, roleId: string, buildingIds: string[]) {
         const role = await this.prisma.role.findFirst({
             where: { id: roleId, company: { code: companyCode } },
-            select: { id: true },
+            select: { id: true, name: true },
         });
         if (!role) throw new BadRequestException("Role not found");
 
-        const owned = await this.prisma.building.count({
+        const owned = await this.prisma.building.findMany({
             where: { id: { in: buildingIds }, company: { code: companyCode } },
+            select: { code: true },
         });
-        if (owned !== buildingIds.length) throw new BadRequestException("Unknown building selected");
+        if (owned.length !== buildingIds.length) throw new BadRequestException("Unknown building selected");
+        return { ...role, buildingCodes: owned.map((b) => b.code) };
     }
 }

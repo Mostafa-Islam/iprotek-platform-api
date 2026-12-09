@@ -6,10 +6,15 @@
  *          one-time link).
  *          Three kinds of user in /auth/me: company user, platform user (Super Admin portal) and a platform
  *          user inside a company (support visit).
+ *          Audit: a SUCCESSFUL login of a company user writes a LOGIN row (failed logins are never logged — the typed
+ *          email / password stay out of the log); setting the password through the activation link writes an UPDATE
+ *          row without any value. Platform logins have no company log (platform audit log: to-do).
  */
 import { ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import { compare, hash } from "bcryptjs";
+import { AuditService } from "../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../audit/audit.types.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { SettingsService } from "../settings/settings.service.js";
 import { SubscriptionsService } from "../subscriptions/subscriptions.service.js";
@@ -25,6 +30,7 @@ export class AuthService {
         private readonly jwt: JwtService,
         private readonly settings: SettingsService, // core: company time zone
         private readonly subscriptions: SubscriptionsService, // core: company modules
+        private readonly audit: AuditService, // core audit log (successful logins, activation)
     ) { }
 
     // ---------- Login ----------
@@ -49,9 +55,6 @@ export class AuthService {
         // Suspended company → refused with a clear message (only after the password matched)
         if (user.company?.status === "INACTIVE") throw new ForbiddenException(SUSPENDED_MESSAGE);
 
-        // Remember the last login time
-        await this.prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
-
         // What goes inside the token
         const payload: JwtPayload = {
             sub: user.id,
@@ -60,6 +63,16 @@ export class AuthService {
             companyCode: user.company?.code ?? null,
             kind: user.companyId ? "company" : "platform",
         };
+
+        // Remember the last login time; a company user's login goes into the company's audit log
+        // (no token on this request yet → the actor is given explicitly)
+        const actor = user.companyId ? await this.audit.loadActor(payload) : null;
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+            if (actor && user.companyId) {
+                await this.audit.log(tx, { companyId: user.companyId, actor, action: "LOGIN", entityType: AUDIT_ENTITY.user, entityId: user.id, entityCode: user.email, summary: `${user.name} logged in` });
+            }
+        });
 
         return {
             accessToken: await this.jwt.signAsync(payload),
@@ -154,14 +167,28 @@ export class AuthService {
     async activate(token: string, password: string) {
         const user = await this.findPendingByToken(token);
 
-        await this.prisma.user.update({
-            where: { id: user.id },
-            data: {
-                passwordHash: await hash(password, 10),
-                status: "ACTIVE",
-                activationTokenHash: null,
-                activationExpiresAt: null,
-            },
+        const passwordHash = await hash(password, 10);
+        const actor = user.companyId
+            ? await this.audit.loadActor({ sub: user.id, email: user.email, companyId: user.companyId, companyCode: null, kind: "company" })
+            : null;
+        await this.prisma.$transaction(async (tx) => {
+            await tx.user.update({
+                where: { id: user.id },
+                data: { passwordHash, status: "ACTIVE", activationTokenHash: null, activationExpiresAt: null },
+            });
+            // Only the fact is logged — never the password, its hash or the link
+            if (actor && user.companyId) {
+                await this.audit.log(tx, {
+                    companyId: user.companyId,
+                    actor,
+                    action: "STATUS_CHANGE",
+                    entityType: AUDIT_ENTITY.user,
+                    entityId: user.id,
+                    entityCode: user.email,
+                    summary: `${user.name} activated their account (password set)`,
+                    changes: { status: { from: "PENDING", to: "ACTIVE" } },
+                });
+            }
         });
 
         return { ok: true };
@@ -171,7 +198,7 @@ export class AuthService {
     private async findPendingByToken(token: string) {
         const user = await this.prisma.user.findUnique({
             where: { activationTokenHash: hashToken(token) },
-            select: { id: true, name: true, email: true, status: true, activationExpiresAt: true },
+            select: { id: true, companyId: true, name: true, email: true, status: true, activationExpiresAt: true },
         });
 
         const expired = !user?.activationExpiresAt || user.activationExpiresAt < new Date();

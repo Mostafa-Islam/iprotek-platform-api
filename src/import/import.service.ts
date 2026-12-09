@@ -12,9 +12,13 @@
  *          - Rows (personal data) are removed from the job once it is IMPORTED / FAILED / EXPIRED.
  *          - A module's entities (assets, vendors, parts → "maintenance") need the module in the company's
  *            subscription: hidden from the lists, 403 on the routes.
+ *          - Audit: a committed file writes one IMPORT row (file name, job id, codes) next to the CREATE rows of
+ *            the records; the preview's rows are rolled back with it, so a preview leaves no audit row.
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { Prisma, type ImportEntity, type ImportJob } from "../generated/prisma/client.js";
+import { AuditService } from "../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../audit/audit.types.js";
 import { actorCan, DataScopeService, type Actor } from "../auth/data-scope.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { moduleLabel } from "../subscriptions/module-list.js";
@@ -69,6 +73,7 @@ export class ImportService {
         private readonly registry: ImportRegistry,
         private readonly scopes: DataScopeService, // core: permissions + data scope + name
         private readonly subscriptions: SubscriptionsService, // core: the company's modules
+        private readonly audit: AuditService, // core audit log (one IMPORT row per committed file)
     ) { }
 
     // ---------- Read ----------
@@ -182,6 +187,16 @@ export class ImportService {
                 await tx.importJob.update({
                     where: { id },
                     data: { createdCount: codes.length, skippedCount: skip.size, createdCodes: codes, committedAt: new Date(), rows: Prisma.DbNull },
+                });
+                // One summary row (each record also got its own CREATE row from the service's create)
+                await this.audit.log(tx, {
+                    companyId,
+                    action: "IMPORT",
+                    entityType: AUDIT_ENTITY.import,
+                    entityId: id,
+                    entityCode: job.fileName,
+                    summary: `Imported ${codes.length} ${importer.label.toLowerCase()} row(s) from "${job.fileName}"${skip.size ? ` (${skip.size} row(s) with errors skipped)` : ""} — import job ${id}`,
+                    changes: { createdCodes: { from: null, to: codes.length > 50 ? [...codes.slice(0, 50), `… ${codes.length - 50} more`] : codes } },
                 });
             }, TX_OPTIONS);
         } catch (e) {

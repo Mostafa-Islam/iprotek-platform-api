@@ -10,11 +10,15 @@
  *          - a vendor used by parts, stock receipts or work orders can't be deleted (409 → deactivate)
  *          Vendors belong to the whole company (no data scope), like categories.
  *          create takes an optional `db` (a caller's transaction, used by bulk import).
+ *          Every change writes an audit row with the same transaction (AuditService).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
-import { isTransaction, type Db } from "../../common/db.js";
+import { inTransaction, isTransaction, type Db } from "../../common/db.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { VendorDto, VendorFilterDto } from "./vendor.schema.js";
@@ -27,7 +31,10 @@ const LIST_INCLUDE = {
 
 @Injectable()
 export class VendorsService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly audit: AuditService, // core audit log
+    ) { }
 
     // Vendors of the company with optional filters
     async findAll(companyCode: string, filter: VendorFilterDto) {
@@ -77,25 +84,42 @@ export class VendorsService {
         await this.assertFree(companyId, dto, undefined, db);
         return withCodeRetry(async () => {
             const used = await db.vendor.findMany({ where: { companyId }, select: { vendorCode: true } });
-            return db.vendor.create({
-                data: {
-                    ...toData(dto),
-                    companyId,
-                    vendorCode: nextCode("VEN-", 4, used.map((v) => v.vendorCode)),
-                    services: { connect: dto.serviceIds.map((id) => ({ id })) },
-                },
-                select: { id: true, vendorCode: true, name: true },
+            return inTransaction(db, async (tx) => {
+                const vendor = await tx.vendor.create({
+                    data: {
+                        ...toData(dto),
+                        companyId,
+                        vendorCode: nextCode("VEN-", 4, used.map((v) => v.vendorCode)),
+                        services: { connect: dto.serviceIds.map((id) => ({ id })) },
+                    },
+                    select: { id: true, vendorCode: true, name: true },
+                });
+                await this.audit.log(tx, { companyId, action: "CREATE", entityType: AUDIT_ENTITY.vendor, entityId: vendor.id, entityCode: vendor.vendorCode, summary: `Added vendor ${vendor.name}` });
+                return vendor;
             });
         }, undefined, !isTransaction(db));
     }
 
     // Edits a vendor (the code never changes); "set" replaces the services
     async update(companyCode: string, id: string, dto: VendorDto) {
-        await this.findInCompany(companyCode, id);
+        const vendor = await this.findInCompany(companyCode, id);
         const companyId = await this.assertServices(companyCode, dto.serviceIds);
         await this.assertFree(companyId, dto, id);
+
+        // What changed (services by name)
+        const changes = diffChanges(vendor, toData(dto));
+        const oldServices = vendor.services.map((s) => s.name).sort();
+        const newServices = (await this.prisma.category.findMany({ where: { id: { in: dto.serviceIds } }, select: { name: true } })).map((s) => s.name).sort();
+        if (oldServices.join() !== newServices.join()) changes.services = { from: oldServices, to: newServices };
+
         await withUniqueCheck(
-            () => this.prisma.vendor.update({ where: { id }, data: { ...toData(dto), services: { set: dto.serviceIds.map((s) => ({ id: s })) } } }),
+            () =>
+                this.prisma.$transaction(async (tx) => {
+                    await tx.vendor.update({ where: { id }, data: { ...toData(dto), services: { set: dto.serviceIds.map((s) => ({ id: s })) } } });
+                    if (Object.keys(changes).length) {
+                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.vendor, entityId: id, entityCode: vendor.vendorCode, summary: `Edited vendor ${dto.name}`, changes });
+                    }
+                }),
             "Another vendor already uses this name or email",
         );
         return { ok: true };
@@ -103,8 +127,18 @@ export class VendorsService {
 
     // Activate / deactivate (inactive vendors stay on old work orders and receipts)
     async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE") {
-        await this.findInCompany(companyCode, id);
-        await this.prisma.vendor.update({ where: { id }, data: { status } });
+        const vendor = await this.findInCompany(companyCode, id);
+        await this.prisma.$transaction(async (tx) => {
+            await tx.vendor.update({ where: { id }, data: { status } });
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.vendor,
+                entityId: id,
+                entityCode: vendor.vendorCode,
+                summary: `${status === "ACTIVE" ? "Activated" : "Deactivated"} vendor ${vendor.name}`,
+                changes: { status: { from: vendor.status, to: status } },
+            });
+        });
         return { ok: true };
     }
 
@@ -118,7 +152,10 @@ export class VendorsService {
         ]);
         const used = [parts && `${parts} part(s)`, receipts && `${receipts} stock receipt(s)`, workOrders && `${workOrders} work order(s)`].filter(Boolean);
         if (used.length) throw new ConflictException(`${vendor.name} is used by ${used.join(", ")} — deactivate instead of deleting`);
-        await this.prisma.vendor.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.vendor.delete({ where: { id } });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.vendor, entityId: id, entityCode: vendor.vendorCode, summary: `Deleted vendor ${vendor.name}` });
+        });
         return { ok: true };
     }
 
@@ -126,7 +163,7 @@ export class VendorsService {
 
     // Vendor of this company by id (from the URL) → 404
     private async findInCompany(companyCode: string, id: string) {
-        const vendor = await this.prisma.vendor.findFirst({ where: { id, company: { code: companyCode } }, select: { id: true, name: true } });
+        const vendor = await this.prisma.vendor.findFirst({ where: { id, company: { code: companyCode } }, include: { services: { select: { name: true } } } });
         if (!vendor) throw new NotFoundException("Vendor not found");
         return vendor;
     }

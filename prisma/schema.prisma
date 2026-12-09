@@ -106,6 +106,9 @@ model Company {
   // Core: bulk import jobs (Settings → Import)
   importJobs ImportJob[]
 
+  // Core: audit log (who did what, Step 27)
+  auditLogs AuditLog[]
+
   // Maintenance module
   categories     Category[]
   assets         Asset[]
@@ -1029,6 +1032,7 @@ model SupportSession {
   company      Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
   platformUser User?           @relation(fields: [platformUserId], references: [id], onDelete: SetNull)
   actions      SupportAction[]
+  auditLogs    AuditLog[] // changes made during this visit
 
   @@index([companyId, startedAt])
   @@index([platformUserId])
@@ -1046,4 +1050,57 @@ model SupportAction {
   session SupportSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
   @@index([sessionId, at])
+}
+
+// Who made an audited change (the company sees "iProtek Support" for SUPPORT)
+enum AuditActorType {
+  ADMIN // company login without a staff / resident record
+  STAFF // login linked to a staff record
+  RESIDENT // login linked to a resident record
+  PLATFORM // iProtek staff in the Super Admin portal (suspend, modules…)
+  SUPPORT // iProtek staff inside the company ("Enter company")
+  SYSTEM // automation: PPM scheduler, automatic stock returns
+}
+
+// What kind of change it was
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  STATUS_CHANGE
+  ASSIGN
+  CONVERT
+  REJECT
+  STOCK_MOVEMENT
+  IMPORT
+  EXPORT
+  LOGIN
+  PORTAL_ACCESS
+  SUPPORT_VISIT
+}
+
+// Core audit log: one row per change (never reads). Written by AuditService.log() inside the same
+// transaction as the change, so a rolled-back change leaves no row. Secrets and ID numbers are never stored.
+model AuditLog {
+  id               String         @id @default(uuid())
+  companyId        String
+  actorType        AuditActorType
+  actorId          String? // user id (no relation: the row survives a user delete)
+  actorName        String // copy of the name at that time
+  action           AuditAction
+  entityType       String // "building", "work-order"… (a string: modules add types without a core change)
+  entityId         String?
+  entityCode       String? // readable code, e.g. WO-000123
+  summary          String
+  changes          Json? // { field: { from, to } } — changed fields only, redacted
+  supportSessionId String?
+  ip               String? // informational only
+  createdAt        DateTime       @default(now())
+
+  company        Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  supportSession SupportSession? @relation(fields: [supportSessionId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, createdAt])
+  @@index([companyId, entityType, entityId])
+  @@index([companyId, actorId])
 }

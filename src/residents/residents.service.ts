@@ -10,9 +10,13 @@
  *          Portal access (login, Requester role) via PortalAccessService — same rules as staff;
  *          deactivating or deleting a resident locks their login.
  *          create takes an optional `db` (a caller's transaction, used by bulk import); it never touches logins.
+ *          Every change writes an audit row in the same transaction (AuditService; ID numbers masked).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, RecordStatus, ResidentType } from "../generated/prisma/client.js";
+import { diffChanges } from "../audit/audit-redact.js";
+import { AuditService } from "../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../audit/audit.types.js";
 import { inTransaction, type Db } from "../common/db.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
 import { UnitsService } from "../locations/units/units.service.js";
@@ -54,6 +58,7 @@ export class ResidentsService {
         private readonly prisma: PrismaService,
         private readonly units: UnitsService,
         private readonly portal: PortalAccessService, // core: login rules shared with staff
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // Residents of the company, optionally of one building or one unit
@@ -91,6 +96,14 @@ export class ResidentsService {
                         data: { ...toData(dto), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id },
                     });
                     await this.units.refreshOccupancy(tx, [unit.id]);
+                    await this.audit.log(tx, {
+                        companyId: unit.companyId,
+                        action: "CREATE",
+                        entityType: AUDIT_ENTITY.resident,
+                        entityId: resident.id,
+                        entityCode: resident.name,
+                        summary: `Added ${LABEL[dto.type]} ${resident.name} to unit ${unit.number}`,
+                    });
                     return resident;
                 }),
             "This email is already used by another resident",
@@ -113,6 +126,11 @@ export class ResidentsService {
             await this.assertRules(unit, dto.type, id);
         }
 
+        // What changed (the unit by number; ID numbers are masked by the audit redact list)
+        const before = await this.prisma.resident.findUnique({ where: { id } });
+        const changes = diffChanges(before, toData(dto));
+        if (unit.id !== current.unitId) changes.unit = { from: current.unitNumber, to: unit.number };
+
         return withUniqueCheck(
             () =>
                 this.prisma.$transaction(async (tx) => {
@@ -121,6 +139,9 @@ export class ResidentsService {
                         data: { ...toData(dto), buildingId: unit.buildingId, unitId: unit.id },
                     });
                     await this.units.refreshOccupancy(tx, [current.unitId, unit.id]);
+                    if (Object.keys(changes).length) {
+                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.resident, entityId: id, entityCode: resident.name, summary: `Edited resident ${resident.name}`, changes });
+                    }
                     return resident;
                 }),
             "This email is already used by another resident",
@@ -142,6 +163,14 @@ export class ResidentsService {
             const resident = await tx.resident.update({ where: { id }, data: { status } });
             if (status === "INACTIVE" && resident.userId) await this.portal.lock(tx, resident.userId); // moved out → no login
             await this.units.refreshOccupancy(tx, [current.unitId]);
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.resident,
+                entityId: id,
+                entityCode: current.name,
+                summary: `${status === "ACTIVE" ? "Activated" : "Deactivated (moved out)"} resident ${current.name}${status === "INACTIVE" && resident.userId ? " — portal login locked" : ""}`,
+                changes: { status: { from: current.status, to: status } },
+            });
             return resident;
         });
     }
@@ -161,6 +190,13 @@ export class ResidentsService {
             const { userId } = await tx.resident.delete({ where: { id } });
             if (userId) await this.portal.lock(tx, userId); // the login stays, inactive
             await this.units.refreshOccupancy(tx, [current.unitId]);
+            await this.audit.log(tx, {
+                action: "DELETE",
+                entityType: AUDIT_ENTITY.resident,
+                entityId: id,
+                entityCode: current.name,
+                summary: `Deleted ${LABEL[current.type]} ${current.name} (unit ${current.unitNumber})`,
+            });
         });
         return { ok: true };
     }
@@ -184,18 +220,20 @@ export class ResidentsService {
             { ...resident, label: "resident", buildingIds: [resident.buildingId] },
             roleId,
             (tx, userId) => tx.resident.update({ where: { id }, data: { userId } }),
+            { entityType: AUDIT_ENTITY.resident, entityId: id, entityCode: resident.name, name: resident.name },
         );
     }
 
     // New activation link for a login that was never activated
     async resendPortalLink(companyCode: string, id: string) {
         const resident = await this.findLogin(companyCode, id);
-        return this.portal.resendLink(resident.userId);
+        return this.portal.resendLink(resident.userId, { entityType: AUDIT_ENTITY.resident, entityId: id, entityCode: resident.name, name: resident.name });
     }
 
     // The login becomes INACTIVE and stays linked (its name stays on requests and work orders)
     async removePortalAccess(companyCode: string, currentUserId: string, id: string) {
-        return this.portal.remove(await this.findLogin(companyCode, id), currentUserId);
+        const resident = await this.findLogin(companyCode, id);
+        return this.portal.remove(resident, currentUserId, { entityType: AUDIT_ENTITY.resident, entityId: id, entityCode: resident.name, name: resident.name });
     }
 
     // ---------- Private helpers ----------

@@ -25,9 +25,16 @@
  *            CANCELLED returns everything still issued automatically (same transaction, timeline note);
  *            a work order with parts history can't be deleted (409 → keep it cancelled)
  *          - parts cost = Σ (issued − returned) × cost at issue; total cost = labor cost + parts cost
+ *          - audit log (core AuditService, same transaction): create (PPM ones as System), edit (changed fields),
+ *            assignees (ASSIGN), status changes, delete. Part issues / returns are audited once, by StockService.
+ *            Comments and checklist ticks stay in the timeline only.
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, WorkOrderActivityType } from "../../generated/prisma/client.js";
+import { withNameLabel, withPlaceLabel } from "../../audit/audit-labels.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY, SYSTEM_ACTOR } from "../../audit/audit.types.js";
 import { actorCan, allowsBuilding, DataScopeService, scopeWhere, type Actor, type DataScope } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { UnitsService } from "../../locations/units/units.service.js";
@@ -162,6 +169,7 @@ export class WorkOrdersService {
         private readonly scopes: DataScopeService, // core: data scope
         private readonly assets: AssetsService, // same module: Under Maintenance automation
         private readonly stock: StockService, // same module: parts issued / returned
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // ---------- Read ----------
@@ -345,6 +353,14 @@ export class WorkOrdersService {
                 });
                 await this.log(tx, created.id, actor, "CREATED", `Created ${created.woNumber}`);
                 if (staff.length) await this.log(tx, created.id, actor, "ASSIGNED", `Assigned to ${staff.map((s) => s.name).join(", ")}`);
+                await this.audit.log(tx, {
+                    companyId: place.companyId,
+                    action: "CREATE",
+                    entityType: AUDIT_ENTITY.workOrder,
+                    entityId: created.id,
+                    entityCode: created.woNumber,
+                    summary: `Created work order ${created.woNumber}: ${dto.title}${staff.length ? ` — assigned to ${staff.map((s) => s.name).join(", ")}` : ""}`,
+                });
                 if (afterCreate) await afterCreate(tx, created, (message) => this.log(tx, created.id, actor, "UPDATED", message));
                 // TODO (notifications): tell the assignees
                 return created;
@@ -371,6 +387,15 @@ export class WorkOrdersService {
         const added = staff.filter((s) => !before.has(s.id)).map((s) => s.name);
         const removed = current.assignees.filter((a) => !after.has(a.id)).map((a) => a.name);
 
+        // Audit: changed fields with readable values (place, category, asset, vendor, requester)
+        const nextPlace = { buildingId: place.buildingId, levelId: place.levelId, unitId: place.unitId };
+        const auditChanges = diffChanges(current, { ...fields, title: dto.title, ...nextPlace });
+        await withPlaceLabel(this.prisma, auditChanges, current, nextPlace);
+        await withNameLabel(auditChanges, "categoryId", "category", async (cid) => (await this.prisma.category.findUnique({ where: { id: cid }, select: { name: true } }))?.name);
+        await withNameLabel(auditChanges, "assetId", "asset", async (aid) => (await this.prisma.asset.findUnique({ where: { id: aid }, select: { assetCode: true } }))?.assetCode);
+        await withNameLabel(auditChanges, "vendorId", "vendor", async (vid) => (await this.prisma.vendor.findUnique({ where: { id: vid }, select: { name: true } }))?.name);
+        await withNameLabel(auditChanges, "requesterResidentId", "requester", async (rid) => (await this.prisma.resident.findUnique({ where: { id: rid }, select: { name: true } }))?.name);
+
         await this.prisma.$transaction(async (tx) => {
             await tx.workOrder.update({
                 where: { id },
@@ -387,6 +412,17 @@ export class WorkOrdersService {
             if (added.length || removed.length) {
                 const parts = [added.length ? `Added ${added.join(", ")}` : "", removed.length ? `Removed ${removed.join(", ")}` : ""].filter(Boolean);
                 await this.log(tx, id, actor, "ASSIGNED", parts.join("; "));
+                await this.audit.log(tx, {
+                    action: "ASSIGN",
+                    entityType: AUDIT_ENTITY.workOrder,
+                    entityId: id,
+                    entityCode: current.woNumber,
+                    summary: `${current.woNumber}: ${parts.join("; ")}`,
+                    changes: { assignees: { from: current.assignees.map((a) => a.name).sort(), to: staff.map((s) => s.name).sort() } },
+                });
+            }
+            if (Object.keys(auditChanges).length) {
+                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Edited work order ${current.woNumber}`, changes: auditChanges });
             }
             // A different asset on a busy work order: free the old one, mark the new one
             await this.logAssetChanges(tx, id, await this.assets.refreshStatus(tx, [current.assetId, fields.assetId]));
@@ -439,6 +475,14 @@ export class WorkOrdersService {
         await this.prisma.$transaction(async (tx) => {
             await tx.workOrder.update({ where: { id }, data });
             await this.log(tx, id, actor, "STATUS_CHANGED", `${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? `: ${notes}` : ""}`);
+            await this.audit.log(tx, {
+                action: "STATUS_CHANGE",
+                entityType: AUDIT_ENTITY.workOrder,
+                entityId: id,
+                entityCode: current.woNumber,
+                summary: `${current.woNumber}: ${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? ` — ${notes}` : ""}`,
+                changes: { status: { from, to } },
+            });
             // Cancelled → every part still issued goes back to its store (RETURN movements, same transaction)
             if (to === "CANCELLED") await this.returnAllParts(tx, current, actor);
             // In progress → asset Under Maintenance; nothing busy left → asset Active again (PPM: every listed asset)
@@ -504,6 +548,16 @@ export class WorkOrdersService {
         if (input.assignees.length) await this.log(tx, created.id, null, "ASSIGNED", `Assigned to ${input.assignees.map((a) => a.name).join(", ")}`);
         if (input.previousOpen) await this.log(tx, created.id, null, "UPDATED", `Previous PPM work order ${input.previousOpen} is still open`);
         for (const note of input.notes) await this.log(tx, created.id, null, "UPDATED", note);
+        // No request here (scheduler) → the System actor is passed explicitly
+        await this.audit.log(tx, {
+            companyId: input.companyId,
+            actor: SYSTEM_ACTOR,
+            action: "CREATE",
+            entityType: AUDIT_ENTITY.workOrder,
+            entityId: created.id,
+            entityCode: created.woNumber,
+            summary: `Created work order ${created.woNumber} from PPM plan ${input.planNumber} (due ${input.dueDate.toISOString().slice(0, 10)})`,
+        });
         return created;
     }
 
@@ -546,6 +600,7 @@ export class WorkOrdersService {
                 unitCost: Number(part.unitCost),
                 workOrderId: id,
                 workOrderPartId: line.id,
+                workOrderCode: current.woNumber,
                 actor: stockActor(actor),
             });
             await this.log(tx, id, actor, "UPDATED", `Issued ${formatQuantity(dto.quantity, part.unit)} ${part.partCode} ${part.name} from ${moved.storeName}`);
@@ -585,6 +640,7 @@ export class WorkOrdersService {
                 unitCost: Number(line.unitCost),
                 workOrderId: id,
                 workOrderPartId: line.id,
+                workOrderCode: current.woNumber,
                 actor: stockActor(actor),
             });
             await this.log(tx, id, actor, "UPDATED", `Returned ${formatQuantity(dto.quantity, line.part.unit)} ${line.part.partCode} ${line.part.name} to ${moved.storeName}`);
@@ -605,7 +661,10 @@ export class WorkOrdersService {
         // Its parts history (stock movements, costs) must stay
         const partLines = await this.prisma.workOrderPart.count({ where: { workOrderId: id } });
         if (partLines > 0) throw new ConflictException(`${current.woNumber} has parts history — keep it cancelled instead of deleting`);
-        await this.prisma.workOrder.delete({ where: { id } }); // activity rows go with it (cascade)
+        await this.prisma.$transaction(async (tx) => {
+            await tx.workOrder.delete({ where: { id } }); // activity rows go with it (cascade)
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Deleted work order ${current.woNumber}: ${current.title}` });
+        });
         return { ok: true };
     }
 
@@ -646,6 +705,7 @@ export class WorkOrdersService {
                 unitCost: Number(line.unitCost),
                 workOrderId: current.id,
                 workOrderPartId: line.id,
+                workOrderCode: current.woNumber,
                 note: `${current.woNumber} cancelled`,
                 actor: stockActor(actor),
             });

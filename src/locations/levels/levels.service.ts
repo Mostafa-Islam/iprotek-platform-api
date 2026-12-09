@@ -3,10 +3,13 @@
  * Purpose: Reads, creates, renames and deletes levels (floors), always filtered by company.
  *          Unit rules (building check, unique numbers, units with residents) come from UnitsService.
  *          create takes an optional `db` (a caller's transaction, used by bulk import).
+ *          Create / rename / delete write an audit row with the same transaction (AuditService).
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { inTransaction, type Db } from "../../common/db.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { UnitsService } from "../units/units.service.js";
 import type { CreateLevelDto, UpdateLevelDto } from "./level.schema.js";
@@ -16,6 +19,7 @@ export class LevelsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly units: UnitsService,
+        private readonly audit: AuditService, // core audit log
     ) { }
 
     // Levels with their building name and unit counts
@@ -78,6 +82,14 @@ export class LevelsService {
                         });
                     }
 
+                    await this.audit.log(tx, {
+                        companyId: building.companyId,
+                        action: "CREATE",
+                        entityType: AUDIT_ENTITY.level,
+                        entityId: level.id,
+                        entityCode: `${building.code} / ${level.code}`,
+                        summary: `Added level ${level.name} to ${building.code} with ${units.length} unit(s)`,
+                    });
                     return level;
                 }),
             "This level or some unit numbers were just added by someone else — reload and try again",
@@ -86,8 +98,21 @@ export class LevelsService {
 
     // Renames a level (code and sortOrder can't change: unit numbers and the stack depend on them)
     async update(companyCode: string, id: string, dto: UpdateLevelDto) {
-        await this.findInCompany(companyCode, id);
-        return this.prisma.level.update({ where: { id }, data: { name: dto.name } });
+        const level = await this.findInCompany(companyCode, id);
+        return this.prisma.$transaction(async (tx) => {
+            const updated = await tx.level.update({ where: { id }, data: { name: dto.name } });
+            if (level.name !== dto.name) {
+                await this.audit.log(tx, {
+                    action: "UPDATE",
+                    entityType: AUDIT_ENTITY.level,
+                    entityId: id,
+                    entityCode: `${level.building.code} / ${level.code}`,
+                    summary: `Renamed level ${level.code} of ${level.building.code}`,
+                    changes: { name: { from: level.name, to: dto.name } },
+                });
+            }
+            return updated;
+        });
     }
 
     // Deletes a level and its units (cascade); not while it has residents, assets, work orders or PPM plans
@@ -98,7 +123,16 @@ export class LevelsService {
         await this.units.assertNoWorkOrders({ levelId: level.id });
         await this.units.assertNoPpmPlans({ levelId: level.id });
         await this.units.assertNoStores({ levelId: level.id });
-        await this.prisma.level.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.level.delete({ where: { id } });
+            await this.audit.log(tx, {
+                action: "DELETE",
+                entityType: AUDIT_ENTITY.level,
+                entityId: id,
+                entityCode: `${level.building.code} / ${level.code}`,
+                summary: `Deleted level ${level.name} of ${level.building.code} with its units`,
+            });
+        });
         return { ok: true };
     }
 
@@ -108,7 +142,7 @@ export class LevelsService {
     private async findInCompany(companyCode: string, id: string) {
         const level = await this.prisma.level.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true },
+            select: { id: true, code: true, name: true, building: { select: { code: true } } },
         });
         if (!level) throw new NotFoundException("Level not found");
         return level;

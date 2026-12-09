@@ -8,8 +8,13 @@
  *          - ADJUST only applies when the quantity is still the one that was read (409 otherwise)
  *          - an INACTIVE store can't receive, issue or get transfers (it can still be counted / emptied)
  *          - writes one PartMovement row with its own unit cost and the balance left in the store
+ *          - writes ONE audit row (STOCK_MOVEMENT on the part, store balances before → after, the work-order
+ *            code in the summary) — work orders don't log their part issues / returns a second time.
+ *            A "System" actor (userId null) is passed explicitly; otherwise the request's user.
  */
 import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY, SYSTEM_ACTOR } from "../../audit/audit.types.js";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { formatQuantity, round2, stockChanges, StockShortError, type PartUnit, type StockMove } from "./stock-math.js";
 
@@ -19,12 +24,13 @@ export type StockActor = { userId: string | null; name: string };
 // One movement to record
 export type StockMoveInput = {
     companyId: string;
-    part: { id: string; unit: PartUnit };
+    part: { id: string; unit: PartUnit; partCode?: string; name?: string };
     move: StockMove;
     unitCost?: number | null; // RECEIVE: the price paid; ISSUE / RETURN: the line's frozen cost
     vendorId?: string | null;
     workOrderId?: string | null;
     workOrderPartId?: string | null;
+    workOrderCode?: string | null; // WO-000123: shown in the audit summary
     reference?: string | null;
     note?: string | null;
     actor: StockActor;
@@ -39,8 +45,19 @@ const NEEDS_ACTIVE: Record<StockMove["type"], "from" | "to" | null> = {
     TRANSFER: "to",
 };
 
+// Audit summary verbs
+const VERB: Record<StockMove["type"], string> = {
+    RECEIVE: "Received",
+    ISSUE: "Issued",
+    RETURN: "Returned",
+    ADJUST: "Counted", // (summary written apart: "Stock count of … now 5 pcs")
+    TRANSFER: "Transferred",
+};
+
 @Injectable()
 export class StockService {
+    constructor(private readonly audit: AuditService) { } // core audit log
+
     // Applies one movement inside "tx" and records it. Returns the quantity left in move.storeId.
     async move(tx: Prisma.TransactionClient, input: StockMoveInput) {
         const { move, part } = input;
@@ -115,6 +132,33 @@ export class StockService {
                 actorName: input.actor.name,
             },
         });
+        // ---------- Audit (one row per movement) ----------
+        const balances: Record<string, { from: unknown; to: unknown }> = {};
+        for (const id of storeIds) {
+            const now = id === move.storeId ? balanceAfter : Number((await tx.partStock.findUnique({ where: { partId_storeId: { partId: part.id, storeId: id } }, select: { quantity: true } }))?.quantity ?? 0);
+            balances[`Stock in ${storeName(id)}`] = { from: levels[id] ?? 0, to: now };
+        }
+        const label = part.partCode ? `${part.partCode}${part.name ? ` ${part.name}` : ""}` : "part";
+        const amount = move.type === "ADJUST" ? "" : formatQuantity(move.quantity, part.unit);
+        const where =
+            move.type === "TRANSFER" ? `from ${storeName(move.storeId)} to ${storeName(move.toStoreId)}`
+            : move.type === "RECEIVE" || move.type === "RETURN" ? `into ${storeName(move.storeId)}`
+            : move.type === "ISSUE" ? `from ${storeName(move.storeId)}`
+            : `in ${storeName(move.storeId)}`;
+        await this.audit.log(tx, {
+            companyId: input.companyId,
+            action: "STOCK_MOVEMENT",
+            entityType: AUDIT_ENTITY.part,
+            entityId: part.id,
+            entityCode: part.partCode ?? null,
+            summary:
+                move.type === "ADJUST"
+                    ? `Stock count of ${label} ${where}: now ${formatQuantity(move.newQuantity, part.unit)}${input.note ? ` — ${input.note}` : ""}`
+                    : `${VERB[move.type]} ${amount} of ${label} ${where}${input.workOrderCode ? ` (${input.workOrderCode})` : ""}${input.reference ? ` — ${input.reference}` : ""}`,
+            changes: balances,
+            ...(input.actor.userId === null ? { actor: { ...SYSTEM_ACTOR, name: input.actor.name } } : {}),
+        });
+
         return { balanceAfter, storeName: storeName(move.storeId), toStoreName: move.type === "TRANSFER" ? storeName(move.toStoreId) : null };
     }
 

@@ -1,0 +1,54 @@
+/**
+ * File: src/audit/audit.types.ts
+ * Purpose: Shapes used by AuditService.log() and its callers (core and modules).
+ */
+import type { AuditAction, AuditActorType } from "../generated/prisma/client.js";
+import type { AuditChanges } from "./audit-redact.js";
+
+// Who made the change
+export type AuditActor = {
+    type: AuditActorType;
+    id: string | null; // user id (null = System)
+    name: string;
+    supportSessionId?: string | null; // SUPPORT: the visit
+};
+
+// Automation (PPM scheduler, automatic stock returns): always passed explicitly — there is no request
+export const SYSTEM_ACTOR: AuditActor = { type: "SYSTEM", id: null, name: "System" };
+
+// One audit row to write
+export type AuditEntry = {
+    action: AuditAction;
+    entityType: string; // see AUDIT_ENTITY below (front end: features/audit-log/labels.ts)
+    entityId?: string | null;
+    entityCode?: string | null; // readable code: WO-000123, AST-00001, the building code, the unit number…
+    summary: string; // one short sentence, e.g. "Changed status Open → In Progress"
+    changes?: AuditChanges | null; // redacted by AuditService
+    companyId?: string; // default: the token's company (platform routes must pass it)
+    actor?: AuditActor; // default: the logged-in user of this request
+};
+
+// Entity types written today (a module may add its own — they are plain strings, CLAUDE.md §3.1)
+export const AUDIT_ENTITY = {
+    building: "building",
+    level: "level",
+    unit: "unit",
+    resident: "resident",
+    staff: "staff",
+    admin: "admin",
+    role: "role",
+    setting: "setting",
+    company: "company",
+    supportVisit: "support-visit",
+    user: "user", // logins
+    import: "import",
+    category: "category",
+    asset: "asset",
+    workOrder: "work-order",
+    workRequest: "work-request",
+    ppmPlan: "ppm-plan",
+    vendor: "vendor",
+    store: "store",
+    part: "part",
+    auditLog: "audit-log", // exports of the log itself
+} as const;

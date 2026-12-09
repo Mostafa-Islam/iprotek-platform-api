@@ -7,10 +7,14 @@
  *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans and assertNoStores (Maintenance module tables, read only).
  *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
  *          used by bulk import — src/common/db.ts).
+ *          Create (one audit row per unit) / edit / delete write audit rows with the same transaction (AuditService).
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
-import type { Db } from "../../common/db.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
+import { inTransaction, type Db } from "../../common/db.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { CreateUnitsDto, UpdateUnitDto } from "./unit.schema.js";
@@ -20,7 +24,10 @@ const listNumbers = (numbers: string[], max: number) => numbers.slice(0, max).jo
 
 @Injectable()
 export class UnitsService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly audit: AuditService, // core audit log
+    ) { }
 
     // All units (optionally one building's)
     findAll(companyCode: string, buildingId?: string) {
@@ -51,15 +58,30 @@ export class UnitsService {
 
         await this.assertNumbersFree(building.id, dto.units.map((u) => u.number), undefined, db);
 
-        // Same company + building on every row
-        const result = await withUniqueCheck(
+        // Same company + building on every row; one audit row per unit (its history starts here)
+        const created = await withUniqueCheck(
             () =>
-                db.unit.createMany({
-                    data: dto.units.map((u) => ({ ...u, companyId: building.companyId, buildingId: building.id })),
+                inTransaction(db, async (tx) => {
+                    const rows = await tx.unit.createManyAndReturn({
+                        data: dto.units.map((u) => ({ ...u, companyId: building.companyId, buildingId: building.id })),
+                        select: { id: true, number: true },
+                    });
+                    await this.audit.logMany(
+                        tx,
+                        rows.map((u) => ({
+                            companyId: building.companyId,
+                            action: "CREATE" as const,
+                            entityType: AUDIT_ENTITY.unit,
+                            entityId: u.id,
+                            entityCode: u.number,
+                            summary: `Added unit ${u.number} to ${building.code}`,
+                        })),
+                    );
+                    return rows;
                 }),
             "Some unit numbers were just used by someone else — reload and try again",
         );
-        return { count: result.count };
+        return { count: created.length };
     }
 
     // Edits number, type, category and area (the unit stays on its level)
@@ -72,8 +94,16 @@ export class UnitsService {
         // Number must stay unique in the building (except this unit itself)
         await this.assertNumbersFree(unit.buildingId, [dto.number], id);
 
+        const changes = diffChanges(unit, dto);
         return withUniqueCheck(
-            () => this.prisma.unit.update({ where: { id }, data: dto }),
+            () =>
+                this.prisma.$transaction(async (tx) => {
+                    const updated = await tx.unit.update({ where: { id }, data: dto });
+                    if (Object.keys(changes).length) {
+                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: dto.number, summary: `Edited unit ${unit.number}`, changes });
+                    }
+                    return updated;
+                }),
             `Unit number "${dto.number}" is already used in this building`,
         );
     }
@@ -86,7 +116,10 @@ export class UnitsService {
         await this.assertNoWorkOrders({ unitId: unit.id });
         await this.assertNoPpmPlans({ unitId: unit.id });
         await this.assertNoStores({ unitId: unit.id });
-        await this.prisma.unit.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.unit.delete({ where: { id } });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}` });
+        });
         return { ok: true };
     }
 
@@ -96,7 +129,7 @@ export class UnitsService {
     async findBuilding(companyCode: string, buildingId: string, db: Db = this.prisma) {
         const building = await db.building.findFirst({
             where: { id: buildingId, company: { code: companyCode } },
-            select: { id: true, companyId: true },
+            select: { id: true, companyId: true, code: true },
         });
         if (!building) throw new BadRequestException("Building not found in your company");
         return building;
@@ -219,10 +252,7 @@ export class UnitsService {
 
     // Unit of this company by id (from the URL) → 404 if missing or another company's
     private async findInCompany(companyCode: string, id: string) {
-        const unit = await this.prisma.unit.findFirst({
-            where: { id, company: { code: companyCode } },
-            select: { id: true, buildingId: true },
-        });
+        const unit = await this.prisma.unit.findFirst({ where: { id, company: { code: companyCode } } });
         if (!unit) throw new NotFoundException("Unit not found");
         return unit;
     }

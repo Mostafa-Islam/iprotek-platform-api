@@ -8,6 +8,9 @@
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { CategoryType } from "../../generated/prisma/client.js";
+import { diffChanges } from "../../audit/audit-redact.js";
+import { AuditService } from "../../audit/audit.service.js";
+import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { withUniqueCheck } from "../../common/prisma-errors.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { CategoryDto, CategoryFilterDto, UpdateCategoryDto } from "./category.schema.js";
@@ -17,7 +20,10 @@ const TYPE_LABEL: Record<CategoryType, string> = { ASSET: "asset", PART: "part",
 
 @Injectable()
 export class CategoriesService {
-    constructor(private readonly prisma: PrismaService) { }
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly audit: AuditService, // core audit log
+    ) { }
 
     // Categories (optionally of one type), with how many records use each one
     async findAll(companyCode: string, filter: CategoryFilterDto) {
@@ -38,8 +44,18 @@ export class CategoriesService {
         await this.assertCodeFree(companyCode, dto.type, dto.code);
         return withUniqueCheck(
             () =>
-                this.prisma.category.create({
-                    data: { ...dto, description: dto.description || null, company: { connect: { code: companyCode } } },
+                this.prisma.$transaction(async (tx) => {
+                    const category = await tx.category.create({
+                        data: { ...dto, description: dto.description || null, company: { connect: { code: companyCode } } },
+                    });
+                    await this.audit.log(tx, {
+                        action: "CREATE",
+                        entityType: AUDIT_ENTITY.category,
+                        entityId: category.id,
+                        entityCode: category.code,
+                        summary: `Added ${TYPE_LABEL[dto.type]} category ${category.name}`,
+                    });
+                    return category;
                 }),
             `A ${TYPE_LABEL[dto.type]} category with this name or code already exists`,
         );
@@ -49,15 +65,24 @@ export class CategoriesService {
     async update(companyCode: string, id: string, dto: UpdateCategoryDto) {
         const category = await this.findInCompany(companyCode, id);
         await this.assertNameFree(companyCode, category.type, dto.name, id);
+        const data = { ...dto, description: dto.description || null };
+        const changes = diffChanges(category, data);
         return withUniqueCheck(
-            () => this.prisma.category.update({ where: { id }, data: { ...dto, description: dto.description || null } }),
+            () =>
+                this.prisma.$transaction(async (tx) => {
+                    const updated = await tx.category.update({ where: { id }, data });
+                    if (Object.keys(changes).length) {
+                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.category, entityId: id, entityCode: category.code, summary: `Edited ${TYPE_LABEL[category.type]} category ${category.name}`, changes });
+                    }
+                    return updated;
+                }),
             `A ${TYPE_LABEL[category.type]} category named "${dto.name}" already exists`,
         );
     }
 
     // Not while records use it (Asset → Category is NoAction)
     async remove(companyCode: string, id: string) {
-        await this.findInCompany(companyCode, id);
+        const category = await this.findInCompany(companyCode, id);
         const assets = await this.prisma.asset.count({ where: { categoryId: id } });
         if (assets > 0) {
             throw new ConflictException(`This category is used by ${assets} asset(s) — move them to another category first`);
@@ -80,7 +105,10 @@ export class CategoriesService {
         if (vendors > 0) {
             throw new ConflictException(`This category is a service of ${vendors} vendor(s) — remove it from them first`);
         }
-        await this.prisma.category.delete({ where: { id } });
+        await this.prisma.$transaction(async (tx) => {
+            await tx.category.delete({ where: { id } });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.category, entityId: id, entityCode: category.code, summary: `Deleted ${TYPE_LABEL[category.type]} category ${category.name}` });
+        });
         return { ok: true };
     }
 
@@ -88,7 +116,7 @@ export class CategoriesService {
 
     // Category of this company by id (from the URL) → 404
     private async findInCompany(companyCode: string, id: string) {
-        const category = await this.prisma.category.findFirst({ where: { id, company: { code: companyCode } }, select: { id: true, type: true } });
+        const category = await this.prisma.category.findFirst({ where: { id, company: { code: companyCode } } });
         if (!category) throw new NotFoundException("Category not found");
         return category;
     }
