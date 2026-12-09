@@ -29,6 +29,8 @@ import { PpmGeneratorService } from "./ppm/ppm-generator.service.js";
 import { PpmSchedulerService } from "./ppm/ppm-scheduler.service.js";
 import { PpmController } from "./ppm/ppm.controller.js";
 import { PpmService } from "./ppm/ppm.service.js";
+import { ReportsController } from "./reports/reports.controller.js";
+import { ReportsService } from "./reports/reports.service.js";
 import { StoresController } from "./stores/stores.controller.js";
 import { StoresService } from "./stores/stores.service.js";
 import { VendorsController } from "./vendors/vendors.controller.js";
@@ -42,7 +44,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
     // All core; ImportModule = bulk import (this module registers its importers there)
     // SubscriptionsModule = the PPM scheduler skips companies without this module
     imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule],
-    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController],
+    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController],
     providers: [
         CategoriesService,
         AssetsService,
@@ -55,6 +57,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
         StoresService,
         StockService,
         PartsService,
+        ReportsService, // reports (Step 27b)
         // Bulk import (Settings → Import): assets, vendors, parts
         AssetsImporter,
         VendorsImporter,

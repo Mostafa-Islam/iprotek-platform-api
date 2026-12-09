@@ -61,12 +61,14 @@ type Requester = {
     staff: { id: string; buildingIds: string[] } | null;
 };
 
-// Data scope → Prisma filter for work requests ("own" = sent by me)
-const scopeFilter = (scope: DataScope): Prisma.WorkRequestWhereInput =>
+// Data scope → Prisma filter for work requests ("own" = sent by me).
+// Exported for the reports (src/maintenance/reports/), which must use the same scope.
+export const workRequestScopeFilter = (scope: DataScope): Prisma.WorkRequestWhereInput =>
     scopeWhere<Prisma.WorkRequestWhereInput>(scope, {
         byBuildings: (ids) => ({ buildingId: { in: ids } }),
         byOwn: ({ userId }) => ({ requestedById: userId }),
     }) ?? {};
+const scopeFilter = workRequestScopeFilter;
 
 @Injectable()
 export class WorkRequestsService {

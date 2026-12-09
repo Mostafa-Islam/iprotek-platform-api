@@ -51,4 +51,5 @@ export const AUDIT_ENTITY = {
     store: "store",
     part: "part",
     auditLog: "audit-log", // exports of the log itself
+    report: "report", // report exports (entityCode = the report key)
 } as const;

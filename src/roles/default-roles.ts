@@ -3,7 +3,8 @@
  * Purpose: The 4 roles every company starts with, in ONE place:
  *          the seed uses it for IMS now; the Super Admin "create company" will reuse it later.
  *          - Full Access Administrator (locked, "*", scope all) — the only one that can edit settings
- *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance (incl. spare parts, vendors)
+ *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance (incl. spare parts, vendors),
+ *            reports (view + export)
  *          - Technician (scope own): work orders view / edit (incl. issuing parts to their work orders),
  *            assets / PPM / spare-parts view, send work requests
  *          - Auditor (scope all): every *.view and *.export
@@ -43,6 +44,8 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             ...viewsOf(modulePermissions("users")),
             "settings.view",
             ...modulePermissions("maintenance"), // includes categories.*
+            "reports.view",
+            "reports.export",
         ],
     },
     {
