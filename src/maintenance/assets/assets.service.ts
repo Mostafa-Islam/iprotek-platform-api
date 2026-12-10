@@ -15,6 +15,8 @@
  *            ACTIVE plan can't be set to Disposed (409) — pause or edit the plan first
  *          create takes an optional `db` (a caller's transaction, used by bulk import).
  *          Warranty (days left, state, alert) is computed here with the company's "today" — asset-rules.ts is the only copy.
+ *          Photos / documents: AssetFilesService (Step 29); list and detail return mainPhotoId (thumbnail);
+ *          delete removes the stored files after the transaction commits.
  *          Create / edit / delete write an audit row with the same transaction (AuditService). The automatic
  *          Under Maintenance switch is not audited (the work order's timeline records it).
  */
@@ -26,6 +28,7 @@ import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { inTransaction, isTransaction, type Db } from "../../common/db.js";
+import { StorageService } from "../../common/storage/storage.service.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { warrantyInfo } from "./asset-rules.js";
@@ -44,6 +47,7 @@ const LIST_INCLUDE = {
     building: { select: { name: true, code: true } },
     level: { select: { name: true } },
     unit: { select: { number: true } },
+    files: { where: { isMain: true }, select: { id: true }, take: 1 }, // main photo → thumbnail (Step 29)
 } satisfies Prisma.AssetInclude;
 
 @Injectable()
@@ -53,6 +57,7 @@ export class AssetsService {
         private readonly units: UnitsService, // core location rules
         private readonly audit: AuditService, // core audit log
         private readonly settings: SettingsService, // core: company "today" (warranty)
+        private readonly storage: StorageService, // core: files of a deleted asset
     ) { }
 
     // Assets of the company, with optional filters (?warranty= = the warranty alert, see asset-rules.ts)
@@ -156,10 +161,13 @@ export class AssetsService {
         const orders = await this.prisma.workOrder.count({ where: onAsset(id) });
         if (orders > 0) throw new ConflictException(`This asset has ${orders} work order(s) — set it to Disposed instead of deleting`);
         await this.assertNoPlans(id, {}, "is in", "remove it from them before deleting it");
+        // Its photos / documents: the rows go with the asset (cascade), the stored files after the commit
+        const files = await this.prisma.assetFile.findMany({ where: { assetId: id }, select: { storedName: true } });
         await this.prisma.$transaction(async (tx) => {
             await tx.asset.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.asset, entityId: id, entityCode: asset.assetCode, summary: `Deleted asset ${asset.name}` });
         });
+        await this.storage.removeQuietly(files.map((f) => f.storedName));
         return { ok: true };
     }
 
@@ -232,9 +240,10 @@ function toData(dto: AssetDto) {
 
 // Flat shape for the front end: names next to the asset fields
 // + warrantyDays / warrantyState / warrantyAlert from the company's "today"
-function flatten({ category, building, level, unit, ...a }: Prisma.AssetGetPayload<{ include: typeof LIST_INCLUDE }>, today: Date) {
+function flatten({ category, building, level, unit, files, ...a }: Prisma.AssetGetPayload<{ include: typeof LIST_INCLUDE }>, today: Date) {
     return {
         ...a,
+        mainPhotoId: files[0]?.id ?? null, // shown through /api/files/assets/<asset id>/<file id>
         ...warrantyInfo(a.warrantyExpiry, today, a.status),
         categoryName: category.name,
         categoryCode: category.code,

@@ -47,6 +47,14 @@ export const assetFilterSchema = z.object({
     warranty: z.enum(["soon", "expired"]).optional(), // warrantyAlert (asset-rules.ts): assets in use only
 });
 
+// ---------- Files (Step 29) ----------
+
+// Photos (JPG / PNG / WebP) 5 MB, documents (PDF) 10 MB, at most 20 files per asset — checked by the shared
+// core rules (common/storage/uploads.ts); the upload interceptor's limit is the biggest size
+export const MAX_ASSET_FILES = 20;
+export const MAX_ASSET_PHOTO_BYTES = 5 * 1024 * 1024;
+export const MAX_ASSET_DOCUMENT_BYTES = 10 * 1024 * 1024;
+
 // TypeScript types made from the schemas
 export type AssetDto = z.infer<typeof assetSchema>;
 export type AssetFilterDto = z.infer<typeof assetFilterSchema>;

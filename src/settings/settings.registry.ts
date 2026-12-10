@@ -70,6 +70,7 @@ const workOrdersSchema = z.object({
     includeLaborCosts: z.boolean(), // labor time × rate added to the work-order cost
     notifyRequesterOnComplete: z.boolean(),
     requireSignatureOnClose: z.boolean(),
+    requireAfterPhotoOnComplete: z.boolean(), // COMPLETED needs at least one AFTER photo (Step 29)
 });
 
 // Like TimeTec: every field optional except the description
@@ -95,6 +96,7 @@ const WORK_ORDER_DEFAULTS: z.infer<typeof workOrdersSchema> = {
     includeLaborCosts: false,
     notifyRequesterOnComplete: true,
     requireSignatureOnClose: false,
+    requireAfterPhotoOnComplete: false, // saved values without it get this default (deep merge)
 };
 
 // ---------- Registry ----------

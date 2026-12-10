@@ -38,6 +38,12 @@ export class StorageService {
         await rm(this.pathOf(storedName), { force: true });
     }
 
+    // Deletes several stored files and never throws — used AFTER a transaction committed (the rows are
+    // gone; a file that can't be removed now only wastes disk space until a clean-up job exists)
+    async removeQuietly(storedNames: string[]): Promise<void> {
+        await Promise.allSettled(storedNames.map((name) => this.remove(name)));
+    }
+
     // Stored name → absolute path, refusing anything outside the upload folder
     private pathOf(storedName: string): string {
         const path = resolve(this.root, storedName);

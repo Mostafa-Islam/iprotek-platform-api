@@ -29,7 +29,10 @@
  *            workOrderListWhere() — the dashboard counts with the same function, so its numbers equal the list
  *          - audit log (core AuditService, same transaction): create (PPM ones as System), edit (changed fields),
  *            assignees (ASSIGN), status changes, delete. Part issues / returns are audited once, by StockService.
- *            Comments and checklist ticks stay in the timeline only.
+ *            Comments and checklist ticks stay in the timeline only. Photos: WorkOrderPhotosService (Step 29).
+ *          - completing: notes, every checklist item ticked and — setting requireAfterPhotoOnComplete — at least
+ *            one AFTER photo (completionProblem in work-order-status.ts, 400)
+ *          - delete removes the stored photo files after the transaction commits
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, WorkOrderActivityType } from "../../generated/prisma/client.js";
@@ -41,6 +44,7 @@ import { actorCan, allowsBuilding, DataScopeService, scopeWhere, type Actor, typ
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { zonedMidnight } from "../../common/time-zone.js";
 import { UnitsService } from "../../locations/units/units.service.js";
+import { StorageService } from "../../common/storage/storage.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingValue } from "../../settings/settings.registry.js";
 import { SettingsService } from "../../settings/settings.service.js";
@@ -49,7 +53,7 @@ import type { IssuePartDto, ReturnPartDto } from "../parts/part.schema.js";
 import { formatQuantity, lineCost, quantityError, returnable, round2 } from "../parts/stock-math.js";
 import { StockService, type StockActor } from "../parts/stock.service.js";
 import type { CommentDto, StatusChangeDto, WorkOrderDto, WorkOrderFilterDto } from "./work-order.schema.js";
-import { canMove, FINAL_STATUSES, moveError, OPEN_STATUSES, STATUS_LABEL } from "./work-order-status.js";
+import { canMove, completionProblem, FINAL_STATUSES, moveError, OPEN_STATUSES, STATUS_LABEL } from "./work-order-status.js";
 
 type WorkOrderSettings = SettingValue<"work-orders">;
 
@@ -107,6 +111,9 @@ const PART_LINE_SELECT = {
     store: { select: { name: true } },
     part: { select: { id: true, partCode: true, name: true, unit: true } },
 } satisfies Prisma.WorkOrderPartSelect;
+
+// Photos on the detail page (the file itself comes from GET /work-orders/:id/photos/:photoId)
+const PHOTO_SELECT = { id: true, kind: true, fileName: true, mimeType: true, size: true, uploadedById: true, uploadedByName: true, createdAt: true } satisfies Prisma.WorkOrderPhotoSelect;
 
 // The work order as it is now (for the rules and the "what changed" message)
 const CURRENT_SELECT = {
@@ -199,6 +206,7 @@ export class WorkOrdersService {
         private readonly assets: AssetsService, // same module: Under Maintenance automation
         private readonly stock: StockService, // same module: parts issued / returned
         private readonly audit: AuditService, // core audit log
+        private readonly storage: StorageService, // core: photo files (removed after a delete)
     ) { }
 
     // ---------- Read ----------
@@ -233,6 +241,9 @@ export class WorkOrdersService {
                 activity: { orderBy: { createdAt: "asc" }, select: { id: true, type: true, message: true, actorName: true, createdAt: true } },
                 tasks: { orderBy: { sortOrder: "asc" }, select: { id: true, title: true, done: true, doneAt: true, doneByName: true } },
                 parts: { orderBy: { issuedAt: "asc" }, select: PART_LINE_SELECT },
+                photos: { orderBy: { createdAt: "asc" }, select: PHOTO_SELECT }, // before / after / other (Step 29)
+                // Converted from a request → its photos too (read-only, "From request")
+                request: { select: { id: true, requestNumber: true, photos: { orderBy: { createdAt: "asc" }, select: { id: true, fileName: true, mimeType: true, size: true, createdAt: true } } } },
             },
         });
         if (!row) throw new NotFoundException("Work order not found");
@@ -468,9 +479,13 @@ export class WorkOrdersService {
             if (from === "COMPLETED") data.completedAt = null; // reopened
         }
         if (to === "COMPLETED") {
-            if (!notes) throw new BadRequestException("Add completion notes to complete the work order");
-            const open = await this.prisma.workOrderTask.count({ where: { workOrderId: id, done: false } });
-            if (open > 0) throw new BadRequestException(`Tick all checklist items before completing (${open} left)`);
+            // Notes, every checklist item ticked, and (setting) an after photo — rules in work-order-status.ts
+            const [openTasks, afterPhotos] = await Promise.all([
+                this.prisma.workOrderTask.count({ where: { workOrderId: id, done: false } }),
+                this.prisma.workOrderPhoto.count({ where: { workOrderId: id, kind: "AFTER" } }),
+            ]);
+            const problem = completionProblem({ notes, openTasks, afterPhotos, requireAfterPhoto: settings.requireAfterPhotoOnComplete });
+            if (problem) throw new BadRequestException(problem);
             data.completionNotes = notes;
             data.completedAt = new Date();
             // Setting: labor time and cost are saved only when labor costs are on
@@ -678,10 +693,13 @@ export class WorkOrdersService {
         // Its parts history (stock movements, costs) must stay
         const partLines = await this.prisma.workOrderPart.count({ where: { workOrderId: id } });
         if (partLines > 0) throw new ConflictException(`${current.woNumber} has parts history — keep it cancelled instead of deleting`);
+        // Its photo files are removed after the commit (the rows go with the work order — cascade)
+        const photos = await this.prisma.workOrderPhoto.findMany({ where: { workOrderId: id }, select: { storedName: true } });
         await this.prisma.$transaction(async (tx) => {
             await tx.workOrder.delete({ where: { id } }); // activity rows go with it (cascade)
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Deleted work order ${current.woNumber}: ${current.title}` });
         });
+        await this.storage.removeQuietly(photos.map((p) => p.storedName));
         return { ok: true };
     }
 

@@ -3,11 +3,14 @@
 //          Every table has companyId so each company only sees its own data.
 
 // Generates the typed client into src/generated/prisma (ESM, .js imports for NestJS)
+// previewFeatures "partialIndexes": one main photo per asset (AssetFile @@unique … where isMain) is kept
+// in the schema, so later migrations don't drop it (a raw-SQL-only index would be seen as drift)
 generator client {
   provider            = "prisma-client"
   output              = "../src/generated/prisma"
   moduleFormat        = "esm"
   importFileExtension = "js"
+  previewFeatures     = ["partialIndexes"]
 }
 
 // PostgreSQL (the connection URL lives in prisma.config.ts)
@@ -110,17 +113,19 @@ model Company {
   auditLogs AuditLog[]
 
   // Maintenance module
-  categories     Category[]
-  assets         Asset[]
-  workOrders     WorkOrder[]
-  workRequests   WorkRequest[]
-  ppmPlans       PpmPlan[]
-  vendors        Vendor[]
-  stores         Store[]
-  parts          Part[]
-  partStock      PartStock[]
-  partMoves      PartMovement[]
-  workOrderParts WorkOrderPart[]
+  categories      Category[]
+  assets          Asset[]
+  workOrders      WorkOrder[]
+  workRequests    WorkRequest[]
+  ppmPlans        PpmPlan[]
+  vendors         Vendor[]
+  stores          Store[]
+  parts           Part[]
+  partStock       PartStock[]
+  partMoves       PartMovement[]
+  workOrderParts  WorkOrderPart[]
+  workOrderPhotos WorkOrderPhoto[]
+  assetFiles      AssetFile[]
 }
 
 // Building owned by one company
@@ -254,6 +259,8 @@ model User {
   importJobs           ImportJob[] // bulk imports this user uploaded
   supportSessions      SupportSession[] // companies this platform user entered
   modulesUpdated       CompanyModule[] // subscriptions this platform user changed last
+  workOrderPhotos      WorkOrderPhoto[] // work-order photos this user uploaded
+  assetFiles           AssetFile[] // asset photos / documents this user uploaded
 
   @@index([companyId])
 }
@@ -424,6 +431,7 @@ model Asset {
   ppmPlans        PpmPlan[]   @relation("PpmPlanAssets") // PPM plans covering this asset
   ppmWorkOrders   WorkOrder[] @relation("WorkOrderPpmAssets") // SINGLE-mode PPM work orders listing it
   compatibleParts Part[]      @relation("PartAssets") // spare parts that fit this asset
+  files           AssetFile[] // photos + PDF documents (Step 29)
 
   @@unique([companyId, assetCode])
   @@index([companyId])
@@ -431,6 +439,38 @@ model Asset {
   @@index([buildingId])
   @@index([levelId])
   @@index([unitId])
+}
+
+// What an asset file is (decided by its bytes: JPG / PNG / WebP → PHOTO, PDF → DOCUMENT)
+enum AssetFileKind {
+  PHOTO
+  DOCUMENT
+}
+
+// Photo or PDF document of an asset (manuals, warranty cards…); the file is on disk (StorageService,
+// assets/<company id>/…). At most 20 per asset. One photo is the main photo (thumbnail in the register).
+model AssetFile {
+  id             String        @id @default(uuid())
+  companyId      String
+  assetId        String
+  kind           AssetFileKind
+  fileName       String // original name (shown)
+  storedName     String // path inside the storage
+  mimeType       String // image/jpeg | image/png | image/webp | application/pdf (from the magic bytes)
+  size           Int // bytes
+  isMain         Boolean       @default(false) // the asset's main photo (PHOTO only)
+  uploadedById   String?
+  uploadedByName String // copy of the name → survives a user delete
+  createdAt      DateTime      @default(now())
+
+  company    Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  asset      Asset   @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  uploadedBy User?   @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  // At most ONE main photo per asset, enforced by the database (partial unique index)
+  @@unique([assetId], map: "AssetFile_one_main_photo", where: { isMain: true })
+  @@index([companyId])
+  @@index([assetId])
 }
 
 // ---------- Core: Settings ----------
@@ -479,6 +519,7 @@ enum WorkOrderActivityType {
   STATUS_CHANGED
   ASSIGNED
   COMMENT
+  PHOTO // photos added / removed (Step 29)
 }
 
 // Work order = a job for staff: where (building / level / unit / asset), what, who, by when
@@ -535,6 +576,7 @@ model WorkOrder {
   vendor    Vendor?             @relation(fields: [vendorId], references: [id], onDelete: NoAction)
   parts     WorkOrderPart[] // spare parts issued to it
   partMoves PartMovement[] // ISSUE / RETURN movements of those parts
+  photos    WorkOrderPhoto[] // before / after / other photos (Step 29)
 
   @@unique([companyId, woNumber])
   @@index([companyId])
@@ -559,6 +601,36 @@ model WorkOrderTask {
   workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
   doneBy    User?     @relation("WorkOrderTaskDoneBy", fields: [doneById], references: [id], onDelete: SetNull)
 
+  @@index([workOrderId])
+}
+
+// What a work-order photo shows
+enum WorkOrderPhotoKind {
+  BEFORE
+  AFTER
+  OTHER
+}
+
+// Photo of a work order; the file is on disk (StorageService, work-orders/<company id>/…), only its name is here.
+// Added while OPEN / IN_PROGRESS / ON_HOLD, at most 10 per work order (rules: work-order-photos.service.ts).
+model WorkOrderPhoto {
+  id             String             @id @default(uuid())
+  companyId      String
+  workOrderId    String
+  kind           WorkOrderPhotoKind
+  fileName       String // original name (shown)
+  storedName     String // path inside the storage
+  mimeType       String // image/jpeg | image/png | image/webp (from the magic bytes)
+  size           Int // bytes
+  uploadedById   String?
+  uploadedByName String // copy of the name → survives a user delete
+  createdAt      DateTime           @default(now())
+
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  workOrder  WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  uploadedBy User?     @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([companyId])
   @@index([workOrderId])
 }
 

@@ -16,28 +16,39 @@
  *          GET    /work-orders/:id/parts-options          → parts in stock to issue   (work-orders.edit)
  *          POST   /work-orders/:id/parts                  → issue a part (ISSUE)      (work-orders.edit)
  *          POST   /work-orders/:id/parts/:lineId/return   → return a part (RETURN)    (work-orders.edit)
+ *          POST   /work-orders/:id/photos                 → add photos (multipart "photos" + "kind") (work-orders.edit)
+ *          DELETE /work-orders/:id/photos/:photoId        → remove a photo (uploader or work-orders.edit → service)
+ *                                                                                      (work-orders.view)
+ *          GET    /work-orders/:id/photos/:photoId        → the image (also the request's photos) (work-orders.view)
  *          DELETE /work-orders/:id                        → delete (OPEN / CANCELLED, no parts history) (work-orders.delete)
  *          (?vendorId= filters the list by vendor)
  */
-import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, UploadedFiles, UseInterceptors } from "@nestjs/common";
+import { FilesInterceptor } from "@nestjs/platform-express";
 import type { JwtPayload } from "../../auth/auth.types.js";
 import { CurrentUser } from "../../auth/current-user.decorator.js";
 import { RequirePermission } from "../../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../../common/current-company.decorator.js";
+import { streamStoredFile, type UploadedFile } from "../../common/storage/uploads.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { issuePartSchema, returnPartSchema, type IssuePartDto, type ReturnPartDto } from "../parts/part.schema.js";
 import {
     commentSchema,
+    MAX_WORK_ORDER_PHOTO_BYTES,
+    MAX_WORK_ORDER_PHOTOS,
+    photoUploadSchema,
     statusChangeSchema,
     taskToggleSchema,
     workOrderFilterSchema,
     workOrderSchema,
     type CommentDto,
+    type PhotoUploadDto,
     type StatusChangeDto,
     type TaskToggleDto,
     type WorkOrderDto,
     type WorkOrderFilterDto,
 } from "./work-order.schema.js";
+import { WorkOrderPhotosService } from "./work-order-photos.service.js";
 import { WorkOrdersService } from "./work-orders.service.js";
 import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 
@@ -45,7 +56,10 @@ import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 @RequireModule("maintenance")
 @Controller("work-orders")
 export class WorkOrdersController {
-    constructor(private readonly workOrders: WorkOrdersService) { }
+    constructor(
+        private readonly workOrders: WorkOrdersService,
+        private readonly photos: WorkOrderPhotosService,
+    ) { }
 
     // Filters are checked (statuses, UUIDs, overdue=true|false) → 400 when wrong
     @RequirePermission("work-orders.view")
@@ -155,6 +169,46 @@ export class WorkOrdersController {
         @Body(new ZodValidationPipe(returnPartSchema)) dto: ReturnPartDto,
     ) {
         return this.workOrders.returnPart(companyCode, user.sub, id, lineId, dto);
+    }
+
+    // ---------- Photos (technicians: their own work orders, by the data scope) ----------
+
+    // Multipart: "photos" (files, kept in memory; > 5 MB → 413) + "kind" (BEFORE / AFTER / OTHER)
+    @RequirePermission("work-orders.edit")
+    @Post(":id/photos")
+    @UseInterceptors(FilesInterceptor("photos", MAX_WORK_ORDER_PHOTOS, { limits: { fileSize: MAX_WORK_ORDER_PHOTO_BYTES } }))
+    addPhotos(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Body(new ZodValidationPipe(photoUploadSchema)) dto: PhotoUploadDto,
+        @UploadedFiles() files: UploadedFile[],
+    ) {
+        return this.photos.add(companyCode, user.sub, id, dto.kind, files);
+    }
+
+    // The uploader may remove their own photo; others need work-orders.edit (checked in the service)
+    @RequirePermission("work-orders.view")
+    @Delete(":id/photos/:photoId")
+    removePhoto(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Param("photoId", ParseUUIDPipe) photoId: string,
+    ) {
+        return this.photos.remove(companyCode, user.sub, id, photoId);
+    }
+
+    // The image itself (the front end proxies it, because the browser can't send the token)
+    @RequirePermission("work-orders.view")
+    @Get(":id/photos/:photoId")
+    async readPhoto(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Param("photoId", ParseUUIDPipe) photoId: string,
+    ) {
+        return streamStoredFile(await this.photos.read(companyCode, user.sub, id, photoId));
     }
 
     @RequirePermission("work-orders.delete")

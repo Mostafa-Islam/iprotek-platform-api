@@ -76,9 +76,24 @@ export const workOrderFilterSchema = z.object({
     search: z.string().trim().max(100).optional(),
 });
 
+// ---------- Photos (Step 29) ----------
+
+// Photo limits (also used by the upload interceptor); file checks: common/storage/uploads.ts
+export const MAX_WORK_ORDER_PHOTOS = 10;
+export const MAX_WORK_ORDER_PHOTO_BYTES = 5 * 1024 * 1024;
+
+// Same values as the WorkOrderPhotoKind enum
+export const WORK_ORDER_PHOTO_KINDS = ["BEFORE", "AFTER", "OTHER"] as const;
+
+// POST /work-orders/:id/photos — the text field next to the files (multipart)
+export const photoUploadSchema = z.object({
+    kind: z.enum(WORK_ORDER_PHOTO_KINDS, { error: "Choose Before, After or Other" }),
+});
+
 // TypeScript types made from the schemas
 export type WorkOrderDto = z.infer<typeof workOrderSchema>;
 export type StatusChangeDto = z.infer<typeof statusChangeSchema>;
 export type CommentDto = z.infer<typeof commentSchema>;
 export type TaskToggleDto = z.infer<typeof taskToggleSchema>;
 export type WorkOrderFilterDto = z.infer<typeof workOrderFilterSchema>;
+export type PhotoUploadDto = z.infer<typeof photoUploadSchema>;

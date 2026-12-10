@@ -12,7 +12,8 @@
  *          - review (work-requests.approve): approve, reject (reason required), convert (also needs
  *            work-orders.create → 403); a request that is no longer open → 409; convert happens once —
  *            the work order is created by WorkOrdersService in the same transaction as the link
- *          - photos: at most 5, 5 MB each, real JPG / PNG / WebP by magic bytes (400); requester only, SUBMITTED
+ *          - photos: at most 5, 5 MB each, real JPG / PNG / WebP by magic bytes (400) — the shared core rules in
+ *            common/storage/uploads.ts; requester only, SUBMITTED
  *          - the requester follows the linked work order through a read-only summary (no work-order permission)
  *          - audit log (AuditService, same transaction): sent, withdrawn, approved, REJECT (with the reason), CONVERT
  */
@@ -23,17 +24,17 @@ import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import type { AuditAction } from "../../generated/prisma/client.js";
 import { actorCan, allowsBuilding, DataScopeService, scopeWhere, type Actor, type DataScope } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
-import { detectImageType } from "../../common/storage/image-type.js";
 import { StorageService } from "../../common/storage/storage.service.js";
+import { checkUploads, withSavedUploads, type UploadedFile } from "../../common/storage/uploads.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { WorkOrderDto } from "../work-orders/work-order.schema.js";
 import { WorkOrdersService } from "../work-orders/work-orders.service.js";
 import { canMoveRequest, requestMoveError } from "./work-request-status.js";
-import { MAX_PHOTOS, type WorkRequestDto, type WorkRequestFilterDto } from "./work-request.schema.js";
+import { MAX_PHOTO_BYTES, MAX_PHOTOS, type WorkRequestDto, type WorkRequestFilterDto } from "./work-request.schema.js";
 
-// An uploaded file as multer gives it (memory storage; @types/multer isn't installed)
-export type UploadedPhoto = { originalname: string; mimetype: string; size: number; buffer: Buffer };
+// An uploaded file as multer gives it (the type lives in core: common/storage/uploads.ts)
+export type UploadedPhoto = UploadedFile;
 
 // Names read back for the list
 const LIST_INCLUDE = {
@@ -263,43 +264,27 @@ export class WorkRequestsService {
 
     // ---------- Photos ----------
 
-    // Adds photos (requester, SUBMITTED). Every file must REALLY be a JPG / PNG / WebP (magic bytes) → 400.
+    // Adds photos (requester, SUBMITTED). The shared core rules check them (count, real JPG / PNG / WebP by
+    // magic bytes → 400, 5 MB → 413) before anything is saved; a failed insert removes the saved files again.
     async addPhotos(companyCode: string, userId: string, id: string, files: UploadedPhoto[]) {
         const actor = await this.scopes.actor(userId);
         const current = await this.findOwnSubmitted(companyCode, actor, id, "add photos to");
-        if (!files?.length) throw new BadRequestException("Choose at least one photo");
 
         const existing = await this.prisma.workRequestPhoto.count({ where: { workRequestId: id } });
-        if (existing + files.length > MAX_PHOTOS) throw new BadRequestException(`At most ${MAX_PHOTOS} photos per request (it has ${existing})`);
+        const checked = checkUploads(files, { accepted: ["image"], maxBytes: { image: MAX_PHOTO_BYTES }, maxCount: MAX_PHOTOS, existing, noun: "photo", countLabel: "photos per request" });
 
-        // Check every file first: nothing is saved if one is wrong
-        const typed = files.map((file) => {
-            const type = detectImageType(file.buffer);
-            if (!type) throw new BadRequestException(`"${file.originalname}" is not a JPG, PNG or WebP image`);
-            return { file, type };
-        });
-
-        // Save the files, then the rows; if the database fails, remove the files again
-        const saved: string[] = [];
-        try {
-            for (const { file, type } of typed) {
-                const storedName = await this.storage.save(`work-requests/${current.companyId}`, file.buffer, type.ext);
-                saved.push(storedName);
-            }
-            await this.prisma.workRequestPhoto.createMany({
-                data: typed.map(({ file, type }, i) => ({
+        await withSavedUploads(this.storage, `work-requests/${current.companyId}`, checked, (storedNames) =>
+            this.prisma.workRequestPhoto.createMany({
+                data: checked.map(({ file, type, fileName }, i) => ({
                     workRequestId: id,
-                    fileName: file.originalname.slice(0, 200),
-                    storedName: saved[i],
+                    fileName,
+                    storedName: storedNames[i],
                     mimeType: type.mime, // from the bytes, not from the browser
                     size: file.size,
                 })),
-            });
-        } catch (e) {
-            await Promise.all(saved.map((name) => this.storage.remove(name)));
-            throw e;
-        }
-        return { ok: true, count: typed.length };
+            }),
+        );
+        return { ok: true, count: checked.length };
     }
 
     // Removes one photo (requester, SUBMITTED)

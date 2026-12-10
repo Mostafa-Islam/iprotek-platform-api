@@ -16,6 +16,7 @@ import { LocationsModule } from "../locations/locations.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
 import { AssetsController } from "./assets/assets.controller.js";
+import { AssetFilesService } from "./assets/asset-files.service.js";
 import { AssetsService } from "./assets/assets.service.js";
 import { CategoriesController } from "./categories/categories.controller.js";
 import { CategoriesService } from "./categories/categories.service.js";
@@ -38,6 +39,7 @@ import { StoresService } from "./stores/stores.service.js";
 import { VendorsController } from "./vendors/vendors.controller.js";
 import { VendorsService } from "./vendors/vendors.service.js";
 import { WorkOrdersController } from "./work-orders/work-orders.controller.js";
+import { WorkOrderPhotosService } from "./work-orders/work-order-photos.service.js";
 import { WorkOrdersService } from "./work-orders/work-orders.service.js";
 import { WorkRequestsController } from "./work-requests/work-requests.controller.js";
 import { WorkRequestsService } from "./work-requests/work-requests.service.js";
@@ -50,7 +52,9 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
     providers: [
         CategoriesService,
         AssetsService,
+        AssetFilesService, // asset photos + PDF documents (Step 29)
         WorkOrdersService,
+        WorkOrderPhotosService, // before / after photos (Step 29)
         WorkRequestsService,
         PpmService,
         PpmGeneratorService,

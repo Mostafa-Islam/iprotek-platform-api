@@ -47,3 +47,21 @@ export function moveError(from: WorkOrderStatus, to: WorkOrderStatus): string {
     const allowed = TRANSITIONS[from].map((s) => STATUS_LABEL[s]).join(", ");
     return `Can't move a work order from ${STATUS_LABEL[from]} to ${STATUS_LABEL[to]} — allowed: ${allowed}`;
 }
+
+// ---------- Completing ----------
+
+// What the API knows when someone moves a work order to COMPLETED
+export type CompletionFacts = {
+    notes: string | null; // completion notes (trimmed; empty = null)
+    openTasks: number; // checklist items not ticked
+    afterPhotos: number; // AFTER photos on the work order
+    requireAfterPhoto: boolean; // Work Orders setting "Require an after photo to complete"
+};
+
+// First reason why the work order can't be completed yet (→ 400), or null when it can
+export function completionProblem(f: CompletionFacts): string | null {
+    if (!f.notes) return "Add completion notes to complete the work order";
+    if (f.openTasks > 0) return `Tick all checklist items before completing (${f.openTasks} left)`;
+    if (f.requireAfterPhoto && f.afterPhotos === 0) return "Add an after photo before completing";
+    return null;
+}

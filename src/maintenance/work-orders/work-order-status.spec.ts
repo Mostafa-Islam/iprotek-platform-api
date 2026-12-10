@@ -1,9 +1,10 @@
 /**
  * File: src/maintenance/work-orders/work-order-status.spec.ts
- * Purpose: Checks the work-order status flow (allowed / refused moves and their messages).
+ * Purpose: Checks the work-order status flow (allowed / refused moves and their messages) and the
+ *          rules for completing (notes, checklist, the "after photo" setting).
  *          Run: npm test
  */
-import { canMove, moveError, TRANSITIONS } from "./work-order-status.js";
+import { canMove, completionProblem, moveError, TRANSITIONS } from "./work-order-status.js";
 
 describe("work-order status flow", () => {
     it("allows the normal path", () => {
@@ -30,5 +31,26 @@ describe("work-order status flow", () => {
         expect(TRANSITIONS.CLOSED).toEqual([]);
         expect(TRANSITIONS.CANCELLED).toEqual([]);
         expect(moveError("CLOSED", "IN_PROGRESS")).toBe("Closed work orders can't change status");
+    });
+});
+
+describe("completing a work order", () => {
+    const ready = { notes: "Replaced the filter", openTasks: 0, afterPhotos: 0, requireAfterPhoto: false };
+
+    it("needs notes and a ticked checklist", () => {
+        expect(completionProblem(ready)).toBeNull();
+        expect(completionProblem({ ...ready, notes: null })).toBe("Add completion notes to complete the work order");
+        expect(completionProblem({ ...ready, openTasks: 2 })).toBe("Tick all checklist items before completing (2 left)");
+    });
+
+    it("needs an after photo only when the setting is on", () => {
+        expect(completionProblem({ ...ready, requireAfterPhoto: true })).toBe("Add an after photo before completing");
+        expect(completionProblem({ ...ready, requireAfterPhoto: true, afterPhotos: 1 })).toBeNull();
+        expect(completionProblem({ ...ready, requireAfterPhoto: false, afterPhotos: 0 })).toBeNull(); // off by default
+    });
+
+    it("reports the first problem (notes before checklist before photo)", () => {
+        expect(completionProblem({ notes: null, openTasks: 3, afterPhotos: 0, requireAfterPhoto: true })).toContain("completion notes");
+        expect(completionProblem({ ...ready, openTasks: 1, requireAfterPhoto: true })).toContain("checklist");
     });
 });
