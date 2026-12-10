@@ -24,13 +24,21 @@ describe("Qatar rules in the API schemas (e2e)", () => {
     let companyId: string;
     let unitId: string; // an empty seeded unit (category UNIT)
     let roleId: string; // Auditor
+    // Records this test made (by route), cleaned up by id: the one valid "+1" staff member, plus anything a broken
+    // rule would let through (a 201 where a 400 was expected)
+    const made: Record<"/staff" | "/residents" | "/admins" | "/vendors", string[]> = { "/staff": [], "/residents": [], "/admins": [], "/vendors": [] };
+    const track = (path: string, id: unknown) => {
+        if (typeof id === "string" && path in made) made[path as keyof typeof made].push(id);
+    };
 
     const as = (token: string) => ({ authorization: `Bearer ${token}` });
     const api = () => request(app.getHttpServer());
 
     // POST a body and expect 400 with this "field: message" in the list
     async function refused(path: string, body: object, message: string) {
-        const res = await api().post(path).set(as(admin)).send(body).expect(400);
+        const res = await api().post(path).set(as(admin)).send(body);
+        if (res.status !== 400) track(path, res.body?.id); // a broken rule created something → still cleaned up
+        expect(res.status).toBe(400);
         expect(res.body.message).toContain(message);
     }
 
@@ -62,11 +70,11 @@ describe("Qatar rules in the API schemas (e2e)", () => {
     });
 
     afterAll(async () => {
-        // Nothing should have been created except the "+1" staff member; remove anything left anyway
-        await prisma.staff.deleteMany({ where: { companyId, email: { startsWith: "e2e-qatar" } } });
-        await prisma.resident.deleteMany({ where: { companyId, email: { startsWith: "e2e-qatar" } } });
-        await prisma.user.deleteMany({ where: { companyId, email: { startsWith: "e2e-qatar" } } });
-        await prisma.vendor.deleteMany({ where: { companyId, name: { startsWith: "E2E Qatar" } } });
+        // ONLY the records this test made, by id (never by name — other e2e files use the same database)
+        await prisma.staff.deleteMany({ where: { id: { in: made["/staff"] } } });
+        await prisma.resident.deleteMany({ where: { id: { in: made["/residents"] } } });
+        await prisma.user.deleteMany({ where: { id: { in: made["/admins"] } } });
+        await prisma.vendor.deleteMany({ where: { id: { in: made["/vendors"] } } });
         await app.close();
     });
 
@@ -83,6 +91,7 @@ describe("Qatar rules in the API schemas (e2e)", () => {
 
     it("staff: any other valid country code is accepted (no 8-digit rule outside +974)", async () => {
         const res = await api().post("/staff").set(as(admin)).send(staff({ phone: "+1 2025550123" })).expect(201);
+        track("/staff", res.body.id);
         expect(res.body.phone).toBe("+1 2025550123");
     });
 

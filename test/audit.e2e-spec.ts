@@ -27,6 +27,8 @@ describe("Audit log (e2e)", () => {
     let imsId: string;
     const startedAt = new Date();
     const created: string[] = []; // staff ids made by this test
+    const visits: string[] = []; // support visits opened by this test
+    const exportRows: string[] = []; // EXPORT audit rows written by this test
     const today = new Date().toISOString().slice(0, 10);
 
     const as = (token: string) => ({ authorization: `Bearer ${token}` });
@@ -64,13 +66,13 @@ describe("Audit log (e2e)", () => {
     });
 
     afterAll(async () => {
-        // This test's staff, their audit rows, and this run's support visits of IMS (their audit rows: SetNull → removed too)
+        // ONLY what this test made (never by time or name — other e2e files use the same database): its staff and their
+        // audit rows, its support visits and their rows, its EXPORT row
         await prisma.auditLog.deleteMany({ where: { entityId: { in: created } } });
         await prisma.staff.deleteMany({ where: { id: { in: created } } });
-        const visits = await prisma.supportSession.findMany({ where: { companyId: imsId, startedAt: { gte: startedAt } }, select: { id: true } });
-        await prisma.auditLog.deleteMany({ where: { entityId: { in: visits.map((v) => v.id) } } });
-        await prisma.supportSession.deleteMany({ where: { id: { in: visits.map((v) => v.id) } } });
-        await prisma.auditLog.deleteMany({ where: { companyId: imsId, action: "EXPORT", createdAt: { gte: startedAt } } });
+        await prisma.auditLog.deleteMany({ where: { entityId: { in: visits } } });
+        await prisma.supportSession.deleteMany({ where: { id: { in: visits } } });
+        await prisma.auditLog.deleteMany({ where: { id: { in: exportRows } } });
         await app.close();
     });
 
@@ -130,6 +132,7 @@ describe("Audit log (e2e)", () => {
 
     it("saves a support visit's changes as SUPPORT with the visit, plus enter / exit rows", async () => {
         const visit = await api().post(`/platform/companies/${imsId}/support-sessions`).set(as(owner)).send({ reason: "Ticket 9001: audit e2e test" }).expect(201);
+        visits.push(visit.body.sessionId);
         const token = visit.body.token as string;
         const res = await api().post("/staff").set(as(token)).send(staffBody("E2E Audit Support")).expect(201);
         created.push(res.body.id);
@@ -152,7 +155,8 @@ describe("Audit log (e2e)", () => {
     it("exports Excel and logs the export", async () => {
         const res = await api().get("/audit-logs/export").query({ from: today, to: today }).set(as(admin)).expect(200);
         expect(res.headers["content-type"]).toContain("spreadsheetml");
-        const row = await prisma.auditLog.findFirst({ where: { companyId: imsId, action: "EXPORT", entityType: "audit-log", createdAt: { gte: startedAt } } });
+        const row = await prisma.auditLog.findFirst({ where: { companyId: imsId, action: "EXPORT", entityType: "audit-log", createdAt: { gte: startedAt } }, orderBy: { createdAt: "desc" } });
+        if (row) exportRows.push(row.id);
         expect(row?.summary).toMatch(/^Exported \d+ audit log row/);
     });
 

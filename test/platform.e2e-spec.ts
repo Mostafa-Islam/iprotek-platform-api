@@ -26,7 +26,8 @@ describe("Super Admin portal (e2e)", () => {
     let owner: string;
     let support: string;
     let imsId: string;
-    const startedAt = new Date();
+    const companies: string[] = []; // companies created by this test
+    const visits: string[] = []; // support visits of IMS opened by this test
     const E2E_NAME = "E2E Platform Co";
     const E2E_ADMIN = "e2e-platform-admin@example.com";
 
@@ -61,9 +62,11 @@ describe("Super Admin portal (e2e)", () => {
     });
 
     afterAll(async () => {
-        // The test company (cascade: roles, users, settings, modules, visits) and this run's visits of IMS
-        await prisma.company.deleteMany({ where: { name: E2E_NAME } });
-        await prisma.supportSession.deleteMany({ where: { companyId: imsId, startedAt: { gte: startedAt } } });
+        // ONLY what this test made (never by name or time — other e2e files use the same database):
+        // its company (cascade: roles, users, settings, modules, visits) and its visits of IMS (+ their audit rows)
+        await prisma.company.deleteMany({ where: { id: { in: companies } } });
+        await prisma.auditLog.deleteMany({ where: { entityId: { in: visits } } });
+        await prisma.supportSession.deleteMany({ where: { id: { in: visits } } });
         await app.close();
     });
 
@@ -96,6 +99,7 @@ describe("Super Admin portal (e2e)", () => {
             .expect(201);
         expect(created.body.code).toMatch(/^TNT-\d{4}$/);
         const companyId = created.body.id as string;
+        companies.push(companyId);
 
         const roles = await prisma.role.findMany({ where: { companyId }, select: { name: true } });
         expect(roles).toHaveLength(5);
@@ -152,6 +156,7 @@ describe("Super Admin portal (e2e)", () => {
 
     it("support visit: read-only GET works, writes 403, everything logged, exit ends the token", async () => {
         const visit = await api().post(`/platform/companies/${imsId}/support-sessions`).set(as(support)).send({}).expect(201);
+        visits.push(visit.body.sessionId);
         expect(visit.body.mode).toBe("READ_ONLY");
         const token = visit.body.token as string;
 
@@ -178,6 +183,7 @@ describe("Super Admin portal (e2e)", () => {
     it("full access (Platform Owner) needs a reason of at least 10 characters", async () => {
         await api().post(`/platform/companies/${imsId}/support-sessions`).set(as(owner)).send({ reason: "help" }).expect(400);
         const visit = await api().post(`/platform/companies/${imsId}/support-sessions`).set(as(owner)).send({ reason: "Ticket 4512: fix a unit number" }).expect(201);
+        visits.push(visit.body.sessionId);
         expect(visit.body.mode).toBe("FULL");
         const me = await api().get("/auth/me").set(as(visit.body.token)).expect(200);
         expect(me.body.role.permissions).toEqual(["*"]);

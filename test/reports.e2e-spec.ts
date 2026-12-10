@@ -24,6 +24,7 @@ describe("Reports (e2e)", () => {
     let demo: string;
     let imsId: string;
     const startedAt = new Date();
+    const exportRows: string[] = []; // EXPORT audit rows written by this test
 
     // The last 365 days, as the company sees them (Qatar)
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Qatar" }).format(new Date());
@@ -47,7 +48,8 @@ describe("Reports (e2e)", () => {
     });
 
     afterAll(async () => {
-        await prisma.auditLog.deleteMany({ where: { companyId: imsId, action: "EXPORT", entityType: "report", createdAt: { gte: startedAt } } });
+        // Only this test's EXPORT row (never by time — other e2e files use the same database)
+        await prisma.auditLog.deleteMany({ where: { id: { in: exportRows } } });
         await app.close();
     });
 
@@ -95,7 +97,8 @@ describe("Reports (e2e)", () => {
     it("exports Excel and logs the export", async () => {
         const res = await api().get("/reports/ppm/export").query(range).set(as(admin)).expect(200);
         expect(res.headers["content-type"]).toContain("spreadsheetml");
-        const row = await prisma.auditLog.findFirst({ where: { companyId: imsId, action: "EXPORT", entityType: "report", entityCode: "ppm", createdAt: { gte: startedAt } } });
+        const row = await prisma.auditLog.findFirst({ where: { companyId: imsId, action: "EXPORT", entityType: "report", entityCode: "ppm", createdAt: { gte: startedAt } }, orderBy: { createdAt: "desc" } });
+        if (row) exportRows.push(row.id);
         expect(row?.summary).toMatch(/^Exported the PPM Compliance report/);
         await api().get("/reports/ppm/export").query(range).set(as(tech)).expect(403);
     });

@@ -1,8 +1,8 @@
 /**
  * File: test/import.e2e-spec.ts
  * Purpose: End-to-end tests of bulk import against the SEEDED dev database (run `npx prisma db seed` first;
- *          Docker + .env needed). Everything the test creates starts with "E2E" / "e2e-import" and is removed
- *          at the end.
+ *          Docker + .env needed). Everything the test creates is removed at the end BY ID / by the codes its own
+ *          commits returned — never by a name pattern (other e2e files use the same database).
  *          Covers: savepoints (a failed row — even a database error — leaves nothing behind and the next row
  *          still works), template download (dropdown lists from the company), preview of good + bad rows
  *          (counts, column errors, duplicates in the file, nothing saved), "all" refused while errors,
@@ -33,6 +33,10 @@ describe("Bulk import (e2e)", () => {
     let buildingId: string; // BLD-001 Pearl Tower
     const NEW_LEVEL = "40"; // not in the seeded Pearl Tower (12 floors + roof)
 
+    // What THIS test made, cleaned up by id / its own codes — never by a name pattern: other e2e files use the same
+    // database (e.g. the parts test's "E2E filter" part, whose receipts its vendor guard needs)
+    const made = { jobs: [] as string[], staffCodes: [] as string[], partCodes: [] as string[], unitNumbers: [] as string[], level: false };
+
     const as = (token: string) => ({ authorization: `Bearer ${token}` });
     const api = () => request(app.getHttpServer());
 
@@ -60,8 +64,13 @@ describe("Bulk import (e2e)", () => {
         stream.on("end", () => done(null, Buffer.concat(chunks)));
     };
 
-    const preview = (entity: string, file: Buffer, name = `e2e-import-${entity}.xlsx`) =>
-        api().post(`/import/${entity}/preview`).set(as(admin)).attach("file", file, name);
+    // POST …/preview expecting this status; the job id is recorded whenever a job was made (for the clean-up)
+    async function preview(status: number, entity: string, file: Buffer, name = `e2e-import-${entity}.xlsx`) {
+        const res = await api().post(`/import/${entity}/preview`).set(as(admin)).attach("file", file, name);
+        if (typeof res.body?.id === "string") made.jobs.push(res.body.id);
+        expect(res.status).toBe(status);
+        return res;
+    }
 
     beforeAll(async () => {
         const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -78,19 +87,19 @@ describe("Bulk import (e2e)", () => {
     });
 
     afterAll(async () => {
-        // Parts: movements first (NoAction), stock cascades
-        const parts = await prisma.part.findMany({ where: { companyId, name: { startsWith: "E2E" } }, select: { id: true } });
+        // ONLY this test's records (codes from its own commits). Parts: movements first (NoAction), stock cascades
+        const parts = await prisma.part.findMany({ where: { companyId, partCode: { in: made.partCodes } }, select: { id: true } });
         await prisma.partMovement.deleteMany({ where: { partId: { in: parts.map((p) => p.id) } } });
         await prisma.part.deleteMany({ where: { id: { in: parts.map((p) => p.id) } } });
-        await prisma.staff.deleteMany({ where: { companyId, email: { startsWith: "e2e-import" } } });
-        // Residents before their units; units / the level of this test
-        const residents = await prisma.resident.findMany({ where: { companyId, name: { startsWith: "E2E" } }, select: { unitId: true } });
-        await prisma.resident.deleteMany({ where: { companyId, name: { startsWith: "E2E" } } });
-        await prisma.unit.updateMany({ where: { id: { in: residents.map((r) => r.unitId) } }, data: { occupied: false } });
-        await prisma.unit.deleteMany({ where: { buildingId, number: { startsWith: "E2E-" } } });
-        await prisma.level.deleteMany({ where: { buildingId, code: NEW_LEVEL } });
+        await prisma.staff.deleteMany({ where: { companyId, employeeId: { in: made.staffCodes } } });
+        // Residents live only on this test's units (the import refused the seeded one) → remove them with the units
+        const units = await prisma.unit.findMany({ where: { buildingId, number: { in: made.unitNumbers } }, select: { id: true } });
+        await prisma.resident.deleteMany({ where: { unitId: { in: units.map((u) => u.id) } } });
+        await prisma.unit.deleteMany({ where: { id: { in: units.map((u) => u.id) } } });
+        if (made.level) await prisma.level.deleteMany({ where: { buildingId, code: NEW_LEVEL } });
+        // Categories exist only inside the rolled-back savepoint test (safety net; "E2E-SP" codes are this file's own)
         await prisma.category.deleteMany({ where: { companyId, code: { startsWith: "E2E-SP" } } });
-        await prisma.importJob.deleteMany({ where: { companyId, fileName: { startsWith: "e2e-import" } } });
+        await prisma.importJob.deleteMany({ where: { id: { in: made.jobs } } });
         await app.close();
     });
 
@@ -151,7 +160,7 @@ describe("Bulk import (e2e)", () => {
             { Name: "", "Job title": "Technician", Department: "Maintenance", Phone: "55001006" },
         ]);
 
-        const job = (await preview("staff", file).expect(201)).body;
+        const job = (await preview(201, "staff", file)).body;
         expect(job).toMatchObject({ status: "PREVIEW", totalRows: 6, validRows: 2, errorRows: 4 });
         const issues = (row: number) => job.rows.find((r: { row: number }) => r.row === row).issues;
         expect(issues(5)).toEqual([{ column: "phone", message: "Qatar numbers have 8 digits" }]);
@@ -166,6 +175,7 @@ describe("Bulk import (e2e)", () => {
         const done = (await api().post(`/import/jobs/${job.id}/commit`).set(as(admin)).send({ mode: "valid-only" }).expect(200)).body;
         expect(done).toMatchObject({ status: "IMPORTED", createdCount: 2, skippedCount: 4, rows: [] });
         expect(done.createdCodes).toHaveLength(2);
+        made.staffCodes.push(...done.createdCodes);
         expect(done.createdCodes[0]).toMatch(/^EMP-\d{4}$/);
 
         const one = await prisma.staff.findFirstOrThrow({ where: { companyId, email: "e2e-import-1@ims.qa" }, include: { buildings: { select: { code: true } } } });
@@ -189,13 +199,15 @@ describe("Bulk import (e2e)", () => {
             { "Building code": "bld-001", "Level code": NEW_LEVEL, "Unit number": "E2E-4002", Category: "Common Area", Type: "Plant Room" },
             { "Building code": "BLD-001", "Level code": NEW_LEVEL, "Unit number": "e2e-4001", Category: "Unit", Type: "Apartment" },
         ]);
-        const job = (await preview("units", file).expect(201)).body;
+        const job = (await preview(201, "units", file)).body;
         expect(job).toMatchObject({ validRows: 2, errorRows: 2 });
         expect(job.rows[0].issues[0].message).toMatch(/already used: U-0301/);
         expect(job.rows[3].issues[0].message).toBe("Same building and unit number as row 4");
         expect(await prisma.level.count({ where: { buildingId, code: NEW_LEVEL } })).toBe(0);
 
         const done = (await api().post(`/import/jobs/${job.id}/commit`).set(as(admin)).send({ mode: "valid-only" }).expect(200)).body;
+        made.level = true; // the commit made level NEW_LEVEL
+        made.unitNumbers.push(...done.createdCodes.map((c: string) => c.split(" ")[1]));
         expect(done.createdCodes).toEqual(["BLD-001 E2E-4001", "BLD-001 E2E-4002"]);
         const level = await prisma.level.findFirstOrThrow({ where: { buildingId, code: NEW_LEVEL }, include: { units: { orderBy: { number: "asc" } } } });
         expect(level).toMatchObject({ name: "E2E Level", sortOrder: 40 });
@@ -215,7 +227,7 @@ describe("Bulk import (e2e)", () => {
             { "Building code": "BLD-001", "Unit number": "E2E-4002", Type: "Unit Owner", Name: "E2E Area Owner", Phone: "55002004" },
             { "Building code": "BLD-001", "Unit number": "E2E-4001", Type: "Unit Owner", Name: "E2E Second Owner", Phone: "55002005", "Lease start": "2026-01-01" },
         ]);
-        const job = (await preview("residents", file).expect(201)).body;
+        const job = (await preview(201, "residents", file)).body;
         expect(job).toMatchObject({ validRows: 2, errorRows: 3 });
         expect(job.rows[2].issues[0].message).toBe(`Add an active Unit Owner to ${empty.number} first`);
         expect(job.rows[3].issues[0].message).toMatch(/common area/);
@@ -238,12 +250,13 @@ describe("Bulk import (e2e)", () => {
             { Name: "E2E Half Pcs", "Category code": category.code, Unit: "Pcs", "Unit cost (QAR)": "3", "Opening stock store": "Main Store", "Opening stock quantity": "1.5" },
             { Name: "E2E No Store", "Category code": category.code, Unit: "Kg", "Unit cost (QAR)": "3", "Opening stock quantity": "4" },
         ]);
-        const job = (await preview("parts", file).expect(201)).body;
+        const job = (await preview(201, "parts", file)).body;
         expect(job).toMatchObject({ validRows: 1, errorRows: 2 });
         expect(job.rows[1].issues[0].message).toMatch(/whole numbers/);
         expect(job.rows[2].issues).toEqual([{ column: "openingStore", message: "Enter the store for the opening stock" }]);
 
         const done = (await api().post(`/import/jobs/${job.id}/commit`).set(as(admin)).send({ mode: "valid-only" }).expect(200)).body;
+        made.partCodes.push(...done.createdCodes);
         const part = await prisma.part.findFirstOrThrow({ where: { companyId, partCode: done.createdCodes[0] }, include: { stock: true, movements: true } });
         expect(Number(part.stock[0].quantity)).toBe(6);
         expect(part.movements[0]).toMatchObject({ type: "RECEIVE", reference: "Opening stock" });
@@ -251,16 +264,16 @@ describe("Bulk import (e2e)", () => {
     });
 
     it("refuses files that aren't .xlsx (400), too many rows (400), over 5 MB (413)", async () => {
-        await preview("staff", Buffer.from("Name,Phone\nA,55001001"), "e2e-import-fake.xlsx").expect(400);
+        await preview(400, "staff", Buffer.from("Name,Phone\nA,55001001"), "e2e-import-fake.xlsx");
 
         const wb = new ExcelJS.Workbook();
         const sheet = wb.addWorksheet("Data");
         sheet.addRow(["Name", "Job title", "Department", "Phone"]);
         for (let i = 0; i < 2001; i++) sheet.addRow([`E2E Person ${i}`, "Tech", "Ops", "55001001"]);
-        const res = await preview("staff", Buffer.from(await wb.xlsx.writeBuffer()), "e2e-import-big.xlsx").expect(400);
+        const res = await preview(400, "staff", Buffer.from(await wb.xlsx.writeBuffer()), "e2e-import-big.xlsx");
         expect(res.body.message).toMatch(/more than 2,000 rows/);
 
-        await preview("staff", Buffer.alloc(5 * 1024 * 1024 + 10, 1), "e2e-import-huge.xlsx").expect(413);
+        await preview(413, "staff", Buffer.alloc(5 * 1024 * 1024 + 10, 1), "e2e-import-huge.xlsx");
     });
 
     it("needs the entity's create permission (technician → 403)", async () => {
