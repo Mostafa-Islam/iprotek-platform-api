@@ -67,6 +67,7 @@ export const ppmFilterSchema = z.object({
     categoryId: z.uuid().optional(),
     frequencyUnit: z.enum(PPM_FREQUENCY_UNITS).optional(),
     assetId: z.uuid().optional(),
+    due: z.enum(["week"]).optional(), // next due date within 7 days (the plan's dueThisWeek)
     search: z.string().trim().max(100).optional(),
 });
 

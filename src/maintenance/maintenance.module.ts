@@ -30,6 +30,8 @@ import { PpmSchedulerService } from "./ppm/ppm-scheduler.service.js";
 import { PpmController } from "./ppm/ppm.controller.js";
 import { PpmService } from "./ppm/ppm.service.js";
 import { ReportsController } from "./reports/reports.controller.js";
+import { MaintenanceDashboardController } from "./dashboard/maintenance-dashboard.controller.js";
+import { MaintenanceDashboardService } from "./dashboard/maintenance-dashboard.service.js";
 import { ReportsService } from "./reports/reports.service.js";
 import { StoresController } from "./stores/stores.controller.js";
 import { StoresService } from "./stores/stores.service.js";
@@ -44,7 +46,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
     // All core; ImportModule = bulk import (this module registers its importers there)
     // SubscriptionsModule = the PPM scheduler skips companies without this module
     imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule],
-    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController],
+    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController],
     providers: [
         CategoriesService,
         AssetsService,
@@ -58,6 +60,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
         StockService,
         PartsService,
         ReportsService, // reports (Step 27b)
+        MaintenanceDashboardService, // home dashboard widgets (Step 28)
         // Bulk import (Settings → Import): assets, vendors, parts
         AssetsImporter,
         VendorsImporter,

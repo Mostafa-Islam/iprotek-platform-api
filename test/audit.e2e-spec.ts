@@ -121,6 +121,11 @@ describe("Audit log (e2e)", () => {
         const rows = await prisma.auditLog.findMany({ where: { companyId: imsId, action: "LOGIN", entityCode: "admin@ims.qa", createdAt: { gte: before } } });
         expect(rows).toHaveLength(1);
         expect(JSON.stringify(rows)).not.toMatch(/Wrong-password|Admin@123/);
+
+        // excludeActions=LOGIN (dashboard recent activity) leaves logins out; an unknown action → 400
+        const noLogins = await api().get("/audit-logs").query({ excludeActions: "LOGIN", pageSize: 100 }).set(as(admin)).expect(200);
+        expect(noLogins.body.rows.some((r: { action: string }) => r.action === "LOGIN")).toBe(false);
+        await api().get("/audit-logs").query({ excludeActions: "LOGIN,FOO" }).set(as(admin)).expect(400);
     });
 
     it("saves a support visit's changes as SUPPORT with the visit, plus enter / exit rows", async () => {

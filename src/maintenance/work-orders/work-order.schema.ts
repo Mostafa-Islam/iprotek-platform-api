@@ -67,6 +67,9 @@ export const workOrderFilterSchema = z.object({
     assigneeId: z.uuid().optional(),
     assetId: z.uuid().optional(),
     overdue: z.enum(["true", "false"]).optional(),
+    due: z.enum(["today"]).optional(), // due today (company time zone), still open
+    completed: z.enum(["month"]).optional(), // completed this month (company time zone), COMPLETED / CLOSED
+    checklist: z.enum(["open"]).optional(), // still open with unticked checklist items (PPM)
     source: z.enum(["ppm", "manual"]).optional(), // made by a PPM plan or by hand
     ppmPlanId: z.uuid().optional(),
     vendorId: z.uuid().optional(),

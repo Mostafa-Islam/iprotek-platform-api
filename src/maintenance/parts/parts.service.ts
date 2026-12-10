@@ -74,7 +74,7 @@ export class PartsService {
             (p) =>
                 (!filter.categoryId || p.categoryId === filter.categoryId) &&
                 (!filter.storeId || p.stock.some((s) => s.storeId === filter.storeId && s.quantity > 0)) &&
-                (!filter.stock || p.stockStatus === filter.stock) &&
+                (!filter.stock || filter.stock.includes(p.stockStatus)) &&
                 (!filter.status || p.status === filter.status) &&
                 (!filter.assetId || p.compatibleAssets.some((a) => a.id === filter.assetId)) &&
                 (!search || [p.partCode, p.name, p.partNumber ?? "", p.brand ?? ""].some((t) => t.toLowerCase().includes(search))),

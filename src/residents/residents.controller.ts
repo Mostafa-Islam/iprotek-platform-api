@@ -25,6 +25,8 @@ import {
     type PortalAccessDto,
     type ResidentDto,
     type ResidentStatusDto,
+    residentStatusFilterSchema,
+    type ResidentStatusFilter,
 } from "./resident.schema.js";
 import { ResidentsService } from "./residents.service.js";
 
@@ -32,15 +34,16 @@ import { ResidentsService } from "./residents.service.js";
 export class ResidentsController {
     constructor(private readonly residents: ResidentsService) { }
 
-    // List; both filters optional, but must be UUIDs when sent
+    // List; filters optional (ids must be UUIDs; status ACTIVE / INACTIVE / PENDING, anything else → 400)
     @RequirePermission("residents.view")
     @Get()
     findAll(
         @CurrentCompany() companyCode: string,
         @Query("buildingId", new ParseUUIDPipe({ optional: true })) buildingId?: string,
         @Query("unitId", new ParseUUIDPipe({ optional: true })) unitId?: string,
+        @Query("status", new ZodValidationPipe(residentStatusFilterSchema)) status?: ResidentStatusFilter,
     ) {
-        return this.residents.findAll(companyCode, { buildingId, unitId });
+        return this.residents.findAll(companyCode, { buildingId, unitId, status });
     }
 
     @RequirePermission("residents.view")

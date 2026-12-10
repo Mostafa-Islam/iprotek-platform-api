@@ -56,3 +56,7 @@ export const portalAccessSchema = z.object({ roleId: z.uuid("Select a role") });
 export type ResidentDto = z.infer<typeof residentSchema>;
 export type ResidentStatusDto = z.infer<typeof residentStatusSchema>;
 export type PortalAccessDto = z.infer<typeof portalAccessSchema>;
+
+// GET /residents?status= (optional): ACTIVE / INACTIVE / PENDING (dashboard "active residents" link)
+export const residentStatusFilterSchema = z.enum(["ACTIVE", "INACTIVE", "PENDING"]).optional();
+export type ResidentStatusFilter = z.infer<typeof residentStatusFilterSchema>;

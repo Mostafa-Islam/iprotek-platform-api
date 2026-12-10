@@ -1,7 +1,8 @@
 /**
  * File: src/audit/audit.schema.ts
  * Purpose: Query filters of the audit log routes (GET /audit-logs, /audit-logs/export).
- *          Dates are plain dates in the company time zone (YYYY-MM-DD).
+ *          Dates are plain dates in the company time zone (YYYY-MM-DD). excludeActions leaves actions out (the
+ *          dashboard's recent activity hides LOGIN rows).
  */
 import { z } from "zod";
 
@@ -10,6 +11,8 @@ export const AUDIT_ACTIONS = [
     "CREATE", "UPDATE", "DELETE", "STATUS_CHANGE", "ASSIGN", "CONVERT", "REJECT",
     "STOCK_MOVEMENT", "IMPORT", "EXPORT", "LOGIN", "PORTAL_ACCESS", "SUPPORT_VISIT",
 ] as const;
+
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
 const plainDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use the date format YYYY-MM-DD");
 
@@ -22,6 +25,18 @@ export const auditFilterSchema = z
         actorId: z.uuid().optional(),
         entityType: z.string().trim().max(40).optional(),
         action: z.enum(AUDIT_ACTIONS).optional(),
+        // Actions to leave out, comma-separated ("LOGIN" — the dashboard's recent activity); unknown action → 400
+        excludeActions: z
+            .union([z.string(), z.array(z.enum(AUDIT_ACTIONS))])
+            .optional()
+            .transform((value, ctx): AuditAction[] | undefined => {
+                if (Array.isArray(value)) return value.length ? value : undefined; // from code (the dashboard)
+                if (!value) return undefined;
+                const list = value.split(",").map((s) => s.trim()).filter(Boolean);
+                const unknown = list.filter((s) => !(AUDIT_ACTIONS as readonly string[]).includes(s));
+                if (unknown.length) ctx.addIssue({ code: "custom", message: `Unknown action: ${unknown.join(", ")}` });
+                return list.length ? (list as AuditAction[]) : undefined;
+            }),
         q: z.string().trim().max(100).optional(), // code (WO-000123) or words of the summary
         page: z.coerce.number().int().min(1).default(1),
         pageSize: z.coerce.number().int().min(1).max(100).default(25),

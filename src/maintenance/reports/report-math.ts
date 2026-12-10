@@ -40,13 +40,14 @@ export function countBy<T>(items: T[], labelOf: (item: T) => string): { label: s
 
 // ---------- Periods ----------
 
-export type Period = "week" | "month";
+export type Period = "day" | "week" | "month";
 
 const asDate = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-// Key of the period a plain date falls in: month "2026-12", week = its Monday "2026-12-07"
+// Key of the period a plain date falls in: day = the date, month "2026-12", week = its Monday "2026-12-07"
 export function periodKey(date: string, period: Period): string {
+    if (period === "day") return date;
     if (period === "month") return date.slice(0, 7);
     const d = asDate(date);
     const back = (d.getUTCDay() + 6) % 7; // Monday = 0
@@ -57,20 +58,21 @@ export function periodKey(date: string, period: Period): string {
 // Every period key from "from" to "to" (both plain dates), in order — empty periods are shown too
 export function periodsBetween(from: string, to: string, period: Period): string[] {
     const keys: string[] = [];
-    const d = asDate(period === "month" ? `${from.slice(0, 7)}-01` : periodKey(from, "week"));
+    const d = asDate(period === "month" ? `${from.slice(0, 7)}-01` : periodKey(from, period));
     const end = asDate(to);
     while (d.getTime() <= end.getTime() && keys.length < 400) {
         keys.push(periodKey(iso(d), period));
         if (period === "month") d.setUTCMonth(d.getUTCMonth() + 1);
-        else d.setUTCDate(d.getUTCDate() + 7);
+        else d.setUTCDate(d.getUTCDate() + (period === "day" ? 1 : 7));
     }
     return keys;
 }
 
-// "2026-12" → "Dec 2026"; week "2026-12-07" → "Week of 07 Dec 2026"
+// "2026-12" → "Dec 2026"; week "2026-12-07" → "Week of 07 Dec 2026"; day "2026-12-07" → "07 Dec"
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export function periodLabel(key: string, period: Period): string {
     const [y, m, d] = key.split("-");
+    if (period === "day") return `${d} ${MONTHS[Number(m) - 1]}`;
     return period === "month" ? `${MONTHS[Number(m) - 1]} ${y}` : `Week of ${d} ${MONTHS[Number(m) - 1]} ${y}`;
 }
 

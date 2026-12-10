@@ -68,6 +68,12 @@ describe("periods", () => {
         expect(periodsBetween("2026-12-01", "2026-12-20", "week")).toEqual(["2026-11-30", "2026-12-07", "2026-12-14"]);
     });
 
+    it("has days too (dashboard trend)", () => {
+        expect(periodKey("2026-12-09", "day")).toBe("2026-12-09");
+        expect(periodsBetween("2026-11-29", "2026-12-02", "day")).toEqual(["2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02"]);
+        expect(periodLabel("2026-12-02", "day")).toBe("02 Dec");
+    });
+
     it("labels periods", () => {
         expect(periodLabel("2026-12", "month")).toBe("Dec 2026");
         expect(periodLabel("2026-12-07", "week")).toBe("Week of 07 Dec 2026");

@@ -162,7 +162,7 @@ export class AuditLogsService {
             ...(f.actorType ? { actorType: f.actorType } : {}),
             ...(f.actorId ? { actorId: f.actorId } : {}),
             ...(f.entityType ? { entityType: f.entityType } : {}),
-            ...(f.action ? { action: f.action } : {}),
+            ...(f.action || f.excludeActions ? { action: { ...(f.action ? { equals: f.action } : {}), ...(f.excludeActions ? { notIn: f.excludeActions } : {}) } } : {}),
             ...(f.q
                 ? {
                       OR: [
@@ -198,6 +198,7 @@ function filterText(f: AuditFilterDto): string {
         f.from && `from ${f.from}`,
         f.to && `to ${f.to}`,
         f.action && `action ${f.action}`,
+        f.excludeActions && `without ${f.excludeActions.join(" / ")}`,
         f.actorType && `actor type ${f.actorType}`,
         f.entityType && `type ${f.entityType}`,
         f.q && `search "${f.q}"`,

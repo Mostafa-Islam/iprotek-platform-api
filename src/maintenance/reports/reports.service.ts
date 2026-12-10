@@ -229,22 +229,18 @@ export class ReportsService {
 
     // ---------- 3. PPM compliance ----------
 
+    // PPM compliance of a period as ONE total (the dashboard's "PPM compliance this month") — the same rows and
+    // the same maths as the PPM Compliance report, so both always show the same %.
+    async ppmComplianceTotal(companyCode: string, userId: string, from: string, to: string) {
+        const ctx = await this.context(companyCode, userId, { from, to, period: "month" });
+        return ppmCompliance(await this.ppmRows(ctx), ctx.todayIso, from, to, "month").total;
+    }
+
     private async ppm(ctx: Ctx) {
         this.assertStatus(ctx, Object.keys(STATUS_LABEL));
         const { filter } = ctx;
-        // PPM work orders DUE in the period (plain dates); category = the plan's PM category
-        const where: Prisma.WorkOrderWhereInput = {
-            AND: [
-                { companyId: ctx.companyId, ppmPlanId: { not: null }, dueDate: { gte: plain(filter.from), lte: plain(filter.to) } },
-                workOrderScopeFilter(ctx.actor.scope),
-                filter.buildingId ? { buildingId: filter.buildingId } : {},
-                filter.categoryId ? { ppmPlan: { categoryId: filter.categoryId } } : {},
-                filter.staffId ? { assignees: { some: { id: filter.staffId } } } : {},
-                filter.status ? { status: filter.status as WorkOrderStatus } : {},
-            ],
-        };
-        const rows = await this.prisma.workOrder.findMany({ where, select: { dueDate: true, status: true, completedAt: true, ppmPlan: { select: { id: true, planNumber: true, title: true } } } });
-        const toRow = (w: (typeof rows)[number]) => ({ dueDate: isoDate(w.dueDate!), status: w.status, completedOn: w.completedAt ? localDate(w.completedAt, ctx.tz) : null });
+        const rows = await this.ppmWorkOrders(ctx);
+        const toRow = (w: (typeof rows)[number]) => toPpmRow(w, ctx.tz);
         const { buckets, total } = ppmCompliance(rows.map(toRow), ctx.todayIso, filter.from, filter.to, filter.period);
 
         // Per plan (same maths on each plan's work orders)
@@ -277,6 +273,27 @@ export class ReportsService {
                 table("Per plan", [["plan", "Plan", undefined, "href"], ["title", "Title"], ...columns, ["compliance", "Compliance", "percent"]], perPlan.sort((a, b) => b.planned - a.planned)),
             ],
         };
+    }
+
+    // PPM work orders DUE in the period (plain dates), in the scope; category = the plan's PM category
+    private ppmWorkOrders(ctx: Ctx) {
+        const { filter } = ctx;
+        const where: Prisma.WorkOrderWhereInput = {
+            AND: [
+                { companyId: ctx.companyId, ppmPlanId: { not: null }, dueDate: { gte: plain(filter.from), lte: plain(filter.to) } },
+                workOrderScopeFilter(ctx.actor.scope),
+                filter.buildingId ? { buildingId: filter.buildingId } : {},
+                filter.categoryId ? { ppmPlan: { categoryId: filter.categoryId } } : {},
+                filter.staffId ? { assignees: { some: { id: filter.staffId } } } : {},
+                filter.status ? { status: filter.status as WorkOrderStatus } : {},
+            ],
+        };
+        return this.prisma.workOrder.findMany({ where, select: { dueDate: true, status: true, completedAt: true, ppmPlan: { select: { id: true, planNumber: true, title: true } } } });
+    }
+
+    // The same rows as plain values for ppmCompliance()
+    private async ppmRows(ctx: Ctx) {
+        return (await this.ppmWorkOrders(ctx)).map((w) => toPpmRow(w, ctx.tz));
     }
 
     // ---------- 4. Assets ----------
@@ -606,6 +623,13 @@ export class ReportsService {
 // "YYYY-MM-DD" ↔ UTC-midnight Date (Prisma @db.Date)
 const plain = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 const isoDate = (d: Date) => d.toISOString().slice(0, 10);
+
+// A PPM work order → the plain row of ppmCompliance() (completion day in the company time zone)
+const toPpmRow = (w: { dueDate: Date | null; status: string; completedAt: Date | null }, tz: string) => ({
+    dueDate: isoDate(w.dueDate!),
+    status: w.status,
+    completedOn: w.completedAt ? localDate(w.completedAt, tz) : null,
+});
 
 // The plain date of an instant in the company time zone
 export const localDate = (d: Date, tz: string) => new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);

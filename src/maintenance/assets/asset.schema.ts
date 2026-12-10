@@ -44,6 +44,7 @@ export const assetFilterSchema = z.object({
     categoryId: z.uuid().optional(),
     status: z.enum(ASSET_STATUSES).optional(),
     criticality: z.enum(ASSET_CRITICALITIES).optional(),
+    warranty: z.enum(["soon", "expired"]).optional(), // warrantyAlert (asset-rules.ts): assets in use only
 });
 
 // TypeScript types made from the schemas

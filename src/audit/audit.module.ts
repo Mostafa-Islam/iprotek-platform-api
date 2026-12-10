@@ -16,7 +16,7 @@ import { AuditService } from "./audit.service.js";
     imports: [SettingsModule], // company time zone (date filters, export)
     controllers: [AuditController],
     providers: [AuditService, AuditLogsService],
-    exports: [AuditService],
+    exports: [AuditService, AuditLogsService], // AuditLogsService: the dashboard's "recent activity" (same rows as /audit-log)
 })
 export class AuditModule implements NestModule {
     // Every request runs inside its own audit context

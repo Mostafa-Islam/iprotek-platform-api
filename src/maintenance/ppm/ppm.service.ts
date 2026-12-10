@@ -102,7 +102,9 @@ export class PpmService {
             orderBy: { planNumber: "desc" },
             include: LIST_INCLUDE,
         });
-        return { today: isoDate(today), allowAsOf: allowAsOf(), plans: rows.map((r) => flatten(r, today)) };
+        // ?due=week uses the same dueThisWeek as the list column and the dashboard
+        const plans = rows.map((r) => flatten(r, today));
+        return { today: isoDate(today), allowAsOf: allowAsOf(), plans: filter.due === "week" ? plans.filter((p) => p.dueThisWeek) : plans };
     }
 
     // One plan + its work-order history and rates; 404 outside the scope

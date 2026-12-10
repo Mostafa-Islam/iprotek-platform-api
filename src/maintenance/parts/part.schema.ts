@@ -8,7 +8,11 @@
  *          Whole numbers for pcs / box / set are checked in the service (it knows the part's unit).
  */
 import { z } from "zod";
-import { hasTwoDecimals, PART_UNITS } from "./stock-math.js";
+import { hasTwoDecimals, PART_UNITS, type StockStatus } from "./stock-math.js";
+
+// Stock states of the list filter (same values as stockStatus())
+const STOCK_STATES: StockStatus[] = ["IN_STOCK", "LOW", "OUT"];
+type StockState = StockStatus;
 
 // Money / quantity with at most 2 decimals
 const amount = (max: number) => z.number().min(0).max(max).refine(hasTwoDecimals, "Use at most 2 decimals");
@@ -34,7 +38,17 @@ export const partStatusSchema = z.object({ status: z.enum(["ACTIVE", "INACTIVE"]
 export const partFilterSchema = z.object({
     categoryId: z.uuid().optional(),
     storeId: z.uuid().optional(), // parts with stock in this store
-    stock: z.enum(["IN_STOCK", "LOW", "OUT"]).optional(),
+    // One or more stock states, comma-separated ("LOW,OUT")
+    stock: z
+        .string()
+        .optional()
+        .transform((value, ctx) => {
+            if (!value) return undefined;
+            const list = value.split(",").map((s) => s.trim());
+            const unknown = list.filter((s) => !STOCK_STATES.includes(s as StockState));
+            if (unknown.length) ctx.addIssue({ code: "custom", message: `Unknown stock state: ${unknown.join(", ")}` });
+            return list as StockState[];
+        }),
     status: z.enum(["ACTIVE", "INACTIVE"]).optional(),
     assetId: z.uuid().optional(), // compatible with this asset
     search: z.string().trim().max(100).optional(),

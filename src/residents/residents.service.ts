@@ -62,12 +62,13 @@ export class ResidentsService {
     ) { }
 
     // Residents of the company, optionally of one building or one unit
-    async findAll(companyCode: string, filter: { buildingId?: string; unitId?: string }) {
+    async findAll(companyCode: string, filter: { buildingId?: string; unitId?: string; status?: RecordStatus }) {
         const rows = await this.prisma.resident.findMany({
             where: {
                 company: { code: companyCode },
                 ...(filter.buildingId ? { buildingId: filter.buildingId } : {}),
                 ...(filter.unitId ? { unitId: filter.unitId } : {}),
+                ...(filter.status ? { status: filter.status } : {}),
             },
             orderBy: [{ building: { code: "asc" } }, { unit: { number: "asc" } }, { name: "asc" }],
             include: LIST_INCLUDE,

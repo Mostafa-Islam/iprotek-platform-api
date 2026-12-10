@@ -25,6 +25,8 @@
  *            CANCELLED returns everything still issued automatically (same transaction, timeline note);
  *            a work order with parts history can't be deleted (409 → keep it cancelled)
  *          - parts cost = Σ (issued − returned) × cost at issue; total cost = labor cost + parts cost
+ *          - list filters (status, overdue, due today, completed this month, checklist…) are built ONCE by
+ *            workOrderListWhere() — the dashboard counts with the same function, so its numbers equal the list
  *          - audit log (core AuditService, same transaction): create (PPM ones as System), edit (changed fields),
  *            assignees (ASSIGN), status changes, delete. Part issues / returns are audited once, by StockService.
  *            Comments and checklist ticks stay in the timeline only.
@@ -37,6 +39,7 @@ import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY, SYSTEM_ACTOR } from "../../audit/audit.types.js";
 import { actorCan, allowsBuilding, DataScopeService, scopeWhere, type Actor, type DataScope } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
+import { zonedMidnight } from "../../common/time-zone.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingValue } from "../../settings/settings.registry.js";
@@ -160,6 +163,32 @@ export const workOrderScopeFilter = (scope: DataScope): Prisma.WorkOrderWhereInp
         byOwn: ({ staffId }) => (staffId ? { assignees: { some: { id: staffId } } } : { id: { in: [] } }),
     }) ?? {};
 
+// The company's clock for the list filters: today (UTC-midnight date) and the instant this month started (time zone)
+export type WorkOrderClock = { today: Date; monthStart: Date };
+
+// List filters → Prisma "where" (without company and scope). Used by findAll AND the dashboard (same numbers).
+// Overdue = due before today and still open; due today = due today and still open (company time zone).
+export function workOrderListWhere(filter: Partial<WorkOrderFilterDto>, clock: WorkOrderClock): Prisma.WorkOrderWhereInput[] {
+    const search = filter.search;
+    return [
+        filter.status ? { status: { in: filter.status } } : {},
+        filter.priority ? { priority: filter.priority } : {},
+        filter.categoryId ? { categoryId: filter.categoryId } : {},
+        filter.buildingId ? { buildingId: filter.buildingId } : {},
+        // An asset's work orders: its own, and SINGLE-mode PPM work orders listing it
+        filter.assetId ? { OR: [{ assetId: filter.assetId }, { ppmAssets: { some: { id: filter.assetId } } }] } : {},
+        filter.source === "ppm" ? { ppmPlanId: { not: null } } : filter.source === "manual" ? { ppmPlanId: null } : {},
+        filter.ppmPlanId ? { ppmPlanId: filter.ppmPlanId } : {},
+        filter.vendorId ? { vendorId: filter.vendorId } : {},
+        filter.assigneeId ? { assignees: { some: { id: filter.assigneeId } } } : {},
+        filter.overdue === "true" ? { dueDate: { lt: clock.today }, status: { in: OPEN_STATUSES } } : {},
+        filter.due === "today" ? { dueDate: clock.today, status: { in: OPEN_STATUSES } } : {},
+        filter.completed === "month" ? { completedAt: { gte: clock.monthStart }, status: { in: ["COMPLETED", "CLOSED"] } } : {},
+        filter.checklist === "open" ? { tasks: { some: { done: false } }, status: { in: OPEN_STATUSES } } : {},
+        search ? { OR: [{ title: { contains: search, mode: "insensitive" } }, { woNumber: { contains: search, mode: "insensitive" } }] } : {},
+    ];
+}
+
 @Injectable()
 export class WorkOrdersService {
     constructor(
@@ -177,33 +206,21 @@ export class WorkOrdersService {
     // Work orders in the user's scope, with filters
     async findAll(companyCode: string, userId: string, filter: WorkOrderFilterDto) {
         const actor = await this.scopes.actor(userId);
-        const today = await this.today(companyCode);
-        const search = filter.search;
+        const clock = await this.clock(companyCode);
 
         const rows = await this.prisma.workOrder.findMany({
-            where: {
-                AND: [
-                    { company: { code: companyCode } },
-                    workOrderScopeFilter(actor.scope),
-                    filter.status ? { status: { in: filter.status } } : {},
-                    filter.priority ? { priority: filter.priority } : {},
-                    filter.categoryId ? { categoryId: filter.categoryId } : {},
-                    filter.buildingId ? { buildingId: filter.buildingId } : {},
-                    // An asset's work orders: its own, and SINGLE-mode PPM work orders listing it
-                    filter.assetId ? { OR: [{ assetId: filter.assetId }, { ppmAssets: { some: { id: filter.assetId } } }] } : {},
-                    filter.source === "ppm" ? { ppmPlanId: { not: null } } : filter.source === "manual" ? { ppmPlanId: null } : {},
-                    filter.ppmPlanId ? { ppmPlanId: filter.ppmPlanId } : {},
-                    filter.vendorId ? { vendorId: filter.vendorId } : {},
-                    filter.assigneeId ? { assignees: { some: { id: filter.assigneeId } } } : {},
-                    // Overdue = due before today (company time zone) and not finished
-                    filter.overdue === "true" ? { dueDate: { lt: today }, status: { in: OPEN_STATUSES } } : {},
-                    search ? { OR: [{ title: { contains: search, mode: "insensitive" } }, { woNumber: { contains: search, mode: "insensitive" } }] } : {},
-                ],
-            },
+            where: { AND: [{ company: { code: companyCode } }, workOrderScopeFilter(actor.scope), ...workOrderListWhere(filter, clock)] },
             orderBy: { woNumber: "desc" },
             include: LIST_INCLUDE,
         });
-        return rows.map((r) => flatten(r, today));
+        return rows.map((r) => flatten(r, clock.today));
+    }
+
+    // The company's clock for the list filters (also used by the dashboard)
+    async clock(companyCode: string): Promise<WorkOrderClock> {
+        const { timezone } = await this.settings.getSetting(companyCode, "general");
+        const today = await this.today(companyCode);
+        return { today, monthStart: zonedMidnight(`${today.toISOString().slice(0, 7)}-01`, timezone) };
     }
 
     // One work order with its timeline; 404 if missing, another company's or outside the scope

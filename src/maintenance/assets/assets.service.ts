@@ -14,6 +14,7 @@
  *          - PPM: an asset in any PPM plan can't be deleted or moved to another building (409); an asset in an
  *            ACTIVE plan can't be set to Disposed (409) — pause or edit the plan first
  *          create takes an optional `db` (a caller's transaction, used by bulk import).
+ *          Warranty (days left, state, alert) is computed here with the company's "today" — asset-rules.ts is the only copy.
  *          Create / edit / delete write an audit row with the same transaction (AuditService). The automatic
  *          Under Maintenance switch is not audited (the work order's timeline records it).
  */
@@ -26,6 +27,8 @@ import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { inTransaction, isTransaction, type Db } from "../../common/db.js";
 import { UnitsService } from "../../locations/units/units.service.js";
+import { SettingsService } from "../../settings/settings.service.js";
+import { warrantyInfo } from "./asset-rules.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { AssetDto, AssetFilterDto } from "./asset.schema.js";
 
@@ -49,23 +52,25 @@ export class AssetsService {
         private readonly prisma: PrismaService,
         private readonly units: UnitsService, // core location rules
         private readonly audit: AuditService, // core audit log
+        private readonly settings: SettingsService, // core: company "today" (warranty)
     ) { }
 
-    // Assets of the company, with optional filters
+    // Assets of the company, with optional filters (?warranty= = the warranty alert, see asset-rules.ts)
     async findAll(companyCode: string, filter: AssetFilterDto) {
-        const rows = await this.prisma.asset.findMany({
-            where: { company: { code: companyCode }, ...filter },
-            orderBy: { assetCode: "asc" },
-            include: LIST_INCLUDE,
-        });
-        return rows.map(flatten);
+        const { warranty, ...where } = filter;
+        const [rows, today] = await Promise.all([
+            this.prisma.asset.findMany({ where: { company: { code: companyCode }, ...where }, orderBy: { assetCode: "asc" }, include: LIST_INCLUDE }),
+            this.settings.companyToday(companyCode),
+        ]);
+        const assets = rows.map((r) => flatten(r, today));
+        return warranty ? assets.filter((a) => a.warrantyAlert === warranty) : assets;
     }
 
     // One asset; 404 if missing or another company's
     async findOne(companyCode: string, id: string) {
         const row = await this.prisma.asset.findFirst({ where: { id, company: { code: companyCode } }, include: LIST_INCLUDE });
         if (!row) throw new NotFoundException("Asset not found");
-        return flatten(row);
+        return flatten(row, await this.settings.companyToday(companyCode));
     }
 
     // Adds an asset with the next free asset code
@@ -226,9 +231,11 @@ function toData(dto: AssetDto) {
 }
 
 // Flat shape for the front end: names next to the asset fields
-function flatten({ category, building, level, unit, ...a }: Prisma.AssetGetPayload<{ include: typeof LIST_INCLUDE }>) {
+// + warrantyDays / warrantyState / warrantyAlert from the company's "today"
+function flatten({ category, building, level, unit, ...a }: Prisma.AssetGetPayload<{ include: typeof LIST_INCLUDE }>, today: Date) {
     return {
         ...a,
+        ...warrantyInfo(a.warrantyExpiry, today, a.status),
         categoryName: category.name,
         categoryCode: category.code,
         categoryColor: category.color,

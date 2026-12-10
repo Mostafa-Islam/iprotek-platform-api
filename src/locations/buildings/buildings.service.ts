@@ -9,6 +9,7 @@ import { diffChanges } from "../../audit/audit-redact.js";
 import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { occupancyRate } from "../occupancy.js";
 import { UnitsService } from "../units/units.service.js";
 import type { CreateBuildingDto } from "./create-building.schema.js";
 import type { UpdateBuildingDto } from "./update-building.schema.js";
@@ -49,7 +50,7 @@ export class BuildingsService {
                 levelsCount: _count.levels,
                 unitsCount: _count.units,
                 occupiedUnits,
-                occupancyRate: _count.units ? Math.round((occupiedUnits / _count.units) * 100) : 0,
+                occupancyRate: occupancyRate(occupiedUnits, _count.units),
             };
         });
     }
