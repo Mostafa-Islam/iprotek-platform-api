@@ -19,8 +19,15 @@
  *          delete removes the stored files after the transaction commits.
  *          Create / edit / delete write an audit row with the same transaction (AuditService). The automatic
  *          Under Maintenance switch is not audited (the work order's timeline records it).
+ *          QR labels (Step 30), same scope rule as the asset files (allowsBuilding: "assigned" = my buildings):
+ *          - findByCode(): code → id for the /a/<code> scan link; unknown, another company's or outside the
+ *            scope → the same 404 (nothing leaks)
+ *          - labels(): rows for the print page; codes the user can't see are skipped (only their COUNT is returned)
+ *          - costs(): purchase + maintenance cost (labor + parts of the asset's own work orders, cancelled left out)
+ *            → only with work-orders.view AND scope all / assigned ("own" never sees company numbers), else { costs: null }
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { actorCan, allowsBuilding, DataScopeService } from "../../auth/data-scope.js";
 import type { Prisma } from "../../generated/prisma/client.js";
 import { withNameLabel, withPlaceLabel } from "../../audit/audit-labels.js";
 import { diffChanges } from "../../audit/audit-redact.js";
@@ -33,7 +40,9 @@ import { UnitsService } from "../../locations/units/units.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { warrantyInfo } from "./asset-rules.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
-import type { AssetDto, AssetFilterDto } from "./asset.schema.js";
+import { normalizeAssetCode, type AssetDto, type AssetFilterDto } from "./asset.schema.js";
+import { partsCost } from "../reports/report-math.js";
+import { workOrderScopeFilter } from "../work-orders/work-order-scope.js";
 
 // Shown when someone tries to set / clear Under Maintenance by hand
 const AUTO_STATUS_MESSAGE = "Under Maintenance is set automatically by work orders — it can't be changed by hand";
@@ -58,6 +67,7 @@ export class AssetsService {
         private readonly audit: AuditService, // core audit log
         private readonly settings: SettingsService, // core: company "today" (warranty)
         private readonly storage: StorageService, // core: files of a deleted asset
+        private readonly scopes: DataScopeService, // core: data scope (QR lookup, labels, costs)
     ) { }
 
     // Assets of the company, with optional filters (?warranty= = the warranty alert, see asset-rules.ts)
@@ -76,6 +86,66 @@ export class AssetsService {
         const row = await this.prisma.asset.findFirst({ where: { id, company: { code: companyCode } }, include: LIST_INCLUDE });
         if (!row) throw new NotFoundException("Asset not found");
         return flatten(row, await this.settings.companyToday(companyCode));
+    }
+
+    // ---------- QR labels (Step 30) ----------
+
+    // Scan link /a/<code> → the asset's id. Unknown code, another company's, or a building outside the
+    // user's scope → the SAME 404, so a scan never tells whether the code exists elsewhere
+    async findByCode(companyCode: string, userId: string, rawCode: string) {
+        const code = normalizeAssetCode(rawCode);
+        const asset = code
+            ? await this.prisma.asset.findFirst({ where: { assetCode: code, company: { code: companyCode } }, select: { id: true, buildingId: true } })
+            : null;
+        if (!asset || !allowsBuilding((await this.scopes.actor(userId)).scope, asset.buildingId)) throw new NotFoundException("Asset not found");
+        return { id: asset.id };
+    }
+
+    // Label rows in the order asked (codes already checked: 1–200, upper-case, no duplicates).
+    // Codes not found or outside the scope are left out; only how many is returned (never which ones).
+    async labels(companyCode: string, userId: string, codes: string[]) {
+        const [actor, rows] = await Promise.all([
+            this.scopes.actor(userId),
+            this.prisma.asset.findMany({
+                where: { assetCode: { in: codes }, company: { code: companyCode } },
+                select: { id: true, assetCode: true, name: true, buildingId: true, building: { select: { name: true } }, level: { select: { name: true } }, unit: { select: { number: true } } },
+            }),
+        ]);
+        const byCode = new Map(rows.filter((r) => allowsBuilding(actor.scope, r.buildingId)).map((r) => [r.assetCode, r]));
+        const labels = codes
+            .map((c) => byCode.get(c))
+            .filter((r) => r !== undefined)
+            .map((r) => ({ id: r.id, assetCode: r.assetCode, name: r.name, buildingName: r.building.name, levelName: r.level?.name ?? null, unitNumber: r.unit?.number ?? null }));
+        return { labels, skipped: codes.length - labels.length };
+    }
+
+    // Cost summary of one asset (asset page / scan view): purchase cost + maintenance cost of its own work orders
+    // (labor + parts, issued − returned at the frozen cost — the report's partsCost()). Cancelled work orders are
+    // left out (their parts went back to stock). SINGLE-mode PPM work orders listing several assets have no single
+    // asset → not counted (same rule as the assets report).
+    // { costs: null } = not for this user: needs work-orders.view, and scope "own" never sees company-wide numbers
+    // (wrapped in an object: Nest sends an empty body for a bare null)
+    async costs(companyCode: string, userId: string, id: string) {
+        const actor = await this.scopes.actor(userId);
+        const asset = await this.prisma.asset.findFirst({ where: { id, company: { code: companyCode } }, select: { id: true, buildingId: true, purchaseCost: true } });
+        if (!asset || !allowsBuilding(actor.scope, asset.buildingId)) throw new NotFoundException("Asset not found");
+        if (!actorCan(actor, "work-orders.view") || actor.scope.kind === "own") return { costs: null };
+
+        const orders = await this.prisma.workOrder.findMany({
+            where: { AND: [{ assetId: asset.id, company: { code: companyCode }, status: { not: "CANCELLED" } }, workOrderScopeFilter(actor.scope)] },
+            select: { laborCost: true, parts: { select: { quantity: true, returnedQuantity: true, unitCost: true } } },
+        });
+        const laborCost = round2(orders.reduce((sum, o) => sum + Number(o.laborCost ?? 0), 0));
+        const parts = round2(orders.reduce((sum, o) => sum + partsCost(o.parts), 0));
+        return {
+            costs: {
+                purchaseCost: asset.purchaseCost === null ? null : Number(asset.purchaseCost),
+                laborCost,
+                partsCost: parts,
+                maintenanceCost: round2(laborCost + parts),
+                workOrders: orders.length,
+            },
+        };
     }
 
     // Adds an asset with the next free asset code
@@ -215,6 +285,9 @@ export class AssetsService {
         if (category.type !== "ASSET") throw new BadRequestException("Select an asset category");
     }
 }
+
+// Money rounded to 2 decimals (QAR)
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 // Work orders on an asset: its own, and SINGLE-mode PPM work orders listing it
 const onAsset = (assetId: string): Prisma.WorkOrderWhereInput => ({ OR: [{ assetId }, { ppmAssets: { some: { id: assetId } } }] });

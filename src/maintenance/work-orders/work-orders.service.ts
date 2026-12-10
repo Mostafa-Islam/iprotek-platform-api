@@ -40,12 +40,13 @@ import { withNameLabel, withPlaceLabel } from "../../audit/audit-labels.js";
 import { diffChanges } from "../../audit/audit-redact.js";
 import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY, SYSTEM_ACTOR } from "../../audit/audit.types.js";
-import { actorCan, allowsBuilding, DataScopeService, scopeWhere, type Actor, type DataScope } from "../../auth/data-scope.js";
+import { actorCan, allowsBuilding, DataScopeService, type Actor } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { zonedMidnight } from "../../common/time-zone.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { StorageService } from "../../common/storage/storage.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { workOrderScopeFilter } from "./work-order-scope.js";
 import type { SettingValue } from "../../settings/settings.registry.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { AssetsService } from "../assets/assets.service.js";
@@ -162,13 +163,9 @@ const PARTS_STATUSES = ["OPEN", "IN_PROGRESS", "ON_HOLD"] as const;
 const toDate = (d?: string | null) => (d ? new Date(d) : null);
 const sameDay = (a: Date | null, b: Date | null) => (a?.toISOString().slice(0, 10) ?? null) === (b?.toISOString().slice(0, 10) ?? null);
 
-// Data scope → Prisma filter for work orders ("own" without a staff record matches nothing).
-// Exported for the parts pages (work orders listed next to a part follow the same scope).
-export const workOrderScopeFilter = (scope: DataScope): Prisma.WorkOrderWhereInput =>
-    scopeWhere<Prisma.WorkOrderWhereInput>(scope, {
-        byBuildings: (ids) => ({ buildingId: { in: ids } }),
-        byOwn: ({ staffId }) => (staffId ? { assignees: { some: { id: staffId } } } : { id: { in: [] } }),
-    }) ?? {};
+// The work-order data-scope filter lives in work-order-scope.ts (no circular import with AssetsService);
+// re-exported here so the existing callers (parts, reports, dashboard) keep their import
+export { workOrderScopeFilter };
 
 // The company's clock for the list filters: today (UTC-midnight date) and the instant this month started (time zone)
 export type WorkOrderClock = { today: Date; monthStart: Date };

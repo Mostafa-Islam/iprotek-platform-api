@@ -3,7 +3,12 @@
  * Purpose: Asset routes (Maintenance module).
  *          GET    /assets?buildingId=&levelId=&unitId=&categoryId=&status=&criticality=
  *                                → list (filters optional)                (assets.view)
+ *          GET    /assets/by-code/:code → { id } for the QR scan link /a/<code>   (assets.view; 404 = unknown,
+ *                                  another company's or outside the data scope — Step 30)
+ *          GET    /assets/labels?codes=AST-00001,… → label rows (1–200, else 400) + skipped count (assets.view)
  *          GET    /assets/:id    → one asset                              (assets.view)
+ *          GET    /assets/:id/costs → { costs } purchase + maintenance cost, or { costs: null } (assets.view; numbers only with
+ *                                  work-orders.view and scope all / assigned)
  *          POST   /assets        → add (AST-00001 generated)              (assets.create)
  *          PATCH  /assets/:id    → edit (also status, location)           (assets.edit)
  *          DELETE /assets/:id    → delete (stored files removed after)    (assets.delete)
@@ -22,7 +27,16 @@ import { RequirePermission } from "../../auth/require-permission.decorator.js";
 import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { streamStoredFile, type UploadedFile } from "../../common/storage/uploads.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
-import { assetFilterSchema, assetSchema, MAX_ASSET_DOCUMENT_BYTES, MAX_ASSET_FILES, type AssetDto, type AssetFilterDto } from "./asset.schema.js";
+import {
+    assetFilterSchema,
+    assetLabelsQuerySchema,
+    assetSchema,
+    MAX_ASSET_DOCUMENT_BYTES,
+    MAX_ASSET_FILES,
+    type AssetDto,
+    type AssetFilterDto,
+    type AssetLabelsQueryDto,
+} from "./asset.schema.js";
 import { AssetFilesService } from "./asset-files.service.js";
 import { AssetsService } from "./assets.service.js";
 import { RequireModule } from "../../subscriptions/require-module.decorator.js";
@@ -41,6 +55,28 @@ export class AssetsController {
     @Get()
     findAll(@CurrentCompany() companyCode: string, @Query(new ZodValidationPipe(assetFilterSchema)) filter: AssetFilterDto) {
         return this.assets.findAll(companyCode, filter);
+    }
+
+    // ---------- QR labels (Step 30) — declared before ":id" ----------
+
+    // Scan link: code → id (the code is checked by the service: anything odd → 404, never 400)
+    @RequirePermission("assets.view")
+    @Get("by-code/:code")
+    findByCode(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("code") code: string) {
+        return this.assets.findByCode(companyCode, user.sub, code);
+    }
+
+    // Label rows for the print page (no cost on labels)
+    @RequirePermission("assets.view")
+    @Get("labels")
+    labels(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Query(new ZodValidationPipe(assetLabelsQuerySchema)) query: AssetLabelsQueryDto) {
+        return this.assets.labels(companyCode, user.sub, query.codes);
+    }
+
+    @RequirePermission("assets.view")
+    @Get(":id/costs")
+    costs(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string) {
+        return this.assets.costs(companyCode, user.sub, id);
     }
 
     @RequirePermission("assets.view")

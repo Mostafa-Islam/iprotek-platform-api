@@ -4,6 +4,7 @@
  *          Optional fields accept null = "clear this field". Dates are "YYYY-MM-DD", cost is QAR.
  *          The asset code (AST-00001) is NOT in the body: the API generates it.
  *          Location: building required, level and unit optional (unit needs its level).
+ *          QR labels (Step 30): asset code lookup (junk → 404) and the label list (1–200 codes).
  */
 import { z } from "zod";
 
@@ -47,6 +48,32 @@ export const assetFilterSchema = z.object({
     warranty: z.enum(["soon", "expired"]).optional(), // warrantyAlert (asset-rules.ts): assets in use only
 });
 
+// ---------- QR labels (Step 30) ----------
+
+// An asset code as printed on a label (AST-00001); read case-insensitively and stored upper-case
+const ASSET_CODE = /^[A-Z0-9]{1,10}-\d{1,10}$/;
+export const MAX_LABELS = 200;
+
+// GET /assets/by-code/:code — a code that can't exist is "not found" (never a 400), so a scanned
+// junk QR ends on the normal "not found" page. Returns null when it doesn't look like a code.
+export const normalizeAssetCode = (raw: string): string | null => {
+    const code = raw.trim().toUpperCase();
+    return ASSET_CODE.test(code) ? code : null;
+};
+
+// GET /assets/labels?codes=AST-00001,AST-00002 → 1–200 different codes, in the order given
+export const assetLabelsQuerySchema = z.object({
+    codes: z
+        .string("Choose at least one asset")
+        .transform((s) => [...new Set(s.split(",").map((c) => c.trim().toUpperCase()).filter(Boolean))])
+        .pipe(
+            z
+                .array(z.string().regex(ASSET_CODE, "Unknown asset code format"))
+                .min(1, "Choose at least one asset")
+                .max(MAX_LABELS, `At most ${MAX_LABELS} labels per print — narrow the filter or select fewer assets`),
+        ),
+});
+
 // ---------- Files (Step 29) ----------
 
 // Photos (JPG / PNG / WebP) 5 MB, documents (PDF) 10 MB, at most 20 files per asset — checked by the shared
@@ -58,3 +85,4 @@ export const MAX_ASSET_DOCUMENT_BYTES = 10 * 1024 * 1024;
 // TypeScript types made from the schemas
 export type AssetDto = z.infer<typeof assetSchema>;
 export type AssetFilterDto = z.infer<typeof assetFilterSchema>;
+export type AssetLabelsQueryDto = z.infer<typeof assetLabelsQuerySchema>;
