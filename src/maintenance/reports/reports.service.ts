@@ -1,7 +1,8 @@
 /**
  * File: src/maintenance/reports/reports.service.ts
- * Purpose: The 6 Maintenance reports, computed in the API (Maintenance module):
- *          work orders summary, technician performance, PPM compliance, assets, spare parts, work requests.
+ * Purpose: The 7 Maintenance reports, computed in the API (Maintenance module):
+ *          work orders summary, technician performance, PPM compliance, assets, spare parts, work requests,
+ *          contractor defects (DLP, Step 36: defects reported in the period, defectScopeFilter, contractor performance).
  *          - Every query is filtered by the company AND the user's data scope, with the SAME filters as the lists:
  *            work orders → workOrderScopeFilter (PPM work orders and parts used too), work requests →
  *            workRequestScopeFilter, assets → assigned buildings / "own" = assets on my work orders.
@@ -13,19 +14,36 @@
  *          - Every report returns the shared ReportResult shape; export() turns it into Excel and logs an EXPORT row.
  */
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
-import type { AssetStatus, Prisma, WorkOrderStatus, WorkRequestStatus } from "../../generated/prisma/client.js";
+import type { AssetStatus, DefectStatus, Prisma, WorkOrderStatus, WorkRequestStatus } from "../../generated/prisma/client.js";
 import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { DataScopeService, type Actor } from "../../auth/data-scope.js";
 import { zonedDayRange } from "../../common/time-zone.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
+import { defectScopeFilter } from "../defects/defect-scope.js";
+import { isDefectOverdue } from "../defects/defect-rules.js";
+import { DEFECT_STATUS_LABEL } from "../defects/defect-status.js";
 import { round2, stockStatus, UNIT_LABEL } from "../parts/stock-math.js";
 import { STATUS_LABEL } from "../work-orders/work-order-status.js";
 import { workOrderScopeFilter } from "../work-orders/work-orders.service.js";
 import { REQUEST_STATUS_LABEL } from "../work-requests/work-request-status.js";
 import { workRequestScopeFilter } from "../work-requests/work-requests.service.js";
-import { averageHours, countBy, isFinished, isOpen, isOverdue, partsCost, percent, ppmCompliance, technicianPerformance } from "./report-math.js";
+import {
+    averageHours,
+    contractorPerformance,
+    countBy,
+    defectFigures,
+    isFinished,
+    isOpen,
+    isOverdue,
+    maintenanceCost,
+    partsCost,
+    percent,
+    ppmCompliance,
+    technicianPerformance,
+    type DefectReportRow,
+} from "./report-math.js";
 import type { ReportKey, ReportFilterDto } from "./reports.schema.js";
 import type { ReportCell, ReportResult, ReportTable } from "./report.types.js";
 import { buildReportWorkbook } from "./reports-xlsx.js";
@@ -46,7 +64,10 @@ const REPORT_TITLE: Record<ReportKey, string> = {
     assets: "Assets",
     parts: "Spare Parts",
     "work-requests": "Work Requests",
+    defects: "Contractor Defects (DLP)",
 };
+
+const SEVERITY_LABEL: Record<string, string> = { LOW: "Low", MEDIUM: "Medium", HIGH: "High", CRITICAL: "Critical" };
 
 // Everything a report needs about the request
 type Ctx = {
@@ -82,12 +103,14 @@ export class ReportsService {
             ...(scope.kind === "assigned" ? { buildings: { some: { id: { in: scope.buildingIds } } } } : {}),
             ...(scope.kind === "own" ? { id: actor.staffId ?? "" } : {}),
         };
-        const [buildings, categories, technicians] = await Promise.all([
+        const [buildings, categories, technicians, contractors] = await Promise.all([
             this.prisma.building.findMany({ where: buildingWhere, orderBy: { code: "asc" }, select: { id: true, code: true, name: true } }),
             this.prisma.category.findMany({ where: { companyId }, orderBy: { name: "asc" }, select: { id: true, name: true, type: true } }),
             this.prisma.staff.findMany({ where: staffWhere, orderBy: { name: "asc" }, select: { id: true, name: true, employeeId: true } }),
+            // Contractors = vendors with a DLP period (defects report, Step 36)
+            this.prisma.vendor.findMany({ where: { companyId, dlpPeriods: { some: {} } }, orderBy: { name: "asc" }, select: { id: true, name: true, vendorCode: true } }),
         ]);
-        return { buildings, categories, technicians };
+        return { buildings, categories, technicians, contractors };
     }
 
     // One report as data
@@ -100,6 +123,7 @@ export class ReportsService {
             assets: () => this.assets(ctx),
             parts: () => this.parts(ctx),
             "work-requests": () => this.workRequests(ctx),
+            defects: () => this.defects(ctx),
         }[key];
         const body = await build();
         return { key, title: REPORT_TITLE[key], generatedAt: new Date().toISOString(), timeZone: ctx.tz, filters: ctx.filterLabels, ...body };
@@ -556,6 +580,123 @@ export class ReportsService {
         };
     }
 
+    // ---------- 7. Contractor defects (DLP, Step 36) ----------
+
+    // Defects REPORTED in the period (plain dates), in the defect scope: figures per contractor (report-math), overdue list
+    private async defects(ctx: Ctx) {
+        this.assertStatus(ctx, Object.keys(DEFECT_STATUS_LABEL));
+        const { filter } = ctx;
+        const rows = await this.prisma.defect.findMany({
+            where: {
+                AND: [
+                    { companyId: ctx.companyId, reportedOn: { gte: plain(filter.from), lte: plain(filter.to) } },
+                    defectScopeFilter(ctx.actor.scope),
+                    filter.buildingId ? { buildingId: filter.buildingId } : {},
+                    filter.categoryId ? { categoryId: filter.categoryId } : {},
+                    filter.vendorId ? { vendorId: filter.vendorId } : {},
+                    filter.status ? { status: filter.status as DefectStatus } : {},
+                ],
+            },
+            orderBy: { defectNumber: "asc" },
+            select: {
+                id: true,
+                defectNumber: true,
+                title: true,
+                status: true,
+                severity: true,
+                eligible: true,
+                eligibilityOverridden: true,
+                reportedOn: true,
+                sentAt: true,
+                targetDate: true,
+                rectifiedAt: true,
+                reopenCount: true,
+                backCharge: true,
+                categoryId: true,
+                building: { select: { name: true } },
+                unit: { select: { number: true } },
+                vendor: { select: { name: true } },
+                workOrder: { select: { status: true, laborCost: true, parts: { select: { quantity: true, returnedQuantity: true, unitCost: true } } } },
+            },
+        });
+        const categories = await this.categoryNames(ctx.companyId);
+
+        // The pure rows of report-math (rectified day in the company time zone; back-charge = the work order's cost)
+        const math: DefectReportRow[] = rows.map((d) => ({
+            vendorName: d.vendor?.name ?? null,
+            status: d.status,
+            sentAt: d.sentAt,
+            targetDate: d.targetDate,
+            rectifiedAt: d.rectifiedAt,
+            rectifiedOn: d.rectifiedAt ? localDate(d.rectifiedAt, ctx.tz) : null,
+            reopenCount: d.reopenCount,
+            backCharge: d.backCharge,
+            backChargeCost: d.backCharge && d.workOrder ? maintenanceCost([d.workOrder]).total : 0,
+        }));
+        const total = defectFigures(math, ctx.today);
+        const perContractor = contractorPerformance(math, ctx.today);
+        const place = (d: (typeof rows)[number]) => [d.building.name, d.unit?.number].filter(Boolean).join(" / ");
+        const eligibility = (d: (typeof rows)[number]) => (d.eligible === null ? "Not assessed" : d.eligible ? "Eligible" : "Not eligible") + (d.eligibilityOverridden ? " (override)" : "");
+        const overdue = rows.filter((d) => isDefectOverdue(d.status, d.targetDate, ctx.today));
+        const daysLate = (target: Date) => Math.round((ctx.today.getTime() - target.getTime()) / 86_400_000);
+
+        return {
+            kpis: [
+                { label: "Reported", value: rows.length, type: "number" as const, hint: "In the period" },
+                { label: "Eligible (DLP)", value: rows.filter((d) => d.eligible === true).length, type: "number" as const, hint: `${rows.filter((d) => d.eligible === false).length} not eligible · ${rows.filter((d) => d.eligible === null).length} not assessed`, tone: "teal" as const },
+                { label: "With contractors", value: total.open, type: "number" as const, hint: "Sent, inspected, reopened or rectified", tone: "indigo" as const },
+                { label: "Overdue", value: total.overdue, type: "number" as const, hint: "Past the fix-by date", tone: total.overdue ? ("danger" as const) : ("success" as const) },
+                { label: "Fixed within target", value: total.withinTarget, type: "percent" as const, hint: `${total.rectified} rectified`, tone: "success" as const },
+                { label: "Avg days to rectify", value: total.avgDaysToRectify, type: "number" as const, hint: "Sent → rectified" },
+                { label: "Back-charge cost", value: total.backChargeCost, type: "money" as const, hint: `${total.backCharged} back-charged defect(s)`, tone: "warning" as const },
+            ],
+            bars: [
+                { title: "Sent per contractor", items: perContractor.map((c) => ({ label: c.contractor, value: c.sent })) },
+                { title: "By status", items: countBy(rows, (d) => DEFECT_STATUS_LABEL[d.status]) },
+                { title: "By category", items: countBy(rows, (d) => (d.categoryId ? (categories.get(d.categoryId) ?? "—") : "No category")) },
+                { title: "By severity", items: countBy(rows, (d) => SEVERITY_LABEL[d.severity]) },
+            ],
+            tables: [
+                table(
+                    "Contractor performance",
+                    [
+                        ["contractor", "Contractor"], ["sent", "Sent", "number"], ["open", "Open", "number"], ["overdue", "Overdue", "number"], ["rectified", "Rectified", "number"],
+                        ["withinTarget", "Within target", "percent"], ["avgDaysToRectify", "Avg days to rectify", "number"], ["reopened", "Reopened", "number"],
+                        ["backCharged", "Back-charged", "number"], ["backChargeCost", "Back-charge cost", "money"],
+                    ],
+                    perContractor,
+                    "Defects reported in the period that were sent to each contractor",
+                ),
+                table(
+                    "Overdue defects",
+                    [["defectNumber", "Defect", "text", "href"], ["title", "Title"], ["place", "Place"], ["contractor", "Contractor"], ["targetDate", "Fix by"], ["daysLate", "Days late", "number"]],
+                    overdue
+                        .sort((a, b) => a.targetDate!.getTime() - b.targetDate!.getTime())
+                        .map((d) => ({ href: `/defects/${d.id}`, defectNumber: d.defectNumber, title: d.title, place: place(d), contractor: d.vendor?.name ?? "—", targetDate: isoDate(d.targetDate!), daysLate: daysLate(d.targetDate!) })),
+                ),
+                table(
+                    "Defects",
+                    [
+                        ["defectNumber", "Defect", "text", "href"], ["title", "Title"], ["place", "Place"], ["severity", "Severity"], ["status", "Status"], ["eligibility", "DLP"],
+                        ["contractor", "Contractor"], ["reportedOn", "Reported"], ["targetDate", "Fix by"],
+                    ],
+                    rows.map((d) => ({
+                        href: `/defects/${d.id}`,
+                        defectNumber: d.defectNumber,
+                        title: d.title,
+                        place: place(d),
+                        severity: SEVERITY_LABEL[d.severity],
+                        status: DEFECT_STATUS_LABEL[d.status] + (d.backCharge ? " (back-charge)" : ""),
+                        eligibility: eligibility(d),
+                        contractor: d.vendor?.name ?? "—",
+                        reportedOn: isoDate(d.reportedOn),
+                        targetDate: d.targetDate ? isoDate(d.targetDate) : null,
+                    })),
+                ),
+            ],
+        };
+    }
+
     // ---------- Helpers ----------
 
     // Actor, company, time zone, today, the timestamp range and the readable filters
@@ -568,14 +709,16 @@ export class ReportsService {
         ]);
         const tz = general.timezone;
         const labels = [{ label: "Period", value: `${filter.from} to ${filter.to}` }];
-        const [building, category, staff] = await Promise.all([
+        const [building, category, staff, vendor] = await Promise.all([
             filter.buildingId ? this.prisma.building.findFirst({ where: { id: filter.buildingId, companyId }, select: { name: true } }) : null,
             filter.categoryId ? this.prisma.category.findFirst({ where: { id: filter.categoryId, companyId }, select: { name: true } }) : null,
             filter.staffId ? this.prisma.staff.findFirst({ where: { id: filter.staffId, companyId }, select: { name: true } }) : null,
+            filter.vendorId ? this.prisma.vendor.findFirst({ where: { id: filter.vendorId, companyId }, select: { name: true } }) : null,
         ]);
         if (building) labels.push({ label: "Building", value: building.name });
         if (category) labels.push({ label: "Category", value: category.name });
         if (staff) labels.push({ label: "Technician", value: staff.name });
+        if (vendor) labels.push({ label: "Contractor", value: vendor.name });
         if (filter.status) labels.push({ label: "Status", value: filter.status });
         if (actor.scope.kind !== "all") labels.push({ label: "Data scope", value: actor.scope.kind === "assigned" ? "My buildings" : "My own work" });
         return { companyId, actor, tz, today, todayIso: isoDate(today), range: zonedDayRange(filter.from, filter.to, tz), filter, filterLabels: labels };

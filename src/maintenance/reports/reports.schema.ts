@@ -6,8 +6,8 @@
  */
 import { z } from "zod";
 
-// The 6 reports (same keys as the front end features/maintenance/reports/catalog.ts)
-export const REPORT_KEYS = ["work-orders", "technicians", "ppm", "assets", "parts", "work-requests"] as const;
+// The 7 reports (same keys as the front end features/reports/catalog.ts); "defects" = Contractor Defects (DLP, Step 36)
+export const REPORT_KEYS = ["work-orders", "technicians", "ppm", "assets", "parts", "work-requests", "defects"] as const;
 export type ReportKey = (typeof REPORT_KEYS)[number];
 export const reportKeySchema = z.enum(REPORT_KEYS, "Unknown report");
 
@@ -25,6 +25,7 @@ export const reportFilterSchema = z
         categoryId: z.uuid().optional(),
         status: z.string().regex(/^[A-Z_]{2,30}$/, "Unknown status").optional(),
         staffId: z.uuid().optional(), // technician
+        vendorId: z.uuid().optional(), // contractor (defects report)
         period: z.enum(["week", "month"]).default("month"), // PPM compliance buckets
     })
     .refine((f) => f.from <= f.to, { message: "The end date must be on or after the start date", path: ["to"] })

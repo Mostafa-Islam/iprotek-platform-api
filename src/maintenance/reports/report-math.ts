@@ -3,10 +3,13 @@
  * Purpose: Pure maths of the reports (Maintenance module), unit-tested in report-math.spec.ts:
  *          averages of durations (hours), percentages, overdue, counting by a key, period buckets (week / month),
  *          PPM compliance per period, technician performance, work-request timings, net parts cost of a line,
- *          maintenance cost of work orders (labor + parts — asset costs card and the unit / building history).
+ *          maintenance cost of work orders (labor + parts — asset costs card and the unit / building history),
+ *          DLP contractor figures (Step 36: sent, open, overdue, fixed within the fix-by date, days to rectify, back-charges).
  *          ReportsService loads the rows (data scope + company applied in the query) and calls these.
  *          Dates: plain dates are "YYYY-MM-DD" strings (company time zone); instants are Date objects.
  */
+import type { DefectStatus } from "../../generated/prisma/client.js";
+import { isDefectOverdue } from "../defects/defect-rules.js";
 import { lineCost } from "../parts/stock-math.js";
 
 export const HOUR_MS = 60 * 60 * 1000;
@@ -169,4 +172,62 @@ export function maintenanceCost(orders: CostedWorkOrder[]): { laborCost: number;
     const laborCost = Math.round(counted.reduce((sum, o) => sum + Number(o.laborCost ?? 0), 0) * 100) / 100;
     const parts = Math.round(counted.reduce((sum, o) => sum + partsCost(o.parts), 0) * 100) / 100;
     return { laborCost, partsCost: parts, total: Math.round((laborCost + parts) * 100) / 100, workOrders: counted.length };
+}
+
+// ---------- DLP defects (Step 36): contractor performance ----------
+
+// One defect as the "Contractor Defects" report needs it (rectifiedOn = the rectified day in the company time zone)
+export type DefectReportRow = {
+    vendorName: string | null; // the contractor it was sent to (null = never sent)
+    status: string;
+    sentAt: Date | null;
+    targetDate: Date | null; // plain date (UTC midnight)
+    rectifiedAt: Date | null;
+    rectifiedOn: string | null; // "YYYY-MM-DD"
+    reopenCount: number;
+    backCharge: boolean;
+    backChargeCost: number; // maintenanceCost of the back-charge work order (0 otherwise)
+};
+
+export type DefectFigures = {
+    sent: number; // ever sent to a contractor
+    open: number; // with the contractor or waiting for our check (SENT / INSPECTED / REOPENED / RECTIFIED)
+    overdue: number; // isDefectOverdue (the list's rule)
+    rectified: number; // rectified at least once (RECTIFIED / CLOSED…)
+    withinTarget: number | null; // % of the rectified ones fixed on or before the fix-by date
+    avgDaysToRectify: number | null; // sent → rectified, days (1 decimal)
+    reopened: number;
+    backCharged: number;
+    backChargeCost: number; // QAR
+};
+
+const WAITING_ON_CONTRACTOR = ["SENT", "INSPECTED", "REOPENED", "RECTIFIED"];
+
+// THE contractor figures of a set of defects (the totals and each contractor's row use the same function)
+export function defectFigures(rows: DefectReportRow[], today: Date): DefectFigures {
+    const sent = rows.filter((r) => r.sentAt);
+    const rectified = sent.filter((r) => r.rectifiedAt);
+    const onTime = rectified.filter((r) => r.targetDate && r.rectifiedOn && r.rectifiedOn <= iso(r.targetDate));
+    const hours = averageHours(rectified.map((r) => ({ from: r.sentAt!, to: r.rectifiedAt })));
+    const charged = rows.filter((r) => r.backCharge);
+    return {
+        sent: sent.length,
+        open: rows.filter((r) => WAITING_ON_CONTRACTOR.includes(r.status)).length,
+        overdue: rows.filter((r) => isDefectOverdue(r.status as DefectStatus, r.targetDate, today)).length,
+        rectified: rectified.length,
+        withinTarget: percent(onTime.length, rectified.length),
+        avgDaysToRectify: hours === null ? null : round1(hours / 24),
+        reopened: rows.filter((r) => r.reopenCount > 0).length,
+        backCharged: charged.length,
+        backChargeCost: Math.round(charged.reduce((sum, r) => sum + r.backChargeCost, 0) * 100) / 100,
+    };
+}
+
+// One row per contractor (defects never sent are left out), most defects first
+export function contractorPerformance(rows: DefectReportRow[], today: Date): (DefectFigures & { contractor: string })[] {
+    const byVendor = new Map<string, DefectReportRow[]>();
+    for (const r of rows) if (r.vendorName) byVendor.set(r.vendorName, [...(byVendor.get(r.vendorName) ?? []), r]);
+    return [...byVendor.entries()]
+        .map(([contractor, list]) => ({ contractor, ...defectFigures(list, today) }))
+        .sort((a, b) => b.sent - a.sent || a.contractor.localeCompare(b.contractor));
 }

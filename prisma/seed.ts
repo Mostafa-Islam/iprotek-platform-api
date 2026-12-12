@@ -25,6 +25,10 @@
  *          Tenant appointments (Step 35): PPM-0009 "needs a tenant appointment" on the resident login's unit (an older visit
  *          DONE, the next one PROPOSED for the resident to confirm), a resident-requested change, a NO_ACCESS visit with its
  *          new TO_BOOK one (work order on hold), a visit CONFIRMED for today (technician Rajesh Kumar) and one to book.
+ *          DLP tracking (Step 36): 8 defect categories, a main contractor (VEN-0007), DLP-0001 Pearl Tower (whole building,
+ *          ends in 50 days → "Ending soon"), DLP-0002 Lusail Residence levels 01–03 (MEP contractor, ended 60 days ago, not
+ *          closed → "Ended"), 10 defects in every state (to assess — from the resident login's request —, eligible, overdue,
+ *          inspected, rectified, closed, reopened, not eligible by override, converted after the DLP ended, back-charged).
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -45,6 +49,7 @@ import { createDefaultRoles, unknownDefaultPermissions } from "../src/roles/defa
 import { addDays, indexOnOrAfter, isoDate, occurrence, type FrequencyUnit } from "../src/maintenance/ppm/ppm-schedule.js";
 import { applyMove, UNIT_LABEL, type StockLevels, type StockMove } from "../src/maintenance/parts/stock-math.js";
 import { zonedMidnight } from "../src/common/time-zone.js";
+import { dayText } from "../src/maintenance/dlp-periods/dlp-rules.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -115,6 +120,9 @@ async function main() {
         const where = { company: { code } };
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
+        // DLP (Step 36): defects point to work orders, periods and vendors (NoAction) → before them
+        await prisma.defect.deleteMany({ where });
+        await prisma.dlpPeriod.deleteMany({ where });
         await prisma.workOrder.deleteMany({ where });
         await prisma.ppmPlan.deleteMany({ where });
         await prisma.part.deleteMany({ where });
@@ -239,6 +247,7 @@ async function main() {
     const ppm = await seedPpm(company.id);
     const stock = await seedParts(company.id);
     const visits = await seedAppointments(company.id, resident);
+    const dlp = await seedDlp(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -248,6 +257,7 @@ async function main() {
             `${ppm.plans + 1} PPM plans, ${stock.vendors} vendors, ${stock.stores} stores, ${stock.parts} parts (${stock.issued} issued on work orders), ` +
             `${visits.appointments} tenant appointments (+${visits.workOrders} work orders)`,
     );
+    console.log(`DLP (Step 36): ${dlp.periods} DLP periods (DLP-0001 ending in 50 days, DLP-0002 ended), ${dlp.defects} defects (+${dlp.workOrders} work orders, 1 from the resident's request)`);
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------
@@ -666,6 +676,15 @@ const OTHER_CATEGORIES: { type: CategoryType; code: string; name: string; color:
     { type: "PM", code: "PSERV", name: "Preventive Servicing", color: "success" },
     { type: "PM", code: "CALIB", name: "Calibration", color: "purple" },
     { type: "PM", code: "OTH", name: "Others", color: "primary" },
+    // Defects after handover, by trade (DLP tracking, Step 36)
+    { type: "DEFECT", code: "CIVIL", name: "Civil & Structural", color: "indigo" },
+    { type: "DEFECT", code: "WATER", name: "Waterproofing & Leaks", color: "primary" },
+    { type: "DEFECT", code: "ELEC", name: "MEP – Electrical", color: "warning" },
+    { type: "DEFECT", code: "PLMB", name: "MEP – Plumbing & Drainage", color: "teal" },
+    { type: "DEFECT", code: "HVAC", name: "HVAC", color: "success" },
+    { type: "DEFECT", code: "FIN", name: "Finishes (paint, tiles, joinery)", color: "purple" },
+    { type: "DEFECT", code: "FACADE", name: "Doors, Windows & Façade", color: "indigo" },
+    { type: "DEFECT", code: "FIRE", name: "Fire & Life Safety", color: "danger" },
 ];
 
 const SUPPLIERS = ["Al Jazeera Technical Services", "Qatar Engineering Supplies", "Doha MEP Trading", "Gulf Facility Solutions"];
@@ -1839,4 +1858,317 @@ async function seedAppointments(companyId: string, resident: ResidentLogin) {
     ] });
 
     return { appointments, workOrders };
+}
+
+// ---------- DLP tracking (Step 36, Maintenance module) ----------
+
+// The same date n months earlier (end date → handover date of a 12-month DLP)
+const monthsBefore = (d: Date, months: number) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - months, d.getUTCDate()));
+
+type DefectSeed = {
+    title: string;
+    description: string;
+    cat: string; // DEFECT category code
+    severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+    place: { buildingId: string; levelId: string | null; unitId: string | null };
+    source: "STAFF" | "RESIDENT" | "INSPECTION";
+    reporter: { name: string; staffId?: string; residentId?: string };
+    reported: number; // days from today (≤ 0)
+    status: "REPORTED" | "ELIGIBLE" | "NOT_ELIGIBLE" | "SENT" | "INSPECTED" | "RECTIFIED" | "REOPENED" | "CLOSED" | "CONVERTED" | "CANCELLED";
+    rule: { eligible: boolean; reason: string }; // what the DLP rule said (the API computes the same)
+    decision?: { eligible: boolean; periodId: string | null; override?: string; reason?: string }; // assessed
+    contractor?: { vendorId: string; sent: number; target: number }; // sent (days from today)
+    rectified?: number;
+    closed?: number;
+    reopenCount?: number;
+    backCharge?: boolean;
+    workOrderId?: string;
+    timeline: [("CREATED" | "UPDATED" | "STATUS_CHANGED" | "INSPECTION" | "COMMENT"), string, number, "office" | "tech" | "system"][]; // type, message, day, who
+};
+
+async function seedDlp(companyId: string, resident: ResidentLogin) {
+    const HOUR = 3_600_000;
+    const at = (days: number, hour = 9) => new Date(fromToday(days).getTime() + (hour - 3) * HOUR); // Doha office hours
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const rajesh = await prisma.staff.findFirstOrThrow({ where: { companyId, employeeId: "EMP-0001" }, select: { id: true, name: true, userId: true } });
+    const pearl = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-001" }, select: { id: true } });
+    const lusail = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-003" }, select: { id: true } });
+    const cat = async (code: string) => (await prisma.category.findFirstOrThrow({ where: { companyId, type: "DEFECT", code }, select: { id: true } })).id;
+    const woCat = await prisma.category.findFirst({ where: { companyId, type: "WORK_ORDER", code: "REP" }, select: { id: true } });
+
+    // ---------- Contractors: a new main contractor + the HVAC vendor as Lusail's MEP subcontractor ----------
+    const vendorCodes = await prisma.vendor.findMany({ where: { companyId }, select: { vendorCode: true } });
+    const services = await prisma.category.findMany({ where: { companyId, type: "WORK_ORDER", code: { in: ["REP", "INSP"] } }, select: { id: true } });
+    const main = await prisma.vendor.create({
+        data: {
+            companyId,
+            vendorCode: `VEN-${String(vendorCodes.length + 1).padStart(4, "0")}`,
+            name: "Qatar Building Contractors W.L.L.",
+            contactPerson: "Khalid Al-Mansoori",
+            phone: "+974 44412007",
+            email: "dlp@qbc.qa",
+            crNumber: "189012",
+            address: "Lusail Expressway, Lusail",
+            notes: "Main contractor of Pearl Tower — Defect Liability Period after handover",
+            services: { connect: services },
+        },
+        select: { id: true, name: true },
+    });
+    const mep = await prisma.vendor.findFirstOrThrow({ where: { companyId, name: "Gulf Breeze HVAC Contracting" }, select: { id: true, name: true } });
+
+    // ---------- Periods (relative to today: one ending soon, one ended but not closed) ----------
+    const end1 = fromToday(50);
+    const p1 = await prisma.dlpPeriod.create({
+        data: {
+            companyId,
+            code: "DLP-0001",
+            buildingId: pearl.id,
+            vendorId: main.id,
+            contractRef: "TOC-PRL-2025-001",
+            handoverDate: monthsBefore(end1, 12),
+            endDate: end1,
+            retentionAmount: 450000,
+            retentionNotes: "5 % of the contract — half released at handover, half after the end-of-DLP inspection",
+            notes: "Whole building incl. common areas. Joint end-of-DLP inspection to plan before the end date.",
+            createdById: admin.id,
+        },
+        select: { id: true },
+    });
+    const end2 = fromToday(-60);
+    const lusailLevels = await prisma.level.findMany({ where: { buildingId: lusail.id, code: { in: ["01", "02", "03"] } }, select: { id: true } });
+    await prisma.dlpPeriod.create({
+        data: {
+            companyId,
+            code: "DLP-0002",
+            buildingId: lusail.id,
+            vendorId: mep.id,
+            contractRef: "MEP-LR-2025-07",
+            handoverDate: monthsBefore(end2, 12),
+            endDate: end2,
+            retentionAmount: 120000,
+            retentionNotes: "MEP works, levels 01–03 — retention still held",
+            createdById: admin.id,
+            levels: { connect: lusailLevels },
+        },
+    });
+    const covered = `Covered by DLP-0001 (${main.name}) until ${dayText(end1)}`;
+
+    // ---------- Places: 8 apartments of Pearl Tower (not the resident's), the lobby, one Lusail unit on level 02 ----------
+    const pearlUnits = await prisma.unit.findMany({
+        where: { buildingId: pearl.id, category: "UNIT", type: "apartment", id: { not: resident.unitId } },
+        orderBy: { number: "asc" },
+        take: 8,
+        select: { id: true, levelId: true },
+    });
+    const lobby = await prisma.unit.findFirstOrThrow({ where: { buildingId: pearl.id, number: "A-G01" }, select: { id: true, levelId: true } });
+    const lusailUnit = await prisma.unit.findFirstOrThrow({ where: { buildingId: lusail.id, category: "UNIT", level: { code: "02" } }, orderBy: { number: "asc" }, select: { id: true, levelId: true } });
+    const inPearl = (u: { id: string; levelId: string }) => ({ buildingId: pearl.id, levelId: u.levelId, unitId: u.id });
+
+    // ---------- Work orders: one after the DLP ended (we fix it), one back-charge ----------
+    const woUsed = await prisma.workOrder.findMany({ where: { companyId }, select: { woNumber: true } });
+    let woCounter = Math.max(0, ...woUsed.map((w) => Number(w.woNumber.slice(3))));
+    const workOrder = async (o: { title: string; place: DefectSeed["place"]; status: WorkOrderStatus; created: number; laborCost?: number; note: string }) => {
+        const woNumber = `WO-${String(++woCounter).padStart(6, "0")}`;
+        const createdAt = at(o.created, 10);
+        const done = o.status === "COMPLETED";
+        return prisma.workOrder.create({
+            data: {
+                companyId,
+                woNumber,
+                title: o.title,
+                categoryId: woCat?.id ?? null,
+                priority: "HIGH",
+                status: o.status,
+                ...o.place,
+                dueDate: fromToday(o.created + 7),
+                createdAt,
+                startedAt: new Date(createdAt.getTime() + 24 * HOUR),
+                completedAt: done ? new Date(createdAt.getTime() + 72 * HOUR) : null,
+                completionNotes: done ? "Sealant replaced on all four sides, water test passed" : null,
+                laborHours: o.laborCost ? 6 : null,
+                laborCost: o.laborCost ?? null,
+                createdById: admin.id,
+                assignees: { connect: { id: rajesh.id } },
+                activity: {
+                    create: [
+                        { type: "CREATED", message: `Created ${woNumber}`, createdAt, actorName: admin.name, user: { connect: { id: admin.id } } },
+                        { type: "UPDATED", message: o.note, createdAt, actorName: admin.name, user: { connect: { id: admin.id } } },
+                        { type: "ASSIGNED", message: `Assigned to ${rajesh.name}`, createdAt, actorName: admin.name },
+                    ],
+                },
+            },
+            select: { id: true, woNumber: true },
+        });
+    };
+    const woLate = await workOrder({ title: "Replace leaking water heater", place: { buildingId: lusail.id, levelId: lusailUnit.levelId, unitId: lusailUnit.id }, status: "IN_PROGRESS", created: -18, note: "Created from defect DEF-000009" });
+    const woCharge = await workOrder({ title: "Reseal window frame — rain ingress", place: inPearl(pearlUnits[7]), status: "COMPLETED", created: -12, laborCost: 850, note: `Created from defect DEF-000010 — back-charge to ${main.name}: contractor missed two fix-by dates` });
+
+    // ---------- Defects (one per state; numbers in this order) ----------
+    const office = "Office";
+    const defects: DefectSeed[] = [
+        {
+            title: "Water seepage at bathroom ceiling",
+            description: "Brown stain and dripping from the bathroom ceiling after the upstairs shower is used.",
+            cat: "WATER", severity: "HIGH", place: { buildingId: resident.buildingId, levelId: resident.levelId, unitId: resident.unitId },
+            source: "RESIDENT", reporter: { name: resident.name, residentId: resident.id }, reported: -2, status: "REPORTED", rule: { eligible: true, reason: covered },
+            timeline: [["UPDATED", "Created from request (the resident's work request)", -1, "office"]],
+        },
+        {
+            title: "Cracked floor tiles in the lobby",
+            description: "Four floor tiles cracked near the main entrance, sharp edges.",
+            cat: "FIN", severity: "MEDIUM", place: inPearl(lobby), source: "INSPECTION", reporter: { name: "Monthly building walk" }, reported: -5, status: "ELIGIBLE",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id },
+            timeline: [["STATUS_CHANGED", "Assessed: eligible under DLP-0001", -4, "office"]],
+        },
+        {
+            title: "Kitchen sink drain leaking",
+            description: "Water under the kitchen sink cabinet; the drain joint leaks.",
+            cat: "PLMB", severity: "HIGH", place: inPearl(pearlUnits[0]), source: "STAFF", reporter: { name: rajesh.name, staffId: rajesh.id }, reported: -12, status: "SENT",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id }, contractor: { vendorId: main.id, sent: -10, target: -3 },
+            timeline: [["STATUS_CHANGED", "Assessed: eligible under DLP-0001", -11, "office"], ["STATUS_CHANGED", `Sent to ${main.name} (DLP-0001)`, -10, "office"]],
+        },
+        {
+            title: "Bedroom AC not cooling — refrigerant leak",
+            description: "Bedroom split unit blows warm air; technician found a refrigerant leak at the flare joint.",
+            cat: "HVAC", severity: "CRITICAL", place: inPearl(pearlUnits[1]), source: "STAFF", reporter: { name: rajesh.name, staffId: rajesh.id }, reported: -7, status: "INSPECTED",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id }, contractor: { vendorId: main.id, sent: -6, target: 3 },
+            timeline: [["STATUS_CHANGED", `Sent to ${main.name} (DLP-0001)`, -6, "office"], ["INSPECTION", "Joint inspection — contractor to rectify. Flare joint leaking, unit to be re-gassed", -4, "office"]],
+        },
+        {
+            title: "Balcony door not closing properly",
+            description: "Sliding balcony door sticks and doesn't lock.",
+            cat: "FACADE", severity: "MEDIUM", place: inPearl(pearlUnits[2]), source: "STAFF", reporter: { name: rajesh.name, staffId: rajesh.id }, reported: -22, status: "RECTIFIED",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id }, contractor: { vendorId: main.id, sent: -20, target: -6 }, rectified: -8,
+            timeline: [["STATUS_CHANGED", `Sent to ${main.name} (DLP-0001)`, -20, "office"], ["STATUS_CHANGED", "Rectified by the contractor — rollers and lock replaced", -8, "office"]],
+        },
+        {
+            title: "Paint peeling in the level 05 corridor",
+            description: "Paint peeling along 3 m of the corridor wall near the lift lobby.",
+            cat: "FIN", severity: "LOW", place: { buildingId: pearl.id, levelId: pearlUnits[3].levelId, unitId: null }, source: "INSPECTION", reporter: { name: "Monthly building walk" }, reported: -45, status: "CLOSED",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id }, contractor: { vendorId: main.id, sent: -42, target: -12 }, rectified: -14, closed: -13,
+            timeline: [["STATUS_CHANGED", `Sent to ${main.name} (DLP-0001)`, -42, "office"], ["STATUS_CHANGED", "Rectified by the contractor", -14, "office"], ["STATUS_CHANGED", "Verified and closed", -13, "office"]],
+        },
+        {
+            title: "Socket sparking in the living room",
+            description: "Double socket sparks when a plug is inserted; breaker trips.",
+            cat: "ELEC", severity: "CRITICAL", place: inPearl(pearlUnits[4]), source: "STAFF", reporter: { name: rajesh.name, staffId: rajesh.id }, reported: -16, status: "REOPENED",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id }, contractor: { vendorId: main.id, sent: -15, target: 2 }, reopenCount: 1,
+            timeline: [["STATUS_CHANGED", `Sent to ${main.name} (DLP-0001)`, -15, "office"], ["STATUS_CHANGED", "Rectified by the contractor", -13, "office"], ["STATUS_CHANGED", "Reopened — the socket still sparks · fix by the new date", -5, "office"]],
+        },
+        {
+            title: "Scratches on kitchen cabinet doors",
+            description: "Deep scratches on three kitchen cabinet doors.",
+            cat: "FIN", severity: "LOW", place: inPearl(pearlUnits[5]), source: "STAFF", reporter: { name: rajesh.name, staffId: rajesh.id }, reported: -9, status: "NOT_ELIGIBLE",
+            rule: { eligible: true, reason: covered }, decision: { eligible: false, periodId: null, override: "Damage caused by the tenant's movers on move-in day (photos in the move-in report)" },
+            timeline: [["STATUS_CHANGED", "Assessed: not eligible (override)", -8, "office"]],
+        },
+        {
+            title: "Water heater leaking",
+            description: "Water heater tank leaking from the bottom seam.",
+            cat: "PLMB", severity: "HIGH", place: { buildingId: lusail.id, levelId: lusailUnit.levelId, unitId: lusailUnit.id }, source: "STAFF", reporter: { name: rajesh.name, staffId: rajesh.id }, reported: -20, status: "CONVERTED",
+            rule: { eligible: false, reason: `Reported after the DLP ended on ${dayText(end2)} (DLP-0002)` }, decision: { eligible: false, periodId: null, reason: `Reported after the DLP ended on ${dayText(end2)} (DLP-0002)` }, workOrderId: woLate.id,
+            timeline: [["STATUS_CHANGED", "Assessed: not eligible", -19, "office"], ["STATUS_CHANGED", `Converted to work order ${woLate.woNumber}`, -18, "office"]],
+        },
+        {
+            title: "Window sealant failure — rain ingress",
+            description: "Rain water comes in around the bedroom window frame.",
+            cat: "WATER", severity: "HIGH", place: inPearl(pearlUnits[7]), source: "INSPECTION", reporter: { name: "Rain check after the storm" }, reported: -35, status: "CONVERTED",
+            rule: { eligible: true, reason: covered }, decision: { eligible: true, periodId: p1.id }, contractor: { vendorId: main.id, sent: -33, target: -23 }, backCharge: true, workOrderId: woCharge.id,
+            timeline: [["STATUS_CHANGED", `Sent to ${main.name} (DLP-0001)`, -33, "office"], ["STATUS_CHANGED", `Converted to work order ${woCharge.woNumber} — back-charge to ${main.name}: contractor missed two fix-by dates`, -12, "office"]],
+        },
+    ];
+
+    const actor = (who: "office" | "tech" | "system") => (who === "office" ? { userId: admin.id, actorName: admin.name } : who === "tech" ? { userId: rajesh.userId, actorName: rajesh.name } : { userId: null, actorName: "System" });
+    const created: { id: string; defectNumber: string }[] = [];
+    for (const [i, d] of defects.entries()) {
+        const defectNumber = `DEF-${String(i + 1).padStart(6, "0")}`;
+        const reportedOn = fromToday(d.reported);
+        const createdAt = at(d.reported, 9);
+        const row = await prisma.defect.create({
+            data: {
+                companyId,
+                defectNumber,
+                title: d.title,
+                description: d.description,
+                categoryId: await cat(d.cat),
+                severity: d.severity,
+                status: d.status,
+                ...d.place,
+                source: d.source,
+                reporterStaffId: d.reporter.staffId ?? null,
+                reporterResidentId: d.reporter.residentId ?? null,
+                reporterName: d.reporter.name,
+                reportedOn,
+                reportedById: d.source === "RESIDENT" ? admin.id : (rajesh.userId ?? admin.id),
+                ruleEligible: d.rule.eligible,
+                ruleReason: d.rule.reason,
+                eligible: d.decision ? d.decision.eligible : null,
+                eligibilityOverridden: !!d.decision?.override,
+                eligibilityReason: d.decision?.override ?? d.decision?.reason ?? null,
+                assessedAt: d.decision ? at(d.reported + 1, 10) : null,
+                assessedByName: d.decision ? admin.name : null,
+                dlpPeriodId: d.decision?.periodId ?? null,
+                vendorId: d.contractor?.vendorId ?? null,
+                sentAt: d.contractor ? at(d.contractor.sent, 11) : null,
+                targetDate: d.contractor ? fromToday(d.contractor.target) : null,
+                rectifiedAt: d.rectified !== undefined ? at(d.rectified, 15) : null,
+                rectificationNote: d.rectified !== undefined ? "Repaired by the contractor's team" : null,
+                closedAt: d.closed !== undefined ? at(d.closed, 12) : null,
+                closedByName: d.closed !== undefined ? admin.name : null,
+                reopenCount: d.reopenCount ?? 0,
+                backCharge: d.backCharge ?? false,
+                workOrderId: d.workOrderId ?? null,
+                createdAt,
+                activity: {
+                    create: [
+                        { companyId, type: "CREATED", message: `Reported by ${d.reporter.name} — DLP check: ${d.rule.reason}`, createdAt, ...actor("office") },
+                        ...d.timeline.map(([type, message, day, who]) => ({ companyId, type, message, createdAt: at(day, 12), ...actor(who) })),
+                    ],
+                },
+            },
+            select: { id: true, defectNumber: true },
+        });
+        created.push(row);
+    }
+
+    // The AC defect's joint inspection (contractor to rectify by the agreed date)
+    await prisma.defectInspection.create({
+        data: {
+            companyId,
+            defectId: created[3].id,
+            inspectedOn: fromToday(-4),
+            attendees: [`${rajesh.name} (IMS)`, `${office} — ${admin.name}`],
+            contractorRep: "Eng. Samir Haddad (QBC)",
+            findings: "Flare joint at the indoor unit leaking. Contractor to replace the joint and re-gas the unit.",
+            agreedAction: "RECTIFY",
+            targetDate: fromToday(3),
+            recordedById: admin.id,
+            recordedByName: admin.name,
+        },
+    });
+
+    // The resident login's request, converted into DEF-000001 (they follow it on their request)
+    const requests = await prisma.workRequest.findMany({ where: { companyId }, select: { requestNumber: true } });
+    await prisma.workRequest.create({
+        data: {
+            companyId,
+            requestNumber: `WR-${String(Math.max(0, ...requests.map((r) => Number(r.requestNumber.slice(3)))) + 1).padStart(6, "0")}`,
+            title: defects[0].title,
+            description: `${defects[0].description} It gets worse every week.`,
+            priority: "HIGH",
+            status: "CONVERTED",
+            buildingId: resident.buildingId,
+            levelId: resident.levelId,
+            unitId: resident.unitId,
+            requestedById: resident.userId,
+            requesterName: resident.name,
+            requesterResidentId: resident.id,
+            reviewedById: admin.id,
+            reviewedAt: at(-1, 10),
+            defectId: created[0].id,
+            createdAt: at(-2, 8),
+        },
+    });
+
+    return { periods: 2, defects: created.length, workOrders: 2 };
 }

@@ -1,9 +1,9 @@
 /**
  * File: src/maintenance/reports/reports.controller.ts
  * Purpose: Report routes (Maintenance module). Numbers are computed here in the API, inside the user's data scope.
- *          GET /reports/form-options          → buildings / categories / technicians for the filter bar   (reports.view)
- *          GET /reports/:key                  → one report (?from&to&buildingId&categoryId&status&staffId&period)
- *                                               key = work-orders | technicians | ppm | assets | parts | work-requests
+ *          GET /reports/form-options          → buildings / categories / technicians / contractors for the filter bar (reports.view)
+ *          GET /reports/:key                  → one report (?from&to&buildingId&categoryId&status&staffId&vendorId&period)
+ *                                               key = work-orders | technicians | ppm | assets | parts | work-requests | defects
  *                                                                                                       (reports.view)
  *          GET /reports/:key/export           → the same report as .xlsx; logs an EXPORT audit row       (reports.export)
  */

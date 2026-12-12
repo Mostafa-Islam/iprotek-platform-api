@@ -13,6 +13,7 @@ import type { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
 import type { AppointmentsService } from "../appointments/appointments.service.js";
 import type { AssetsService } from "../assets/assets.service.js";
+import type { DlpPeriodsService } from "../dlp-periods/dlp-periods.service.js";
 import type { PartsService } from "../parts/parts.service.js";
 import type { PpmService } from "../ppm/ppm.service.js";
 import type { ReportsService } from "../reports/reports.service.js";
@@ -49,6 +50,14 @@ function setup(scope: DataScope, permissions: string[], answers: Record<string, 
     const { prisma, calls } = fakePrisma(answers);
     const actor: Actor = { userId: "u1", name: "User", staffId: "s-me", permissions, scope };
     const services = {
+        // DLP periods (Step 36): one ending in 30 days, one ended but still ACTIVE, one fine
+        periods: {
+            findAll: vi.fn(async () => [
+                { id: "p1", code: "DLP-0001", buildingName: "Pearl", vendorName: "Al Jazeera", endDate: new Date("2027-01-09T00:00:00Z"), daysLeft: 30, openDefects: 2, dlpAlert: "ending" },
+                { id: "p2", code: "DLP-0002", buildingName: "Marina", vendorName: "Doha MEP", endDate: new Date("2026-12-01T00:00:00Z"), daysLeft: -9, openDefects: 0, dlpAlert: "ended" },
+                { id: "p3", code: "DLP-0003", buildingName: "Lusail", vendorName: "X", endDate: new Date("2027-12-01T00:00:00Z"), daysLeft: 356, openDefects: 0, dlpAlert: null },
+            ]),
+        },
         ppm: { findAll: vi.fn(async () => ({ today: "2026-12-10", allowAsOf: false, plans: [] })) },
         parts: { findAll: vi.fn(async () => ({ stats: { total: 5, inactive: 0, low: 2, out: 1, stockValue: 0 }, parts: [] })) },
         assets: { findAll: vi.fn(async () => []) },
@@ -70,6 +79,7 @@ function setup(scope: DataScope, permissions: string[], answers: Record<string, 
         services.assets as unknown as AssetsService,
         services.reports as unknown as ReportsService,
         services.appointments as unknown as AppointmentsService,
+        services.periods as unknown as DlpPeriodsService,
     );
     return { service, calls, services, actor };
 }
@@ -143,6 +153,51 @@ describe("MaintenanceDashboardService sections", () => {
         const { service, calls } = setup({ kind: "assigned", buildingIds: ["b1"] }, ["*"]);
         await service.dashboard("TNT-0001", "u1");
         for (const c of calls.filter((c) => c.model === "workOrder" || c.model === "workRequest")) expect(json(c.args.where)).toContain('"buildingId":{"in":["b1"]}');
+    });
+});
+
+describe("MaintenanceDashboardService DLP section (Step 36)", () => {
+    it("has no DLP section without defects.view / dlp-periods.view", async () => {
+        const { service, services } = setup({ kind: "all" }, ["work-orders.view"]);
+        const result = await service.dashboard("TNT-0001", "u1");
+        if (result.view !== "company") throw new Error("company view expected");
+        expect(result.dlp).toBeUndefined();
+        expect(services.periods.findAll).not.toHaveBeenCalled();
+    });
+
+    it("counts overdue defects with the list's own filter and scope (assigned buildings)", async () => {
+        const { service, calls } = setup({ kind: "assigned", buildingIds: ["b1"] }, ["defects.view"]);
+        const result = await service.dashboard("TNT-0001", "u1");
+        if (result.view !== "company") throw new Error("company view expected");
+        expect(result.dlp?.periods).toBeUndefined(); // no dlp-periods.view
+        const count = calls.find((c) => c.model === "defect" && c.method === "count");
+        expect(json(count!.args.where)).toContain('"buildingId":{"in":["b1"]}');
+        expect(json(count!.args.where)).toContain('"status":{"in":["SENT","INSPECTED","REOPENED"]}'); // overdue = with the contractor
+        expect(json(count!.args.where)).toContain('"targetDate":{"lt":"2026-12-10T00:00:00.000Z"}');
+    });
+
+    it("groups defects with contractors by contractor (same statuses as the dashboard link)", async () => {
+        const { service } = setup({ kind: "all" }, ["defects.view"], {
+            "defect.groupBy": [
+                { vendorId: "v1", _count: { _all: 3 } },
+                { vendorId: "v2", _count: { _all: 1 } },
+            ],
+            "vendor.findMany": [
+                { id: "v1", name: "Al Jazeera" },
+                { id: "v2", name: "Doha MEP" },
+            ],
+        });
+        const result = await service.dashboard("TNT-0001", "u1");
+        if (result.view !== "company") throw new Error("company view expected");
+        expect(result.dlp?.byContractor).toMatchObject({ total: 4, statuses: ["SENT", "INSPECTED", "REOPENED", "RECTIFIED"], rows: [{ vendorName: "Al Jazeera", open: 3 }, { vendorName: "Doha MEP", open: 1 }] });
+    });
+
+    it("lists DLP periods ending soon (= ?alert=ending) and counts the ended ones", async () => {
+        const { service } = setup({ kind: "all" }, ["dlp-periods.view"]);
+        const result = await service.dashboard("TNT-0001", "u1");
+        if (result.view !== "company") throw new Error("company view expected");
+        expect(result.dlp?.periods).toMatchObject({ total: 1, ended: 1, rows: [{ code: "DLP-0001", endDate: "2027-01-09", daysLeft: 30 }] });
+        expect(result.dlp?.overdueDefects).toBeUndefined();
     });
 });
 

@@ -12,6 +12,9 @@
  *          - trend: created vs completed per day (report-math periods, company time zone)
  *          - tenant visits (Step 35): AppointmentsService.dashboardLists() = the Appointments list's quick views
  *            ("to book" with work-orders.edit, "today" with work-orders.view; work-order scope)
+ *          - DLP (Step 36): overdue defects = defectListWhere({ overdue }) (= /defects?overdue=1); defects with contractors
+ *            = the list's status filter SENT / INSPECTED / REOPENED / RECTIFIED grouped by contractor (same statuses in the
+ *            links); DLP periods ending ≤ 60 days / ended but not closed = DlpPeriodsService.findAll's alert (dlp-rules.ts)
  *          Sections by data scope and permission (a missing section = not allowed):
  *            scope all / assigned → "company": kpis, trend, lists (each KPI / list only with its view permission;
  *            requests to review need work-requests.approve)
@@ -25,6 +28,8 @@ import { PrismaService } from "../../prisma/prisma.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { AppointmentsService } from "../appointments/appointments.service.js";
 import { AssetsService } from "../assets/assets.service.js";
+import { defectListWhere, defectScopeFilter } from "../defects/defect-scope.js";
+import { DlpPeriodsService } from "../dlp-periods/dlp-periods.service.js";
 import { PartsService } from "../parts/parts.service.js";
 import { PpmService } from "../ppm/ppm.service.js";
 import { periodLabel, periodsBetween, isOverdue } from "../reports/report-math.js";
@@ -41,6 +46,9 @@ export const TREND_DAYS = 30;
 // "Waiting for review" = the requests a reviewer can still act on (same as the report's "Waiting")
 const WAITING = ["SUBMITTED", "APPROVED"] as const;
 
+// Defects "with contractors" (Step 36): sent and not verified yet — the dashboard links use the same list
+export const WITH_CONTRACTOR = ["SENT", "INSPECTED", "REOPENED", "RECTIFIED"] as const;
+
 @Injectable()
 export class MaintenanceDashboardService {
     constructor(
@@ -53,6 +61,7 @@ export class MaintenanceDashboardService {
         private readonly assets: AssetsService, // warranty (asset-rules.ts)
         private readonly reports: ReportsService, // PPM compliance (same as the report)
         private readonly appointments: AppointmentsService, // tenant visits (Step 35, same quick views as the list)
+        private readonly periods: DlpPeriodsService, // DLP periods ending / ended (Step 36, dlp-rules.ts)
     ) { }
 
     // GET /maintenance/dashboard
@@ -83,14 +92,16 @@ export class MaintenanceDashboardService {
             return { view: "own" as const, today: ctx.todayIso, myWork, myRequests };
         }
 
-        const [kpis, trend, lists, visits] = await Promise.all([
+        const [kpis, trend, lists, visits, dlp] = await Promise.all([
             this.kpis(ctx, can),
             can("work-orders.view") ? this.trend(ctx) : undefined,
             this.lists(ctx, can),
             // Tenant visits: "to book" for those who book (work-orders.edit), "today" for every work-order viewer
             can("work-orders.view") ? this.appointments.dashboardLists(companyCode, actor.scope, TOP_ROWS, { toBook: can("work-orders.edit"), today: true }) : undefined,
+            // DLP (Step 36): each part only with its view permission
+            can("defects.view") || can("dlp-periods.view") ? this.dlp(ctx, can) : undefined,
         ]);
-        return { view: "company" as const, today: ctx.todayIso, kpis, trend, lists, visits };
+        return { view: "company" as const, today: ctx.todayIso, kpis, trend, lists, visits, dlp };
     }
 
     // ---------- Company view ----------
@@ -207,6 +218,70 @@ export class MaintenanceDashboardService {
         return {
             total: assets.length,
             rows: sorted.slice(0, TOP_ROWS).map((a) => ({ id: a.id, assetCode: a.assetCode, name: a.name, warrantyExpiry: a.warrantyExpiry, warrantyDays: a.warrantyDays, buildingName: a.buildingName })),
+        };
+    }
+
+    // ---------- DLP (Step 36) ----------
+
+    private async dlp(ctx: Ctx, can: (p: string) => boolean) {
+        const [overdueDefects, byContractor, periods] = await Promise.all([
+            can("defects.view") ? this.overdueDefects(ctx) : undefined,
+            can("defects.view") ? this.defectsByContractor(ctx) : undefined,
+            can("dlp-periods.view") ? this.periodsEnding(ctx) : undefined,
+        ]);
+        return { overdueDefects, byContractor, periods };
+    }
+
+    // Overdue defects (with the contractor, past the fix-by date), most late first
+    private async overdueDefects(ctx: Ctx) {
+        const where: Prisma.DefectWhereInput = { AND: [{ companyId: ctx.companyId }, defectScopeFilter(ctx.scope), ...defectListWhere({ overdue: "true" }, ctx.clock.today)] };
+        const [total, rows] = await Promise.all([
+            this.prisma.defect.count({ where }),
+            this.prisma.defect.findMany({
+                where,
+                orderBy: [{ targetDate: "asc" }, { defectNumber: "asc" }],
+                take: TOP_ROWS,
+                select: { id: true, defectNumber: true, title: true, targetDate: true, vendor: { select: { name: true } }, building: { select: { name: true } }, unit: { select: { number: true } } },
+            }),
+        ]);
+        return {
+            total,
+            rows: rows.map(({ vendor, building, unit, targetDate, ...d }) => ({
+                ...d,
+                targetDate: targetDate ? targetDate.toISOString().slice(0, 10) : null,
+                vendorName: vendor?.name ?? null,
+                buildingName: building.name,
+                unitNumber: unit?.number ?? null,
+            })),
+        };
+    }
+
+    // Defects with contractors (sent, not verified), per contractor — most first; overdue counted too
+    private async defectsByContractor(ctx: Ctx) {
+        const base: Prisma.DefectWhereInput[] = [{ companyId: ctx.companyId }, defectScopeFilter(ctx.scope), ...defectListWhere({ status: [...WITH_CONTRACTOR] }, ctx.clock.today)];
+        const [open, late] = await Promise.all([
+            this.prisma.defect.groupBy({ by: ["vendorId"], where: { AND: base }, _count: { _all: true } }),
+            this.prisma.defect.groupBy({ by: ["vendorId"], where: { AND: [...base, ...defectListWhere({ overdue: "true" }, ctx.clock.today)] }, _count: { _all: true } }),
+        ]);
+        const ids = open.map((g) => g.vendorId).filter((id): id is string => !!id);
+        const vendors = ids.length ? await this.prisma.vendor.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } }) : [];
+        const name = new Map(vendors.map((v) => [v.id, v.name]));
+        const lateBy = new Map(late.map((g) => [g.vendorId, g._count._all]));
+        const rows = open
+            .filter((g) => g.vendorId)
+            .map((g) => ({ vendorId: g.vendorId!, vendorName: name.get(g.vendorId!) ?? "—", open: g._count._all, overdue: lateBy.get(g.vendorId) ?? 0 }))
+            .sort((a, b) => b.open - a.open || b.overdue - a.overdue || a.vendorName.localeCompare(b.vendorName));
+        return { total: rows.reduce((sum, r) => sum + r.open, 0), statuses: [...WITH_CONTRACTOR], rows: rows.slice(0, TOP_ROWS) };
+    }
+
+    // DLP periods ending in ≤ 60 days (soonest first) + how many ended but are still open (= /dlp-periods?alert=…)
+    private async periodsEnding(ctx: Ctx) {
+        const periods = await this.periods.findAll(ctx.companyCode, ctx.userId, {});
+        const ending = periods.filter((p) => p.dlpAlert === "ending").sort((a, b) => (a.daysLeft ?? 0) - (b.daysLeft ?? 0));
+        return {
+            total: ending.length,
+            ended: periods.filter((p) => p.dlpAlert === "ended").length,
+            rows: ending.slice(0, TOP_ROWS).map((p) => ({ id: p.id, code: p.code, buildingName: p.buildingName, vendorName: p.vendorName, endDate: p.endDate.toISOString().slice(0, 10), daysLeft: p.daysLeft, openDefects: p.openDefects })),
         };
     }
 

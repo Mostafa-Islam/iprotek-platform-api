@@ -55,6 +55,21 @@ const json = (c: Call) => JSON.stringify(c.args.where ?? {});
 const own: DataScope = { kind: "own", userId: "u1", staffId: "s-me" };
 
 describe("MaintenanceHistorySource scope", () => {
+    // Step 36: DLP defects only with defects.view, inside the defect scope ("own" = recorded / reported by me)
+    it("reads defects only with defects.view, with the defect scope", async () => {
+        const without = run({ kind: "all" });
+        await without.result;
+        expect(without.calls.some((c) => c.model === "defect")).toBe(false);
+
+        const mine = run(own, [...ALL_VIEWS, "defects.view"]);
+        await mine.result;
+        const call = mine.calls.find((c) => c.model === "defect" && c.method === "findMany");
+        expect(call).toBeDefined();
+        expect(json(call!)).toContain('"unitId":"unit-1"');
+        expect(json(call!)).toContain('"reportedById":"u1"');
+        expect(json(call!)).toContain('"reporterStaffId":"s-me"');
+    });
+
     it("every query is limited to the company and the place", async () => {
         const { result, calls } = run({ kind: "all" });
         await result;

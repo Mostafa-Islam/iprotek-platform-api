@@ -1,11 +1,14 @@
 /**
  * File: src/maintenance/reports/report-math.spec.ts
  * Purpose: Unit tests of the report maths: averages, percentages, overdue, counting, periods, PPM compliance,
- *          technician performance and net parts cost.
+ *          technician performance, net parts cost and the DLP contractor figures (Step 36).
  */
 import {
     averageHours,
+    contractorPerformance,
     countBy,
+    defectFigures,
+    type DefectReportRow,
     isOverdue,
     maintenanceCost,
     partsCost,
@@ -144,5 +147,61 @@ describe("maintenanceCost", () => {
 
     it("is zero for no work orders", () => {
         expect(maintenanceCost([])).toEqual({ laborCost: 0, partsCost: 0, total: 0, workOrders: 0 });
+    });
+});
+
+describe("DLP contractor figures (Step 36)", () => {
+    const today = new Date("2026-12-12T00:00:00.000Z");
+    const row = (over: Partial<DefectReportRow>): DefectReportRow => ({
+        vendorName: "Al Jazeera",
+        status: "SENT",
+        sentAt: new Date("2026-12-01T06:00:00Z"),
+        targetDate: new Date("2026-12-10T00:00:00Z"),
+        rectifiedAt: null,
+        rectifiedOn: null,
+        reopenCount: 0,
+        backCharge: false,
+        backChargeCost: 0,
+        ...over,
+    });
+
+    it("counts open, overdue (with the contractor, past the fix-by date) and never-sent defects apart", () => {
+        const f = defectFigures(
+            [
+                row({}), // overdue (target 10 Dec, today 12 Dec)
+                row({ status: "INSPECTED", targetDate: new Date("2026-12-20T00:00:00Z") }), // open, on time
+                row({ status: "RECTIFIED", rectifiedAt: new Date("2026-12-05T06:00:00Z"), rectifiedOn: "2026-12-05" }), // waiting for us — never overdue
+                row({ vendorName: null, status: "REPORTED", sentAt: null, targetDate: null }), // not sent
+            ],
+            today,
+        );
+        expect(f).toMatchObject({ sent: 3, open: 3, overdue: 1, rectified: 1 });
+    });
+
+    it("measures fixed within the fix-by date and the average days sent → rectified", () => {
+        const f = defectFigures(
+            [
+                row({ status: "CLOSED", rectifiedAt: new Date("2026-12-05T06:00:00Z"), rectifiedOn: "2026-12-05" }), // 4 days, on time
+                row({ status: "CLOSED", rectifiedAt: new Date("2026-12-11T06:00:00Z"), rectifiedOn: "2026-12-11" }), // 10 days, late
+                row({ status: "CLOSED", rectifiedAt: new Date("2026-12-10T06:00:00Z"), rectifiedOn: "2026-12-10" }), // fix-by day itself = on time
+            ],
+            today,
+        );
+        expect(f.withinTarget).toBe(66.7);
+        expect(f.avgDaysToRectify).toBe(7.7);
+        expect(defectFigures([row({})], today).withinTarget).toBeNull(); // nothing rectified → "—", never 0 %
+    });
+
+    it("adds up back-charges and reopened defects", () => {
+        const f = defectFigures([row({ status: "CONVERTED", backCharge: true, backChargeCost: 1250.5 }), row({ status: "REOPENED", reopenCount: 2 })], today);
+        expect(f).toMatchObject({ backCharged: 1, backChargeCost: 1250.5, reopened: 1 });
+    });
+
+    it("gives one row per contractor (never-sent left out), most defects first", () => {
+        const rows = contractorPerformance([row({}), row({ vendorName: "Doha MEP" }), row({ vendorName: "Doha MEP" }), row({ vendorName: null, sentAt: null })], today);
+        expect(rows.map((r) => [r.contractor, r.sent])).toEqual([
+            ["Doha MEP", 2],
+            ["Al Jazeera", 1],
+        ]);
     });
 });

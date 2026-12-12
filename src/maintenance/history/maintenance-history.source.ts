@@ -8,26 +8,30 @@
  *                                             → assets.view + allowsBuilding (same rule as the asset files / QR)
  *          - parts issued / returned on the place's work orders → work-orders.view + the work-order scope
  *          - tenant visits (Step 35: AppointmentEvent rows of the place) → work-orders.view + the work-order scope
+ *          - DLP defects (Step 36: recorded in the period, current status) → defects.view + defectScopeFilter
  *          Summary (ignores the type / status filters): work orders created in the period, open now, last service,
  *          maintenance cost of the period (maintenanceCost — only for scope all / assigned with work-orders.view).
  */
 import { Injectable, type OnModuleInit } from "@nestjs/common";
-import type { Prisma, WorkOrderStatus, WorkRequestStatus } from "../../generated/prisma/client.js";
+import type { DefectStatus, Prisma, WorkOrderStatus, WorkRequestStatus } from "../../generated/prisma/client.js";
 import { actorCan, allowsBuilding } from "../../auth/data-scope.js";
 import { displayActorName } from "../../audit/audit-logs.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { HistoryRegistry } from "../../history/history-registry.js";
 import { wantsType, type HistoryContext, type HistoryEvent, type HistorySource, type HistorySourceResult, type HistorySummary } from "../../history/history.types.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { defectScopeFilter } from "../defects/defect-scope.js";
+import { DEFECT_STATUS_LABEL } from "../defects/defect-status.js";
 import { maintenanceCost } from "../reports/report-math.js";
 import { workOrderScopeFilter } from "../work-orders/work-order-scope.js";
 import { OPEN_STATUSES, STATUS_LABEL } from "../work-orders/work-order-status.js";
 import { REQUEST_STATUS_LABEL } from "../work-requests/work-request-status.js";
 import { workRequestScopeFilter } from "../work-requests/work-requests.service.js";
-import { appointmentEvent, assetAuditEvent, assetInstalledEvent, partEvent, workOrderEvent, workRequestEvent } from "./history-events.js";
+import { appointmentEvent, assetAuditEvent, assetInstalledEvent, defectEvent, partEvent, workOrderEvent, workRequestEvent } from "./history-events.js";
 
 const WO_STATUSES = Object.keys(STATUS_LABEL) as WorkOrderStatus[];
 const WR_STATUSES = Object.keys(REQUEST_STATUS_LABEL) as WorkRequestStatus[];
+const DEFECT_STATUSES = Object.keys(DEFECT_STATUS_LABEL) as DefectStatus[];
 
 // Level code + unit number of a record (place label on the building history)
 const PLACE_SELECT = { unitId: true, level: { select: { code: true } }, unit: { select: { number: true } } } as const;
@@ -36,7 +40,7 @@ const PLACE_SELECT = { unitId: true, level: { select: { code: true } }, unit: { 
 export class MaintenanceHistorySource implements HistorySource, OnModuleInit {
     readonly key = "maintenance";
     readonly module = "maintenance";
-    readonly types = ["work-order", "ppm", "work-request", "appointment", "asset", "parts"] as const;
+    readonly types = ["work-order", "ppm", "work-request", "appointment", "defect", "asset", "parts"] as const;
 
     constructor(
         private readonly prisma: PrismaService,
@@ -48,7 +52,7 @@ export class MaintenanceHistorySource implements HistorySource, OnModuleInit {
     }
 
     async collect(ctx: HistoryContext): Promise<HistorySourceResult> {
-        const parts = await Promise.all([this.workOrders(ctx), this.workRequests(ctx), this.assets(ctx), this.partMoves(ctx), this.appointments(ctx)]);
+        const parts = await Promise.all([this.workOrders(ctx), this.workRequests(ctx), this.assets(ctx), this.partMoves(ctx), this.appointments(ctx), this.defects(ctx)]);
         return {
             events: parts.flatMap((p) => p.events),
             summary: parts[0].summary,
@@ -204,6 +208,29 @@ export class MaintenanceHistorySource implements HistorySource, OnModuleInit {
             take: ctx.limit + 1,
         });
         return { events: rows.map((m) => partEvent(m, ctx.place, ctx.actor.scope.kind !== "own")), more: rows.length > ctx.limit };
+    }
+
+    // ---------- DLP defects (Step 36) ----------
+
+    // Defects recorded at the place in the period (their status today), inside the defect scope
+    private async defects(ctx: HistoryContext): Promise<HistorySourceResult> {
+        if (!actorCan(ctx.actor, "defects.view") || !wantsType(ctx, "defect")) return { events: [] };
+        const statuses = ctx.status ? DEFECT_STATUSES.filter((s) => ctx.status!.includes(s)) : null;
+        if (statuses?.length === 0) return { events: [] };
+        const rows = await this.prisma.defect.findMany({
+            where: {
+                AND: [
+                    { companyId: ctx.place.companyId, createdAt: ctx.range },
+                    placeWhere(ctx),
+                    defectScopeFilter(ctx.actor.scope),
+                    statuses ? { status: { in: statuses } } : {},
+                ],
+            },
+            select: { id: true, defectNumber: true, title: true, status: true, createdAt: true, closedAt: true, reporterName: true, backCharge: true, vendor: { select: { name: true } }, ...PLACE_SELECT },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            take: ctx.limit + 1,
+        });
+        return { events: rows.map((d) => defectEvent(d, ctx.place)), more: rows.length > ctx.limit };
     }
 
     // ---------- Tenant visits (Step 35) ----------

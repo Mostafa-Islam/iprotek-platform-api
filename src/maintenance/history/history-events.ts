@@ -2,7 +2,8 @@
  * File: src/maintenance/history/history-events.ts
  * Purpose: Pure mapping of Maintenance records → history events (unit-tested in history-events.spec.ts):
  *          work orders (PPM ones = type "ppm"), work requests, assets (installed / moved / status / deleted from the
- *          audit log), parts issued / returned, tenant visits (Step 35: booked, confirmed, moved, no access…). Costs only when `withCost` (work-orders.view + scope all / assigned);
+ *          audit log), parts issued / returned, tenant visits (Step 35: booked, confirmed, moved, no access…), DLP defects
+ *          (Step 36: reported, with their current status, the contractor and the closing date). Costs only when `withCost` (work-orders.view + scope all / assigned);
  *          a work order's cost = THE rule maintenanceCost() (labor + parts, cancelled = none).
  *          Building history: each event carries its place ("03 / U-0301" → the unit page).
  */
@@ -79,6 +80,37 @@ export function workRequestEvent(r: WorkRequestRow, view: Pick<HistoryPlace, "ki
         status: r.status,
         place: placeOf(view, r),
         who: r.requesterName,
+    };
+}
+
+// ---------- DLP defects (Step 36) ----------
+
+export type DefectRow = PlaceBits & {
+    id: string;
+    defectNumber: string;
+    title: string;
+    status: string;
+    createdAt: Date;
+    closedAt: Date | null;
+    reporterName: string;
+    backCharge: boolean;
+    vendor: { name: string } | null;
+};
+
+// One event per defect (when it was recorded); "who" = the contractor once sent, else who found it
+export function defectEvent(d: DefectRow, view: Pick<HistoryPlace, "kind">): HistoryEvent {
+    return {
+        id: `defects:${d.id}:reported`,
+        type: "defect",
+        kind: "reported",
+        at: d.createdAt.toISOString(),
+        endAt: d.closedAt?.toISOString() ?? null,
+        title: d.backCharge ? `${d.title} (back-charge)` : d.title,
+        code: d.defectNumber,
+        href: `/defects/${d.id}`,
+        status: d.status,
+        place: placeOf(view, d),
+        who: d.vendor?.name ?? d.reporterName,
     };
 }
 

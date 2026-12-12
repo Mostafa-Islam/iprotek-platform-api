@@ -6,7 +6,7 @@
  *          (a return's cost is negative), tenant visits (Step 35: titles per step, resident marked, contact changes hidden).
  */
 import { maintenanceCost } from "../reports/report-math.js";
-import { appointmentEvent, assetAuditEvent, assetInstalledEvent, partEvent, placeOf, workOrderEvent, workRequestEvent, type AppointmentEventRow, type WorkOrderRow } from "./history-events.js";
+import { appointmentEvent, assetAuditEvent, assetInstalledEvent, defectEvent, partEvent, placeOf, workOrderEvent, workRequestEvent, type AppointmentEventRow, type WorkOrderRow } from "./history-events.js";
 
 const unitView = { kind: "unit" as const };
 const buildingView = { kind: "building" as const };
@@ -109,6 +109,34 @@ describe("part events", () => {
         expect(partEvent(move("ISSUE"), unitView, true)).toMatchObject({ kind: "issue", title: "Issued 2 pcs Air filter to WO-000010", cost: 25, href: "/parts/p1" });
         expect(partEvent(move("RETURN"), unitView, true)).toMatchObject({ kind: "return", title: "Returned 2 pcs Air filter from WO-000010", cost: -25 });
         expect(partEvent(move("ISSUE"), unitView, false).cost).toBeNull();
+    });
+});
+
+describe("defect events (Step 36)", () => {
+    const defect = {
+        id: "d1",
+        defectNumber: "DEF-000004",
+        title: "Water seepage at ceiling",
+        status: "SENT",
+        createdAt: new Date("2026-11-02T08:00:00.000Z"),
+        closedAt: null,
+        reporterName: "Fatima",
+        backCharge: false,
+        vendor: { name: "Al Jazeera Contracting" } as { name: string } | null,
+        unitId: "u1",
+        level: { code: "03" },
+        unit: { number: "U-0301" },
+    };
+
+    it("is a 'defect' event with its status, link, and the contractor as who", () => {
+        const e = defectEvent(defect, { kind: "building" });
+        expect(e).toMatchObject({ id: "defects:d1:reported", type: "defect", kind: "reported", code: "DEF-000004", href: "/defects/d1", status: "SENT", who: "Al Jazeera Contracting" });
+        expect(e.place).toEqual({ label: "03 / U-0301", href: "/locations/units/u1" });
+    });
+
+    it("names the finder before sending, and marks a back-charge", () => {
+        expect(defectEvent({ ...defect, vendor: null }, { kind: "unit" }).who).toBe("Fatima");
+        expect(defectEvent({ ...defect, backCharge: true }, { kind: "unit" }).title).toBe("Water seepage at ceiling (back-charge)");
     });
 });
 

@@ -2,13 +2,13 @@
  * File: src/history/history.types.ts
  * Purpose: Shapes of the unit / building history (CORE, Step 31). ONE event shape for every source, so the front end
  *          draws one timeline. ⚠ Mirrored by the front end features/history/types.ts — change both.
- *          Sources (core: residents, changes · Maintenance: work orders, PPM, requests, assets, parts, tenant visits) register in
+ *          Sources (core: residents, changes · Maintenance: work orders, PPM, requests, assets, parts, tenant visits, DLP defects) register in
  *          HistoryRegistry; the registry merges them by date (history-merge.ts).
  */
 import type { Actor } from "../auth/data-scope.js";
 
 // Event types = the "Type" filter (order = filter order)
-export const HISTORY_TYPES = ["work-order", "ppm", "work-request", "appointment", "asset", "parts", "resident", "change"] as const;
+export const HISTORY_TYPES = ["work-order", "ppm", "work-request", "appointment", "defect", "asset", "parts", "resident", "change"] as const;
 export type HistoryEventType = (typeof HISTORY_TYPES)[number];
 
 // Labels of the Excel export (the front end has its own copy in features/history/labels.ts)
@@ -17,6 +17,7 @@ export const HISTORY_TYPE_LABEL: Record<HistoryEventType, string> = {
     ppm: "PPM",
     "work-request": "Work request",
     appointment: "Tenant visit",
+    defect: "Defect (DLP)", // Step 36
     asset: "Asset",
     parts: "Parts",
     resident: "Resident",
