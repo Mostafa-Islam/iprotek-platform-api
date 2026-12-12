@@ -33,6 +33,11 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         // Residents' "My appointments" (Step 35): see / confirm / ask to move the visits of their own unit.
         // The office books visits with work-orders.view / .edit — not with these.
         appointments: ["view", "edit"],
+        // DLP tracking (Step 36): contractor periods per building, and the defects claimed under them.
+        "dlp-periods": ["view", "create", "edit", "delete"],
+        // create = report · edit = details, photos, send, inspection, rectified · approve = eligibility / override,
+        // verify & close, reopen, convert to a work order (+ work-orders.create)
+        defects: ALL,
     },
     visitors: { visitors: ALL, vehicles: CRUD },
     patrolling: { patrols: ALL },

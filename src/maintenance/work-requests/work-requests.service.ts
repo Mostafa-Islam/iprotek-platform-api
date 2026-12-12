@@ -15,7 +15,13 @@
  *          - photos: at most 5, 5 MB each, real JPG / PNG / WebP by magic bytes (400) — the shared core rules in
  *            common/storage/uploads.ts; requester only, SUBMITTED
  *          - the requester follows the linked work order through a read-only summary (no work-order permission)
+ *          - convert to a DLP defect (Step 36, work-requests.approve + defects.create → 403): instead of a work order, when
+ *            the place is under a contractor's DLP — DefectsService.createFromRequest in the same transaction as the link
+ *            (reporter = the requester, reported date = the day the request was sent, company time zone); a request is
+ *            converted once, into a work order OR a defect (409). Reviewers get the DLP rule's answer on the detail
+ *            ("dlp"); the requester follows the defect through a read-only summary (status, target date — no contractor)
  *          - audit log (AuditService, same transaction): sent, withdrawn, approved, REJECT (with the reason), CONVERT
+ *            (to a work order or a defect)
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, WorkRequestStatus } from "../../generated/prisma/client.js";
@@ -30,6 +36,8 @@ import { UnitsService } from "../../locations/units/units.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { WorkOrderDto } from "../work-orders/work-order.schema.js";
 import { WorkOrdersService } from "../work-orders/work-orders.service.js";
+import type { DefectFromRequestDto } from "../defects/defect.schema.js";
+import { DefectsService } from "../defects/defects.service.js";
 import { canMoveRequest, requestMoveError } from "./work-request-status.js";
 import { MAX_PHOTO_BYTES, MAX_PHOTOS, type WorkRequestDto, type WorkRequestFilterDto } from "./work-request.schema.js";
 
@@ -43,6 +51,7 @@ const LIST_INCLUDE = {
     level: { select: { name: true } },
     unit: { select: { number: true } },
     workOrder: { select: { id: true, woNumber: true, status: true } },
+    defect: { select: { id: true, defectNumber: true, status: true } }, // converted into a DLP defect (Step 36)
     _count: { select: { photos: true } },
 } satisfies Prisma.WorkRequestInclude;
 
@@ -54,6 +63,8 @@ const DETAIL_INCLUDE = {
     workOrder: {
         select: { id: true, woNumber: true, status: true, startedAt: true, completedAt: true, closedAt: true, completionNotes: true, updatedAt: true },
     },
+    // The defect summary the requester may follow (no contractor, notes or eligibility details)
+    defect: { select: { id: true, defectNumber: true, status: true, targetDate: true, rectifiedAt: true, closedAt: true, updatedAt: true } },
 } satisfies Prisma.WorkRequestInclude;
 
 // Who the requester is (from their login)
@@ -79,6 +90,7 @@ export class WorkRequestsService {
         private readonly scopes: DataScopeService, // core: data scope
         private readonly storage: StorageService, // core: photo files
         private readonly workOrders: WorkOrdersService, // same module: convert
+        private readonly defects: DefectsService, // same module: convert to a DLP defect (Step 36)
         private readonly audit: AuditService, // core audit log
     ) { }
 
@@ -121,7 +133,13 @@ export class WorkRequestsService {
         });
         if (!row) throw new NotFoundException("Work request not found");
         const { reviewedBy, photos, ...rest } = row;
-        return { ...flatten(rest), reviewedByName: reviewedBy?.name ?? null, photos };
+        // Reviewers who may make defects: is the place under a contractor's DLP on the day it was sent? (Step 36)
+        const open = row.status === "SUBMITTED" || row.status === "APPROVED";
+        const dlp =
+            open && actorCan(actor, "work-requests.approve") && actorCan(actor, "defects.create")
+                ? await this.defects.ruleFor(row.companyId, row, await this.defects.companyDay(companyCode, row.createdAt)).then((r) => ({ eligible: r.eligible, reason: r.reason }))
+                : null;
+        return { ...flatten(rest), reviewedByName: reviewedBy?.name ?? null, photos, dlp };
     }
 
     // Places this user may request work for + work-order categories (a requester has no buildings.view)
@@ -245,7 +263,7 @@ export class WorkRequestsService {
 
         const created = await this.workOrders.create(companyCode, userId, dto, async (tx, wo, log) => {
             const linked = await tx.workRequest.updateMany({
-                where: { id, status: { in: ["SUBMITTED", "APPROVED"] }, workOrderId: null },
+                where: { id, status: { in: ["SUBMITTED", "APPROVED"] }, workOrderId: null, defectId: null },
                 data: { status: "CONVERTED", workOrderId: wo.id, reviewedById: actor.userId, reviewedAt: new Date() },
             });
             if (linked.count !== 1) throw new ConflictException(`${current.requestNumber} is already converted to a work order`);
@@ -260,6 +278,43 @@ export class WorkRequestsService {
             });
         });
         return { workOrderId: created.id, woNumber: created.woNumber };
+    }
+
+    // Converts into a DLP defect instead (Step 36): the defect rules apply (place, category, eligibility is computed);
+    // reporter = the requester, reported date = the day the request was sent. ONE transaction with the link; once only (409).
+    async convertToDefect(companyCode: string, userId: string, id: string, dto: DefectFromRequestDto) {
+        const actor = await this.scopes.actor(userId);
+        if (!actorCan(actor, "defects.create")) throw new ForbiddenException("Converting a request into a defect needs the defects.create permission");
+        const current = await this.findVisible(companyCode, actor, id);
+        if (!canMoveRequest(current.status, "CONVERTED")) throw new ConflictException(requestMoveError(current.requestNumber, current.status, "CONVERTED"));
+        const request = await this.prisma.workRequest.findUniqueOrThrow({ where: { id }, select: { createdAt: true, requesterResidentId: true, requesterStaffId: true } });
+
+        const from = {
+            source: request.requesterResidentId ? ("RESIDENT" as const) : ("STAFF" as const),
+            reporterResidentId: request.requesterResidentId,
+            reporterStaffId: request.requesterStaffId,
+            reporterName: current.requesterName,
+            reportedOn: await this.defects.companyDay(companyCode, request.createdAt),
+        };
+        const created = await this.defects.createFromRequest(companyCode, userId, dto, from, async (tx, defect) => {
+            const linked = await tx.workRequest.updateMany({
+                where: { id, status: { in: ["SUBMITTED", "APPROVED"] }, workOrderId: null, defectId: null },
+                data: { status: "CONVERTED", defectId: defect.id, reviewedById: actor.userId, reviewedAt: new Date() },
+            });
+            if (linked.count !== 1) throw new ConflictException(`${current.requestNumber} is already converted`);
+            await tx.defectActivity.create({
+                data: { companyId: current.companyId, defectId: defect.id, type: "UPDATED", message: `Created from request ${current.requestNumber} (by ${current.requesterName})`, userId: actor.userId, actorName: actor.name },
+            });
+            await this.audit.log(tx, {
+                action: "CONVERT",
+                entityType: AUDIT_ENTITY.workRequest,
+                entityId: id,
+                entityCode: current.requestNumber,
+                summary: `Converted work request ${current.requestNumber} to defect ${defect.defectNumber}`,
+                changes: { status: { from: current.status, to: "CONVERTED" }, defect: { from: null, to: defect.defectNumber } },
+            });
+        });
+        return { defectId: created.id, defectNumber: created.defectNumber };
     }
 
     // ---------- Photos ----------

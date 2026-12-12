@@ -1,9 +1,9 @@
 /**
  * File: src/maintenance/categories/categories.service.ts
- * Purpose: Categories of the company for 4 types: ASSET, PART, WORK_ORDER, PM
+ * Purpose: Categories of the company for 5 types: ASSET, PART, WORK_ORDER, PM, DEFECT (Step 36)
  *          (managed in Settings → Categories).
  *          Rules: name (any case) and code unique per company AND type (409);
- *          type and code can't change; a category in use (assets, work orders, PPM plans, parts, vendor services)
+ *          type and code can't change; a category in use (assets, work orders, PPM plans, parts, vendor services, defects)
  *          can't be deleted (409).
  */
 import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
@@ -16,7 +16,7 @@ import { PrismaService } from "../../prisma/prisma.service.js";
 import type { CategoryDto, CategoryFilterDto, UpdateCategoryDto } from "./category.schema.js";
 
 // Words used in messages
-const TYPE_LABEL: Record<CategoryType, string> = { ASSET: "asset", PART: "part", WORK_ORDER: "work order", PM: "PM" };
+const TYPE_LABEL: Record<CategoryType, string> = { ASSET: "asset", PART: "part", WORK_ORDER: "work order", PM: "PM", DEFECT: "defect" };
 
 @Injectable()
 export class CategoriesService {
@@ -30,12 +30,12 @@ export class CategoriesService {
         const rows = await this.prisma.category.findMany({
             where: { company: { code: companyCode }, ...(filter.type ? { type: filter.type } : {}) },
             orderBy: [{ type: "asc" }, { name: "asc" }],
-            include: { _count: { select: { assets: true, workOrders: true, ppmPlans: true, ppmWorkPlans: true, parts: true, vendors: true } } },
+            include: { _count: { select: { assets: true, workOrders: true, ppmPlans: true, ppmWorkPlans: true, parts: true, vendors: true, defects: true } } },
         });
-        // Parts (type PART) and vendors offering it as a service (type WORK_ORDER) count too
+        // Parts (type PART), vendors offering it as a service (type WORK_ORDER) and defects (type DEFECT) count too
         return rows.map(({ _count, ...c }) => ({
             ...c,
-            usedBy: _count.assets + _count.workOrders + _count.ppmPlans + _count.ppmWorkPlans + _count.parts + _count.vendors,
+            usedBy: _count.assets + _count.workOrders + _count.ppmPlans + _count.ppmWorkPlans + _count.parts + _count.vendors + _count.defects,
         }));
     }
 
@@ -104,6 +104,10 @@ export class CategoriesService {
         const vendors = await this.prisma.vendor.count({ where: { services: { some: { id } } } });
         if (vendors > 0) {
             throw new ConflictException(`This category is a service of ${vendors} vendor(s) — remove it from them first`);
+        }
+        const defects = await this.prisma.defect.count({ where: { categoryId: id } });
+        if (defects > 0) {
+            throw new ConflictException(`This category is used by ${defects} defect(s) — move them to another category first`);
         }
         await this.prisma.$transaction(async (tx) => {
             await tx.category.delete({ where: { id } });

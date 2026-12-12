@@ -6,6 +6,8 @@
  *          - "general"     → display name, time zone, currency, date format, week start
  *          - "work-orders" → which work-order fields are required / optional / disabled + toggles
  *                            (read by the Maintenance module's work orders in Step 21).
+ *          - "defects"     → DLP tracking (Step 36): target fix days per severity, default DLP length,
+ *                            joint inspection required before "rectified".
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -99,12 +101,31 @@ const WORK_ORDER_DEFAULTS: z.infer<typeof workOrdersSchema> = {
     requireAfterPhotoOnComplete: false, // saved values without it get this default (deep merge)
 };
 
+// ---------- "defects" (Step 36, DLP tracking) ----------
+
+// Days the contractor gets to fix a defect, counted from the day it is sent (the office can change the date)
+const days = z.int("Whole days").min(1, "At least 1 day").max(365, "At most 365 days");
+
+const defectsSchema = z.object({
+    targetDays: z.object({ LOW: days, MEDIUM: days, HIGH: days, CRITICAL: days }),
+    defaultDlpMonths: z.int("Whole months").min(1, "At least 1 month").max(120, "At most 120 months"), // end date = handover + N months
+    requireInspectionBeforeRectified: z.boolean(), // "rectified" only after at least one joint inspection
+});
+
+// Qatar FM practice (to confirm with the customer): critical next day, 12-month DLP, inspection optional
+const DEFECT_DEFAULTS: z.infer<typeof defectsSchema> = {
+    targetDays: { LOW: 30, MEDIUM: 14, HIGH: 7, CRITICAL: 1 },
+    defaultDlpMonths: 12,
+    requireInspectionBeforeRectified: false,
+};
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
 export const SETTINGS = {
     general: { schema: generalSchema, defaults: GENERAL_DEFAULTS, module: undefined },
     "work-orders": { schema: workOrdersSchema, defaults: WORK_ORDER_DEFAULTS, module: "maintenance" },
+    defects: { schema: defectsSchema, defaults: DEFECT_DEFAULTS, module: "maintenance" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

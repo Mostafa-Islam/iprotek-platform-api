@@ -55,4 +55,15 @@ describe("default roles", () => {
         expect(requester.scope).toBe("own");
         expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "work-requests.create", "work-requests.view"]);
     });
+
+    // Step 36 (DLP): technicians report defects; the office (Partial Access) runs the whole flow; the Auditor only looks
+    it("give DLP defects: Technician view + create, Partial Access everything, Auditor view / export only", () => {
+        const role = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions;
+        expect(role("Technician")).toEqual(expect.arrayContaining(["defects.view", "defects.create"]));
+        expect(role("Technician").filter((p) => p.startsWith("defects.") || p.startsWith("dlp-periods."))).toHaveLength(2);
+        for (const p of ["defects.approve", "defects.delete", "dlp-periods.create", "dlp-periods.edit"]) expect(role("Partial Access Admin")).toContain(p);
+        expect(role("Auditor")).toEqual(expect.arrayContaining(["defects.view", "defects.export", "dlp-periods.view"]));
+        expect(role("Auditor")).not.toContain("defects.approve");
+        expect(role("Requester").some((p) => p.startsWith("defects."))).toBe(false);
+    });
 });

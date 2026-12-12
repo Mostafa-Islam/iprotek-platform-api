@@ -1,7 +1,8 @@
 /**
  * File: src/maintenance/maintenance.module.ts
  * Purpose: Asset & Maintenance module (module key "maintenance"): categories (4 types), assets,
- *          work orders, work requests, PPM plans (+ the PPM scheduler timer), tenant appointments (Step 35), vendors, stores and spare parts
+ *          work orders, work requests, PPM plans (+ the PPM scheduler timer), tenant appointments (Step 35), DLP periods + defects
+ *          (Step 36), vendors, stores and spare parts
  *          (StockService = the only way stock changes). Imports only CORE modules — never
  *          another module: Locations (place rules), Settings (work-order settings), Auth (data scope),
  *          Storage (work-request photos), Import (bulk import: it registers its assets / vendors / parts importers).
@@ -24,6 +25,10 @@ import { AssetFilesService } from "./assets/asset-files.service.js";
 import { AssetsService } from "./assets/assets.service.js";
 import { CategoriesController } from "./categories/categories.controller.js";
 import { CategoriesService } from "./categories/categories.service.js";
+import { DefectsController } from "./defects/defects.controller.js";
+import { DefectsService } from "./defects/defects.service.js";
+import { DlpPeriodsController } from "./dlp-periods/dlp-periods.controller.js";
+import { DlpPeriodsService } from "./dlp-periods/dlp-periods.service.js";
 import { MaintenanceHistorySource } from "./history/maintenance-history.source.js";
 import { AssetsImporter } from "./import/assets.importer.js";
 import { PartsImporter } from "./import/parts.importer.js";
@@ -54,7 +59,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
     // SubscriptionsModule = the PPM scheduler skips companies without this module
     // HistoryModule = unit / building history (this module registers its source there)
     imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule],
-    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController, AppointmentsController, MyAppointmentsController],
+    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController, AppointmentsController, MyAppointmentsController, DlpPeriodsController, DefectsController],
     providers: [
         CategoriesService,
         AssetsService,
@@ -63,6 +68,8 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
         WorkOrdersService,
         WorkOrderPhotosService, // before / after photos (Step 29)
         WorkRequestsService,
+        DlpPeriodsService, // DLP periods (Step 36) — used by defects (eligibility)
+        DefectsService, // defects (Step 36) — used by work requests (convert to defect)
         PpmService,
         PpmGeneratorService,
         PpmSchedulerService,

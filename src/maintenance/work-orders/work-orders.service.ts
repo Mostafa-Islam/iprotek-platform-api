@@ -13,7 +13,7 @@
  *            are final (no edits); delete only OPEN / CANCELLED
  *          - asset automation: AssetsService.refreshStatus in the same transaction (logged in the activity)
  *          - every change writes WorkOrderActivity rows (the timeline)
- *          - a work order converted from a work request can't be deleted (409 → cancel it instead)
+ *          - a work order converted from a work request — or from a DLP defect (Step 36) — can't be deleted (409 → cancel it)
  *          - checklist (WorkOrderTask, copied from a PPM plan): tick / untick while not finished;
  *            COMPLETED needs every item ticked (400)
  *          - createFromPlan(): the PPM generator's way in (no user, actor "System", no settings rules —
@@ -250,6 +250,8 @@ export class WorkOrdersService {
                 photos: { orderBy: { createdAt: "asc" }, select: PHOTO_SELECT }, // before / after / other (Step 29)
                 // Converted from a request → its photos too (read-only, "From request")
                 request: { select: { id: true, requestNumber: true, photos: { orderBy: { createdAt: "asc" }, select: { id: true, fileName: true, mimeType: true, size: true, createdAt: true } } } },
+                // Converted from a DLP defect (Step 36): "From defect DEF-…" (back-charge = the contractor pays)
+                defect: { select: { id: true, defectNumber: true, backCharge: true } },
             },
         });
         if (!row) throw new NotFoundException("Work order not found");
@@ -710,6 +712,9 @@ export class WorkOrdersService {
         // The requester follows it from their request → keep it
         const request = await this.prisma.workRequest.findUnique({ where: { workOrderId: id }, select: { requestNumber: true } });
         if (request) throw new ConflictException(`${current.woNumber} came from request ${request.requestNumber} — cancel it instead of deleting`);
+        // The defect keeps pointing to it (its cost may be charged to the contractor)
+        const defect = await this.prisma.defect.findUnique({ where: { workOrderId: id }, select: { defectNumber: true } });
+        if (defect) throw new ConflictException(`${current.woNumber} came from defect ${defect.defectNumber} — cancel it instead of deleting`);
         // Its parts history (stock movements, costs) must stay
         const partLines = await this.prisma.workOrderPart.count({ where: { workOrderId: id } });
         if (partLines > 0) throw new ConflictException(`${current.woNumber} has parts history — keep it cancelled instead of deleting`);

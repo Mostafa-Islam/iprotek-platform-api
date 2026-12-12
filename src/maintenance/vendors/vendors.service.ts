@@ -145,12 +145,20 @@ export class VendorsService {
     // Not while parts, receipts or work orders point at it
     async remove(companyCode: string, id: string) {
         const vendor = await this.findInCompany(companyCode, id);
-        const [parts, receipts, workOrders] = await Promise.all([
+        const [parts, receipts, workOrders, periods, defects] = await Promise.all([
             this.prisma.part.count({ where: { defaultVendorId: id } }),
             this.prisma.partMovement.count({ where: { vendorId: id } }),
             this.prisma.workOrder.count({ where: { vendorId: id } }),
+            this.prisma.dlpPeriod.count({ where: { vendorId: id } }), // responsible contractor (Step 36)
+            this.prisma.defect.count({ where: { vendorId: id } }),
         ]);
-        const used = [parts && `${parts} part(s)`, receipts && `${receipts} stock receipt(s)`, workOrders && `${workOrders} work order(s)`].filter(Boolean);
+        const used = [
+            parts && `${parts} part(s)`,
+            receipts && `${receipts} stock receipt(s)`,
+            workOrders && `${workOrders} work order(s)`,
+            periods && `${periods} DLP period(s)`,
+            defects && `${defects} defect(s)`,
+        ].filter(Boolean);
         if (used.length) throw new ConflictException(`${vendor.name} is used by ${used.join(", ")} — deactivate instead of deleting`);
         await this.prisma.$transaction(async (tx) => {
             await tx.vendor.delete({ where: { id } });

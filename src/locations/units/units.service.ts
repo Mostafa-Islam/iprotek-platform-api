@@ -4,7 +4,8 @@
  *          Also holds the shared unit rules used by other services
  *          (LevelsService, BuildingsService, ResidentsService):
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
- *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans and assertNoStores (Maintenance module tables, read only).
+ *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans, assertNoStores and assertNoDlp
+ *          (Maintenance module tables, read only).
  *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
  *          used by bulk import — src/common/db.ts).
  *          Create (one audit row per unit) / edit / delete write audit rows with the same transaction (AuditService).
@@ -117,6 +118,7 @@ export class UnitsService {
         await this.assertNoWorkOrders({ unitId: unit.id });
         await this.assertNoPpmPlans({ unitId: unit.id });
         await this.assertNoStores({ unitId: unit.id });
+        await this.assertNoDlp({ unitId: unit.id }, { units: { some: { id: unit.id } } });
         await this.prisma.$transaction(async (tx) => {
             await tx.unit.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}`, places: [{ buildingId: unit.buildingId, unitId: id }] });
@@ -246,6 +248,23 @@ export class UnitsService {
         if (stores.length > 0) {
             const label = stores.length === 1 ? "store is" : "stores are";
             throw new ConflictException(`${stores.length} ${label} here (${listNumbers(stores.map((s) => s.name), 3)}) — move or delete ${stores.length === 1 ? "it" : "them"} first`);
+        }
+    }
+
+    // Places with defects or DLP periods can't be deleted (Defect / DlpPeriod → Building / Level / Unit is NoAction;
+    // a period narrowed to this level / unit would silently lose it). Step 36. Core only READS the module's tables.
+    // Message: "2 defects are recorded here (DEF-000001, DEF-000004) — delete them first" /
+    //          "1 DLP period covers this place (DLP-0001) — edit or delete it first"
+    async assertNoDlp(defects: Prisma.DefectWhereInput, periods: Prisma.DlpPeriodWhereInput) {
+        const found = await this.prisma.defect.findMany({ where: defects, select: { defectNumber: true }, orderBy: { defectNumber: "asc" } });
+        if (found.length > 0) {
+            const label = found.length === 1 ? "defect is" : "defects are";
+            throw new ConflictException(`${found.length} ${label} recorded here (${listNumbers(found.map((d) => d.defectNumber), 3)}) — delete them first`);
+        }
+        const covering = await this.prisma.dlpPeriod.findMany({ where: periods, select: { code: true }, orderBy: { code: "asc" } });
+        if (covering.length > 0) {
+            const label = covering.length === 1 ? "DLP period covers" : "DLP periods cover";
+            throw new ConflictException(`${covering.length} ${label} this place (${listNumbers(covering.map((p) => p.code), 3)}) — edit or delete ${covering.length === 1 ? "it" : "them"} first`);
         }
     }
 

@@ -6,7 +6,7 @@
  *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance (incl. spare parts, vendors),
  *            reports (view + export), resident documents (view + edit)
  *          - Technician (scope own): work orders view / edit (incl. issuing parts to their work orders),
- *            assets / PPM / spare-parts view, send work requests
+ *            assets / PPM / spare-parts view, send work requests, report defects and see the ones they reported (Step 36)
  *          - Auditor (scope all): every *.view and *.export EXCEPT personal documents (PERSONAL_DATA_PERMISSIONS)
  *          - Requester (scope own): send work requests and see only their own (residents' logins), and
  *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35)
@@ -55,7 +55,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Works on the work orders assigned to them",
         scope: "own",
         locked: false,
-        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "spare-parts.view", "work-requests.view", "work-requests.create"],
+        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "spare-parts.view", "work-requests.view", "work-requests.create", "defects.view", "defects.create"],
     },
     {
         name: "Auditor",

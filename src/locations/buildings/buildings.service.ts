@@ -95,6 +95,7 @@ export class BuildingsService {
         await this.units.assertNoWorkOrders({ buildingId: building.id });
         await this.units.assertNoPpmPlans({ buildingId: building.id });
         await this.units.assertNoStores({ buildingId: building.id });
+        await this.units.assertNoDlp({ buildingId: building.id }, { buildingId: building.id });
 
         await this.prisma.$transaction(async (tx) => {
             await tx.building.delete({ where: { id } });

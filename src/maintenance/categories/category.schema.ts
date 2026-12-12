@@ -1,13 +1,13 @@
 /**
  * File: src/maintenance/categories/category.schema.ts
  * Purpose: Rules for the POST /categories and PATCH /categories/:id body, and the GET filter.
- *          4 types (asset, part, work order, PM). Type and code are set once on create;
+ *          5 types (asset, part, work order, PM, defect — Step 36). Type and code are set once on create;
  *          edit doesn't send them (read-only).
  */
 import { z } from "zod";
 
 // Same values as the CategoryType enum in schema.prisma
-export const CATEGORY_TYPES = ["ASSET", "PART", "WORK_ORDER", "PM"] as const;
+export const CATEGORY_TYPES = ["ASSET", "PART", "WORK_ORDER", "PM", "DEFECT"] as const;
 
 // Badge colors = design token names on the front end
 export const CATEGORY_COLORS = ["primary", "success", "warning", "danger", "purple", "indigo", "teal"] as const;

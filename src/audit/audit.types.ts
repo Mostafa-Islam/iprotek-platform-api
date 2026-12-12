@@ -54,6 +54,8 @@ export const AUDIT_ENTITY = {
     vendor: "vendor",
     store: "store",
     part: "part",
+    dlpPeriod: "dlp-period", // Step 36
+    defect: "defect",
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)

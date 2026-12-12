@@ -16,6 +16,8 @@
  *          POST   /work-requests/:id/reject {reason}   → reject                            (work-requests.approve)
  *          POST   /work-requests/:id/convert {work order} → create + link the work order   (work-requests.approve;
  *                                                         also work-orders.create, checked in the service)
+ *          POST   /work-requests/:id/convert-to-defect {defect} → create + link a DLP defect (Step 36)
+ *                                                        (work-requests.approve; also defects.create, checked in the service)
  */
 import {
     Body,
@@ -39,6 +41,7 @@ import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { streamStoredFile } from "../../common/storage/uploads.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { workOrderSchema, type WorkOrderDto } from "../work-orders/work-order.schema.js";
+import { defectFromRequestSchema, type DefectFromRequestDto } from "../defects/defect.schema.js";
 import {
     MAX_PHOTO_BYTES,
     MAX_PHOTOS,
@@ -178,5 +181,17 @@ export class WorkRequestsController {
         @Body(new ZodValidationPipe(workOrderSchema)) dto: WorkOrderDto,
     ) {
         return this.requests.convert(companyCode, user.sub, id, dto);
+    }
+
+    // The body is the defect's "what and where" (reporter and reported date come from the request)
+    @RequirePermission("work-requests.approve")
+    @Post(":id/convert-to-defect")
+    convertToDefect(
+        @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
+        @Param("id", ParseUUIDPipe) id: string,
+        @Body(new ZodValidationPipe(defectFromRequestSchema)) dto: DefectFromRequestDto,
+    ) {
+        return this.requests.convertToDefect(companyCode, user.sub, id, dto);
     }
 }
