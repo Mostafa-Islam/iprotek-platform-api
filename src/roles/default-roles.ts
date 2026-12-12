@@ -8,7 +8,8 @@
  *          - Technician (scope own): work orders view / edit (incl. issuing parts to their work orders),
  *            assets / PPM / spare-parts view, send work requests
  *          - Auditor (scope all): every *.view and *.export EXCEPT personal documents (PERSONAL_DATA_PERMISSIONS)
- *          - Requester (scope own): send work requests and see only their own (residents' logins)
+ *          - Requester (scope own): send work requests and see only their own (residents' logins), and
+ *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
@@ -71,7 +72,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Residents and others who report problems: sends work requests and sees only their own",
         scope: "own",
         locked: false,
-        permissions: ["work-requests.view", "work-requests.create"],
+        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit"],
     },
 ];
 

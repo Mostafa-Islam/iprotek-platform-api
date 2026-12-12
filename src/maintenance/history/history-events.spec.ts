@@ -3,10 +3,10 @@
  * Purpose: Unit tests of the Maintenance history event mapping: work orders (PPM type, cost only when allowed,
  *          cancelled = no cost, same math as maintenanceCost), requests, the building-history place label, assets
  *          (install date as an all-day event, moves / status / disposal from audit rows, other edits ignored) and parts
- *          (a return's cost is negative).
+ *          (a return's cost is negative), tenant visits (Step 35: titles per step, resident marked, contact changes hidden).
  */
 import { maintenanceCost } from "../reports/report-math.js";
-import { assetAuditEvent, assetInstalledEvent, partEvent, placeOf, workOrderEvent, workRequestEvent, type WorkOrderRow } from "./history-events.js";
+import { appointmentEvent, assetAuditEvent, assetInstalledEvent, partEvent, placeOf, workOrderEvent, workRequestEvent, type AppointmentEventRow, type WorkOrderRow } from "./history-events.js";
 
 const unitView = { kind: "unit" as const };
 const buildingView = { kind: "building" as const };
@@ -109,5 +109,43 @@ describe("part events", () => {
         expect(partEvent(move("ISSUE"), unitView, true)).toMatchObject({ kind: "issue", title: "Issued 2 pcs Air filter to WO-000010", cost: 25, href: "/parts/p1" });
         expect(partEvent(move("RETURN"), unitView, true)).toMatchObject({ kind: "return", title: "Returned 2 pcs Air filter from WO-000010", cost: -25 });
         expect(partEvent(move("ISSUE"), unitView, false).cost).toBeNull();
+    });
+});
+
+describe("tenant visit events", () => {
+    const visit = (over: Partial<AppointmentEventRow> = {}): AppointmentEventRow => ({
+        id: "e1",
+        type: "CONFIRMED",
+        startsAt: new Date("2026-12-14T06:00:00.000Z"),
+        endsAt: new Date("2026-12-14T08:00:00.000Z"),
+        fromStartsAt: null,
+        fromEndsAt: null,
+        note: null,
+        actorType: "OFFICE",
+        actorName: "Office",
+        at,
+        appointment: { contactName: "Fatima", workOrder: { id: "w1", woNumber: "WO-000010", ...place } },
+        ...over,
+    });
+
+    it("titles each step with the window in the company time zone and links the work order", () => {
+        expect(appointmentEvent(visit(), buildingView, "Asia/Qatar")).toMatchObject({
+            id: "appointments:e1:confirmed",
+            type: "appointment",
+            kind: "confirmed",
+            title: "Visit confirmed: 14 Dec 2026, 09:00–11:00",
+            code: "WO-000010",
+            href: "/work-orders/w1",
+            place: { label: "03 / U-0301", href: "/locations/units/u1" },
+        });
+        const moved = visit({ type: "RESCHEDULED", fromStartsAt: new Date("2026-12-13T06:00:00.000Z"), fromEndsAt: new Date("2026-12-13T07:00:00.000Z") });
+        expect(appointmentEvent(moved, unitView, "Asia/Qatar")?.title).toBe("Visit moved from 13 Dec 2026, 09:00–10:00 to 14 Dec 2026, 09:00–11:00");
+        expect(appointmentEvent(visit({ type: "CREATED", startsAt: null, endsAt: null }), unitView, "Asia/Qatar")?.title).toBe("Visit to book with Fatima");
+    });
+
+    it("adds the reason to no access, marks the resident and hides contact changes", () => {
+        expect(appointmentEvent(visit({ type: "NO_ACCESS", note: "Nobody home" }), unitView, "Asia/Qatar")?.title).toBe("No access: 14 Dec 2026, 09:00–11:00 — Nobody home");
+        expect(appointmentEvent(visit({ actorType: "RESIDENT", actorName: "Fatima" }), unitView, "Asia/Qatar")?.who).toBe("Fatima (resident)");
+        expect(appointmentEvent(visit({ type: "CONTACT_CHANGED" }), unitView, "Asia/Qatar")).toBeNull();
     });
 });

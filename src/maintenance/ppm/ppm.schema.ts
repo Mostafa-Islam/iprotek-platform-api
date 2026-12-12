@@ -47,6 +47,8 @@ export const ppmPlanSchema = z
         startDate: date,
         endDate: date.nullish(),
         leadDays: z.int().min(0).max(90),
+        // Step 35: every work order gets a visit to book with the unit's resident (unit plans only — checked in PpmService)
+        needsAppointment: z.boolean().default(false),
     })
     .superRefine((v, ctx) => {
         // "Every N" range per unit (e.g. at most every 24 months)

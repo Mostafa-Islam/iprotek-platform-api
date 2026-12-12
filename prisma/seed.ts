@@ -22,6 +22,9 @@
  *          who moved from another unit of their building.
  *          Warranty and due dates are relative to TODAY, so "expired" / "overdue" stay true on every run.
  *          Assets with a work order IN_PROGRESS / ON_HOLD end up UNDER_MAINTENANCE (same rule as the API).
+ *          Tenant appointments (Step 35): PPM-0009 "needs a tenant appointment" on the resident login's unit (an older visit
+ *          DONE, the next one PROPOSED for the resident to confirm), a resident-requested change, a NO_ACCESS visit with its
+ *          new TO_BOOK one (work order on hold), a visit CONFIRMED for today (technician Rajesh Kumar) and one to book.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -41,6 +44,7 @@ import { hash } from "bcryptjs";
 import { createDefaultRoles, unknownDefaultPermissions } from "../src/roles/default-roles.js";
 import { addDays, indexOnOrAfter, isoDate, occurrence, type FrequencyUnit } from "../src/maintenance/ppm/ppm-schedule.js";
 import { applyMove, UNIT_LABEL, type StockLevels, type StockMove } from "../src/maintenance/parts/stock-math.js";
+import { zonedMidnight } from "../src/common/time-zone.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -234,13 +238,15 @@ async function main() {
     const requestCount = await seedWorkRequests(company.id, resident);
     const ppm = await seedPpm(company.id);
     const stock = await seedParts(company.id);
+    const visits = await seedAppointments(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
             `${residentCount} residents (${stayCount} stays), ${occupiedCount} occupied units, ` +
             `${staffCount} staff (${logins} with portal login), ${CATEGORIES.length + OTHER_CATEGORIES.length} categories, ` +
             `${assetCount} assets, ${workOrderCount + 2 + ppm.workOrders} work orders, ${requestCount} work requests, ` +
-            `${ppm.plans} PPM plans, ${stock.vendors} vendors, ${stock.stores} stores, ${stock.parts} parts (${stock.issued} issued on work orders)`,
+            `${ppm.plans + 1} PPM plans, ${stock.vendors} vendors, ${stock.stores} stores, ${stock.parts} parts (${stock.issued} issued on work orders), ` +
+            `${visits.appointments} tenant appointments (+${visits.workOrders} work orders)`,
     );
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
@@ -1583,3 +1589,254 @@ main()
         process.exit(1);
     })
     .finally(() => prisma.$disconnect());
+
+// ---------- Tenant appointments (Step 35, Maintenance module) ----------
+
+// A Doha time n days from today ("14:00") → instant (Qatar has no summer time)
+const dohaAt = (days: number, hhmm: string) => {
+    const [h, m] = hhmm.split(":").map(Number);
+    return new Date(zonedMidnight(isoDate(fromToday(days)), "Asia/Qatar").getTime() + (h * 60 + m) * 60_000);
+};
+
+// One appointment step (AppointmentEvent) as the seed writes it
+type VisitStep = {
+    type: "CREATED" | "PROPOSED" | "CONFIRMED" | "RESCHEDULED" | "CHANGE_REQUESTED" | "DONE" | "NO_ACCESS" | "CANCELLED";
+    at: Date;
+    by: "office" | "resident" | "system";
+    window?: [Date, Date];
+    from?: [Date, Date];
+    note?: string;
+};
+
+// The demo visits: PPM-0009 on the resident login's unit + 4 manual work orders in Pearl Tower (Rajesh Kumar)
+async function seedAppointments(companyId: string, resident: ResidentLogin) {
+    const HOUR = 3_600_000;
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const rajesh = await prisma.staff.findFirstOrThrow({ where: { companyId, employeeId: "EMP-0001" }, select: { id: true, name: true, user: { select: { id: true, name: true } } } });
+    const tech = rajesh.user!;
+    const pm = await prisma.category.findFirstOrThrow({ where: { companyId, type: "PM", code: "PSERV" }, select: { id: true } });
+    const serv = await prisma.category.findFirst({ where: { companyId, type: "WORK_ORDER", code: "SERV" }, select: { id: true } });
+    const repair = await prisma.category.findFirst({ where: { companyId, type: "WORK_ORDER", code: "REP" }, select: { id: true } });
+
+    // Three other occupied units of Pearl Tower with a current Master Tenant or Owner (open stay, ACTIVE)
+    const stays = await prisma.residentStay.findMany({
+        where: { companyId, buildingId: resident.buildingId, movedOutOn: null, type: { in: ["master_tenant", "owner"] }, unitId: { not: resident.unitId }, resident: { status: "ACTIVE" } },
+        orderBy: [{ type: "asc" }, { unitId: "asc" }],
+        select: { residentId: true, residentName: true, unitId: true, unit: { select: { levelId: true, number: true } } },
+    });
+    const otherUnits = [...new Map(stays.map((st) => [st.unitId, st])).values()].slice(0, 3);
+    if (otherUnits.length < 3) throw new Error("Seed: Pearl Tower needs 3 occupied units for the appointment examples");
+
+    const used = await prisma.workOrder.findMany({ where: { companyId }, select: { woNumber: true } });
+    let woCounter = Math.max(0, ...used.map((w) => Number(w.woNumber.slice(3))));
+    let appointments = 0;
+    let workOrders = 0;
+
+    // A work order in a unit (Rajesh assigned) with its timeline
+    const workOrder = async (o: {
+        title: string;
+        unitId: string;
+        levelId: string;
+        status: WorkOrderStatus;
+        due: number | Date; // days from today, or a PPM due date
+        created: number;
+        categoryId?: string | null;
+        ppm?: { planId: string; planNumber: string };
+        activity: [Prisma.WorkOrderActivityCreateWithoutWorkOrderInput["type"], string, Date, "office" | "tech" | "system"][];
+    }) => {
+        const woNumber = `WO-${String(++woCounter).padStart(6, "0")}`;
+        const due = typeof o.due === "number" ? fromToday(o.due) : o.due;
+        const createdAt = new Date(fromToday(o.created).getTime() + 6 * HOUR);
+        const finished = o.status === "COMPLETED" || o.status === "CLOSED";
+        const actor = (who: "office" | "tech" | "system") => (who === "office" ? admin : who === "tech" ? tech : null);
+        workOrders++;
+        return prisma.workOrder.create({
+            data: {
+                companyId,
+                woNumber,
+                title: o.title,
+                categoryId: o.categoryId ?? null,
+                priority: "MEDIUM",
+                status: o.status,
+                buildingId: resident.buildingId,
+                levelId: o.levelId,
+                unitId: o.unitId,
+                dueDate: due,
+                createdAt,
+                startedAt: o.status === "OPEN" ? null : new Date(createdAt.getTime() + 26 * HOUR),
+                completedAt: finished ? new Date(createdAt.getTime() + 28 * HOUR) : null,
+                completionNotes: finished ? "Filters cleaned, unit working normally" : null,
+                createdById: o.ppm ? null : admin.id,
+                ppmPlanId: o.ppm?.planId ?? null,
+                ppmKey: o.ppm ? `${o.ppm.planId}:${isoDate(due)}:-` : null,
+                assignees: { connect: { id: rajesh.id } },
+                activity: {
+                    create: [
+                        { type: "CREATED", message: o.ppm ? `Created ${woNumber} from PPM plan ${o.ppm.planNumber} (due ${isoDate(due)})` : `Created ${woNumber}`, createdAt, actorName: o.ppm ? "System" : admin.name, ...(o.ppm ? {} : { user: { connect: { id: admin.id } } }) },
+                        { type: "ASSIGNED", message: `Assigned to ${rajesh.name}`, createdAt, actorName: o.ppm ? "System" : admin.name },
+                        ...o.activity.map(([type, message, at, who]) => ({ type, message, createdAt: at, actorName: actor(who)?.name ?? "System", ...(actor(who) ? { user: { connect: { id: actor(who)!.id } } } : {}) })),
+                    ],
+                },
+            },
+            select: { id: true, woNumber: true },
+        });
+    };
+
+    // An appointment with its steps; the row's fields follow the last step
+    const visit = async (o: {
+        workOrderId: string;
+        unitId: string;
+        contact: { id: string | null; name: string };
+        status: "TO_BOOK" | "PROPOSED" | "CONFIRMED" | "DONE" | "NO_ACCESS" | "CANCELLED";
+        window?: [Date, Date];
+        steps: VisitStep[];
+        notes?: string;
+        residentNote?: string;
+        outcomeNote?: string;
+    }) => {
+        const who = (by: VisitStep["by"]) =>
+            by === "office" ? { actorType: "OFFICE" as const, actorId: admin.id, actorName: admin.name }
+            : by === "resident" ? { actorType: "RESIDENT" as const, actorId: resident.userId, actorName: o.contact.name }
+            : { actorType: "SYSTEM" as const, actorId: null, actorName: "System" };
+        const booked = o.steps.filter((st) => st.type === "PROPOSED" || st.type === "RESCHEDULED" || (st.type === "CONFIRMED" && st.window)).at(-1);
+        const confirmed = o.status === "CONFIRMED" || o.status === "DONE" ? o.steps.filter((st) => st.type === "CONFIRMED").at(-1) : undefined;
+        const last = o.steps[o.steps.length - 1];
+        const final = o.status === "DONE" || o.status === "NO_ACCESS" || o.status === "CANCELLED";
+        appointments++;
+        await prisma.appointment.create({
+            data: {
+                companyId,
+                workOrderId: o.workOrderId,
+                buildingId: resident.buildingId,
+                unitId: o.unitId,
+                contactResidentId: o.contact.id,
+                contactName: o.contact.name,
+                status: o.status,
+                startsAt: o.window?.[0] ?? null,
+                endsAt: o.window?.[1] ?? null,
+                notes: o.notes ?? null,
+                residentNote: o.residentNote ?? null,
+                changeRequested: !!o.residentNote && o.status === "TO_BOOK",
+                outcomeNote: o.outcomeNote ?? null,
+                rescheduleCount: o.steps.filter((st) => st.type === "RESCHEDULED").length,
+                ...(booked && o.window ? { bookedById: admin.id, bookedByName: admin.name, bookedAt: booked.at } : {}),
+                ...(confirmed ? { confirmedById: who(confirmed.by).actorId, confirmedByName: who(confirmed.by).actorName, confirmedAt: confirmed.at, confirmedVia: confirmed.by === "resident" ? ("RESIDENT" as const) : ("OFFICE" as const) } : {}),
+                closedAt: final ? last.at : null,
+                createdAt: o.steps[0].at,
+                events: {
+                    create: o.steps.map((st) => ({
+                        companyId,
+                        type: st.type,
+                        at: st.at,
+                        note: st.note ?? null,
+                        startsAt: st.window?.[0] ?? null,
+                        endsAt: st.window?.[1] ?? null,
+                        fromStartsAt: st.from?.[0] ?? null,
+                        fromEndsAt: st.from?.[1] ?? null,
+                        ...who(st.by),
+                    })),
+                },
+            },
+        });
+    };
+
+    const me = { id: resident.id, name: resident.name };
+    const [noAccessUnit, todayUnit, toBookUnit] = otherUnits;
+    const contactOf = (st: (typeof otherUnits)[number]) => ({ id: st.residentId, name: st.residentName });
+
+    // ---------- PPM-0009: quarterly AC service in the resident login's unit, "needs a tenant appointment" ----------
+    // Due dates from the API's own schedule maths: the first one 85 days ago, the next one in about a week
+    const schedule = { frequencyUnit: "MONTH" as const, interval: 3, startDate: fromToday(-85) };
+    const plan = await prisma.ppmPlan.create({
+        data: {
+            companyId,
+            planNumber: `PPM-${String(PPM_PLANS.length + 1).padStart(4, "0")}`,
+            title: "Quarterly apartment AC service",
+            description: "Split-unit filters and drain line — the technician needs access to the apartment.",
+            categoryId: pm.id,
+            workOrderCategoryId: serv?.id ?? null,
+            priority: "MEDIUM",
+            buildingId: resident.buildingId,
+            levelId: resident.levelId,
+            unitId: resident.unitId,
+            assignmentMode: "STAFF",
+            estimatedMinutes: 60,
+            frequencyUnit: "MONTH",
+            interval: 3,
+            startDate: schedule.startDate,
+            leadDays: 7,
+            nextDueDate: occurrence(schedule, 2),
+            needsAppointment: true,
+            lastRunAt: new Date(fromToday(-2).getTime() + 6 * HOUR),
+            createdById: admin.id,
+            createdAt: new Date(fromToday(-90).getTime() + 8 * HOUR),
+            assignees: { connect: { id: rajesh.id } },
+            tasks: { create: ["Clean the filters", "Flush the drain line", "Check the outlet temperature"].map((title, sortOrder) => ({ title, sortOrder })) },
+        },
+        select: { id: true, planNumber: true, title: true },
+    });
+    const ppm = { planId: plan.id, planNumber: plan.planNumber };
+
+    // Last quarter: visit agreed by the resident, done, work order completed
+    const doneWindow: [Date, Date] = [dohaAt(-84, "09:00"), dohaAt(-84, "11:00")];
+    const past = await workOrder({ title: plan.title, unitId: resident.unitId, levelId: resident.levelId, status: "COMPLETED", due: occurrence(schedule, 0), created: -92, categoryId: serv?.id, ppm,
+        activity: [["UPDATED", `Tenant appointment to book with ${me.name}`, new Date(fromToday(-92).getTime() + 6 * HOUR), "system"]] });
+    await visit({ workOrderId: past.id, unitId: resident.unitId, contact: me, status: "DONE", window: doneWindow, steps: [
+        { type: "CREATED", at: new Date(fromToday(-92).getTime() + 6 * HOUR), by: "system", note: `From the PPM plan — contact: ${me.name}` },
+        { type: "PROPOSED", at: new Date(fromToday(-90).getTime() + 7 * HOUR), by: "office", window: doneWindow },
+        { type: "CONFIRMED", at: new Date(fromToday(-89).getTime() + 15 * HOUR), by: "resident", window: doneWindow },
+        { type: "DONE", at: new Date(doneWindow[1].getTime() + HOUR), by: "office", window: doneWindow },
+    ] });
+
+    // This quarter: a time proposed for in 3 days — the resident can confirm it in "My appointments"
+    const nextWindow: [Date, Date] = [dohaAt(3, "09:00"), dohaAt(3, "11:00")];
+    const current = await workOrder({ title: plan.title, unitId: resident.unitId, levelId: resident.levelId, status: "OPEN", due: occurrence(schedule, 1), created: -2, categoryId: serv?.id, ppm,
+        activity: [["UPDATED", `Tenant appointment to book with ${me.name}`, new Date(fromToday(-2).getTime() + 6 * HOUR), "system"],
+                   ["UPDATED", `Tenant visit proposed: ${isoDate(fromToday(3))} 09:00–11:00`, new Date(fromToday(-1).getTime() + 7 * HOUR), "office"]] });
+    await visit({ workOrderId: current.id, unitId: resident.unitId, contact: me, status: "PROPOSED", window: nextWindow, steps: [
+        { type: "CREATED", at: new Date(fromToday(-2).getTime() + 6 * HOUR), by: "system", note: `From the PPM plan — contact: ${me.name}` },
+        { type: "PROPOSED", at: new Date(fromToday(-1).getTime() + 7 * HOUR), by: "office", window: nextWindow },
+    ] });
+
+    // ---------- Resident asked for another time (manual repair in the same unit) ----------
+    const askedWindow: [Date, Date] = [dohaAt(2, "16:00"), dohaAt(2, "18:00")];
+    const sink = await workOrder({ title: "Kitchen sink draining slowly", unitId: resident.unitId, levelId: resident.levelId, status: "OPEN", due: 6, created: -3, categoryId: repair?.id,
+        activity: [["UPDATED", `${me.name} (resident) asked for another time: Not available that evening — any morning next week please`, new Date(fromToday(-1).getTime() + 18 * HOUR), "system"]] });
+    await visit({ workOrderId: sink.id, unitId: resident.unitId, contact: me, status: "TO_BOOK", residentNote: "Not available that evening — any morning next week please", steps: [
+        { type: "CREATED", at: new Date(fromToday(-3).getTime() + 7 * HOUR), by: "office", note: `Contact: ${me.name}` },
+        { type: "PROPOSED", at: new Date(fromToday(-3).getTime() + 7 * HOUR + 60_000), by: "office", window: askedWindow },
+        { type: "CHANGE_REQUESTED", at: new Date(fromToday(-1).getTime() + 18 * HOUR), by: "resident", from: askedWindow, note: "Not available that evening — any morning next week please" },
+    ] });
+
+    // ---------- No access yesterday → work order on hold, a new visit to book ----------
+    const missed: [Date, Date] = [dohaAt(-1, "10:00"), dohaAt(-1, "12:00")];
+    const leak = await workOrder({ title: "AC water leak in the bedroom", unitId: noAccessUnit.unitId, levelId: noAccessUnit.unit.levelId, status: "ON_HOLD", due: 3, created: -4, categoryId: repair?.id,
+        activity: [["STATUS_CHANGED", "Open → In Progress", new Date(fromToday(-1).getTime() + 7 * HOUR), "tech"],
+                   ["STATUS_CHANGED", "In Progress → On Hold: No access — Nobody answered the door, phone switched off", new Date(missed[1].getTime()), "tech"]] });
+    await visit({ workOrderId: leak.id, unitId: noAccessUnit.unitId, contact: contactOf(noAccessUnit), status: "NO_ACCESS", window: missed, outcomeNote: "Nobody answered the door, phone switched off", steps: [
+        { type: "CREATED", at: new Date(fromToday(-4).getTime() + 7 * HOUR), by: "office", note: `Contact: ${noAccessUnit.residentName}` },
+        { type: "CONFIRMED", at: new Date(fromToday(-4).getTime() + 8 * HOUR), by: "office", window: missed, note: "Agreed by phone" },
+        { type: "NO_ACCESS", at: missed[1], by: "office", window: missed, note: "Nobody answered the door, phone switched off" },
+    ] });
+    await visit({ workOrderId: leak.id, unitId: noAccessUnit.unitId, contact: contactOf(noAccessUnit), status: "TO_BOOK", notes: "Call before 8 am or after 5 pm", steps: [
+        { type: "CREATED", at: new Date(missed[1].getTime() + 60_000), by: "office", note: `New booking after no access on ${isoDate(fromToday(-1))}` },
+    ] });
+
+    // ---------- Confirmed for today (Rajesh Kumar's "My work" and the "Today's visits" widget) ----------
+    const todayWindow: [Date, Date] = [dohaAt(0, "14:00"), dohaAt(0, "16:00")];
+    const door = await workOrder({ title: "Balcony door lock stiff", unitId: todayUnit.unitId, levelId: todayUnit.unit.levelId, status: "OPEN", due: 1, created: -5, categoryId: repair?.id, activity: [] });
+    await visit({ workOrderId: door.id, unitId: todayUnit.unitId, contact: contactOf(todayUnit), status: "CONFIRMED", window: todayWindow, steps: [
+        { type: "CREATED", at: new Date(fromToday(-5).getTime() + 8 * HOUR), by: "office", note: `Contact: ${todayUnit.residentName}` },
+        { type: "PROPOSED", at: new Date(fromToday(-5).getTime() + 8 * HOUR + 60_000), by: "office", window: [dohaAt(-2, "09:00"), dohaAt(-2, "10:00")] },
+        { type: "RESCHEDULED", at: new Date(fromToday(-3).getTime() + 9 * HOUR), by: "office", from: [dohaAt(-2, "09:00"), dohaAt(-2, "10:00")], window: todayWindow, note: "Agreed by phone — resident travelling" },
+        { type: "CONFIRMED", at: new Date(fromToday(-3).getTime() + 9 * HOUR + 60_000), by: "office", window: todayWindow, note: "Agreed by phone" },
+    ] });
+
+    // ---------- A fresh visit to book ----------
+    const paint = await workOrder({ title: "Bathroom ceiling paint peeling", unitId: toBookUnit.unitId, levelId: toBookUnit.unit.levelId, status: "OPEN", due: 10, created: -1, categoryId: repair?.id, activity: [] });
+    await visit({ workOrderId: paint.id, unitId: toBookUnit.unitId, contact: contactOf(toBookUnit), status: "TO_BOOK", steps: [
+        { type: "CREATED", at: new Date(fromToday(-1).getTime() + 9 * HOUR), by: "office", note: `Contact: ${toBookUnit.residentName}` },
+    ] });
+
+    return { appointments, workOrders };
+}

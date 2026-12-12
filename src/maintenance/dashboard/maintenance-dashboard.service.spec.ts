@@ -6,10 +6,12 @@
  *            KPI and list; a role without work-requests.approve → no review tile / list; assigned → its buildings
  *          - same numbers as the lists: the counts use exactly workOrderListWhere() + workOrderScopeFilter (what
  *            GET /work-orders uses); PPM compliance is the report's own total; the trend buckets by company day
+ *          - tenant visits (Step 35): "to book" only with work-orders.edit, "today" for viewers, own scope in "My work"
  */
 import type { Actor, DataScope, DataScopeService } from "../../auth/data-scope.js";
 import type { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
+import type { AppointmentsService } from "../appointments/appointments.service.js";
 import type { AssetsService } from "../assets/assets.service.js";
 import type { PartsService } from "../parts/parts.service.js";
 import type { PpmService } from "../ppm/ppm.service.js";
@@ -51,6 +53,12 @@ function setup(scope: DataScope, permissions: string[], answers: Record<string, 
         parts: { findAll: vi.fn(async () => ({ stats: { total: 5, inactive: 0, low: 2, out: 1, stockValue: 0 }, parts: [] })) },
         assets: { findAll: vi.fn(async () => []) },
         reports: { ppmComplianceTotal: vi.fn(async () => ({ compliance: 75, onTime: 3, planned: 5, cancelled: 0, upcoming: 1 })) },
+        appointments: {
+            dashboardLists: vi.fn(async (_c: string, _s: DataScope, _t: number, wants: { toBook: boolean; today: boolean }) => ({
+                toBook: wants.toBook ? { total: 2, rows: [] } : undefined,
+                today: wants.today ? { total: 1, rows: [] } : undefined,
+            })),
+        },
     };
     const service = new MaintenanceDashboardService(
         prisma,
@@ -61,6 +69,7 @@ function setup(scope: DataScope, permissions: string[], answers: Record<string, 
         services.parts as unknown as PartsService,
         services.assets as unknown as AssetsService,
         services.reports as unknown as ReportsService,
+        services.appointments as unknown as AppointmentsService,
     );
     return { service, calls, services, actor };
 }
@@ -87,6 +96,20 @@ describe("MaintenanceDashboardService sections", () => {
         expect(services.parts.findAll).not.toHaveBeenCalled();
         expect(services.assets.findAll).not.toHaveBeenCalled();
         expect(services.reports.ppmComplianceTotal).not.toHaveBeenCalled();
+        // Today's visits on MY work orders (own scope), never the "to book" list
+        expect(services.appointments.dashboardLists).toHaveBeenCalledWith("TNT-0001", own, 5, { toBook: false, today: true });
+        expect(result).toMatchObject({ myWork: { visitsToday: { total: 1 } } });
+    });
+
+    it("visits: 'to book' only for those who book (work-orders.edit), 'today' for every viewer", async () => {
+        const viewer = setup({ kind: "all" }, ["work-orders.view"]);
+        const v = await viewer.service.dashboard("TNT-0001", "u1");
+        expect(v).toMatchObject({ visits: { toBook: undefined, today: { total: 1 } } });
+        const booker = setup({ kind: "all" }, ["work-orders.view", "work-orders.edit"]);
+        expect(await booker.service.dashboard("TNT-0001", "u1")).toMatchObject({ visits: { toBook: { total: 2 }, today: { total: 1 } } });
+        const none = setup({ kind: "all" }, ["assets.view"]);
+        expect(await none.service.dashboard("TNT-0001", "u1")).toMatchObject({ visits: undefined });
+        expect(none.services.appointments.dashboardLists).not.toHaveBeenCalled();
     });
 
     it("requester (own, no work-orders.view): only my requests, with the New request button", async () => {

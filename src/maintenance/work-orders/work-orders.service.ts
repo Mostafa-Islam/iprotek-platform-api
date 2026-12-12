@@ -33,6 +33,9 @@
  *          - completing: notes, every checklist item ticked and — setting requireAfterPhotoOnComplete — at least
  *            one AFTER photo (completionProblem in work-order-status.ts, 400)
  *          - delete removes the stored photo files after the transaction commits
+ *          - tenant appointments (Step 35, AppointmentsService): a PPM work order of a "needs a tenant appointment" plan
+ *            gets a TO_BOOK visit (createFromPlan); COMPLETED / CANCELLED closes the open visit (same transaction, written
+ *            in the status change's audit row); list / detail rows carry `visit` (the open one) for the "Visit" chip
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, WorkOrderActivityType } from "../../generated/prisma/client.js";
@@ -49,6 +52,7 @@ import { PrismaService } from "../../prisma/prisma.service.js";
 import { workOrderScopeFilter } from "./work-order-scope.js";
 import type { SettingValue } from "../../settings/settings.registry.js";
 import { SettingsService } from "../../settings/settings.service.js";
+import { AppointmentsService } from "../appointments/appointments.service.js";
 import { AssetsService } from "../assets/assets.service.js";
 import type { IssuePartDto, ReturnPartDto } from "../parts/part.schema.js";
 import { formatQuantity, lineCost, quantityError, returnable, round2 } from "../parts/stock-math.js";
@@ -79,6 +83,7 @@ export type PlanWorkOrderInput = {
     tasks: string[];
     previousOpen: string | null; // number of the plan's previous work order that is still open
     notes: string[]; // extra timeline lines ("No active staff with the skill HVAC…")
+    needsAppointment: boolean; // the plan's "needs a tenant appointment" (Step 35) → a TO_BOOK visit when someone lives there
 };
 
 // Names read back for list and detail
@@ -97,6 +102,8 @@ const LIST_INCLUDE = {
     ppmAssets: { select: { id: true, assetCode: true, name: true }, orderBy: { assetCode: "asc" } }, // SINGLE-mode PPM work order
     vendor: { select: { id: true, vendorCode: true, name: true } }, // external contractor
     parts: { select: { quantity: true, returnedQuantity: true, unitCost: true } }, // → parts cost
+    // The open tenant visit, if any (Step 35: "Visit" chip, start warning)
+    appointments: { where: { closedAt: null }, take: 1, select: { id: true, status: true, startsAt: true, endsAt: true, changeRequested: true } },
     _count: { select: { tasks: true } },
 } satisfies Prisma.WorkOrderInclude;
 
@@ -205,6 +212,7 @@ export class WorkOrdersService {
         private readonly stock: StockService, // same module: parts issued / returned
         private readonly audit: AuditService, // core audit log
         private readonly storage: StorageService, // core: photo files (removed after a delete)
+        private readonly appointments: AppointmentsService, // same module: tenant visits (Step 35)
     ) { }
 
     // ---------- Read ----------
@@ -504,16 +512,22 @@ export class WorkOrdersService {
             data.closedById = actor.userId;
         }
 
+        // Completed / cancelled → the open tenant visit ends too (needs the company's day and time zone)
+        const closing = to === "COMPLETED" || to === "CANCELLED" ? to : null;
+        const tz = closing ? (await this.settings.getSetting(companyCode, "general")).timezone : "";
+        const todayIso = closing ? (await this.today(companyCode)).toISOString().slice(0, 10) : "";
+
         await this.prisma.$transaction(async (tx) => {
             await tx.workOrder.update({ where: { id }, data });
             await this.log(tx, id, actor, "STATUS_CHANGED", `${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? `: ${notes}` : ""}`);
+            const visit = closing ? await this.appointments.closeWithWorkOrder(tx, { workOrderId: id, companyId: current.companyId, to: closing, tz, todayIso }) : null;
             await this.audit.log(tx, {
                 action: "STATUS_CHANGE",
                 entityType: AUDIT_ENTITY.workOrder,
                 entityId: id,
                 entityCode: current.woNumber,
-                summary: `${current.woNumber}: ${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? ` — ${notes}` : ""}`,
-                changes: { status: { from, to } },
+                summary: `${current.woNumber}: ${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? ` — ${notes}` : ""}${visit ? ` (tenant visit ${visit.to === "DONE" ? "done" : "cancelled"})` : ""}`,
+                changes: { status: { from, to }, ...(visit ? { appointment: visit } : {}) },
                 places: [current],
             });
             // Cancelled → every part still issued goes back to its store (RETURN movements, same transaction)
@@ -581,6 +595,9 @@ export class WorkOrdersService {
         if (input.assignees.length) await this.log(tx, created.id, null, "ASSIGNED", `Assigned to ${input.assignees.map((a) => a.name).join(", ")}`);
         if (input.previousOpen) await this.log(tx, created.id, null, "UPDATED", `Previous PPM work order ${input.previousOpen} is still open`);
         for (const note of input.notes) await this.log(tx, created.id, null, "UPDATED", note);
+        // "Needs a tenant appointment": a TO_BOOK visit with the unit's resident, or a note when the unit is empty
+        const visit = input.needsAppointment ? await this.appointments.openForPlan(tx, { companyId: input.companyId, workOrderId: created.id, buildingId: input.buildingId, unitId: input.unitId }) : null;
+        if (visit) await this.log(tx, created.id, null, "UPDATED", visit.note);
         // No request here (scheduler) → the System actor is passed explicitly
         await this.audit.log(tx, {
             companyId: input.companyId,
@@ -589,7 +606,8 @@ export class WorkOrdersService {
             entityType: AUDIT_ENTITY.workOrder,
             entityId: created.id,
             entityCode: created.woNumber,
-            summary: `Created work order ${created.woNumber} from PPM plan ${input.planNumber} (due ${input.dueDate.toISOString().slice(0, 10)})`,
+            summary: `Created work order ${created.woNumber} from PPM plan ${input.planNumber} (due ${input.dueDate.toISOString().slice(0, 10)})${visit ? ` — ${visit.note}` : ""}`,
+            ...(visit?.created ? { changes: { appointment: { from: null, to: "TO_BOOK" } } } : {}),
             places: [input],
         });
         return created;
@@ -869,7 +887,7 @@ const stockActor = (actor: Actor): StockActor => ({ userId: actor.userId, name: 
 
 // Flat shape for the front end: names next to the fields, + "overdue"
 function flatten<T extends Prisma.WorkOrderGetPayload<{ include: typeof LIST_INCLUDE }>>(row: T, today: Date) {
-    const { category, building, level, unit, asset, requester, createdBy, closedBy, parts, ...wo } = row;
+    const { category, building, level, unit, asset, requester, createdBy, closedBy, parts, appointments, ...wo } = row;
     // Parts cost = what is still used × the cost frozen at issue; total = labor + parts
     const partsCost = round2(parts.reduce((sum, l) => sum + lineCost({ quantity: Number(l.quantity), returnedQuantity: Number(l.returnedQuantity), unitCost: Number(l.unitCost) }), 0));
     return {
@@ -888,5 +906,6 @@ function flatten<T extends Prisma.WorkOrderGetPayload<{ include: typeof LIST_INC
         createdByName: createdBy?.name ?? null,
         closedByName: closedBy?.name ?? null,
         overdue: !!wo.dueDate && wo.dueDate < today && OPEN_STATUSES.includes(wo.status),
+        visit: appointments[0] ?? null, // the open tenant visit (Step 35)
     };
 }

@@ -10,6 +10,8 @@
  *            no assets → one work order for the place. OUT_OF_SERVICE / DISPOSED assets are skipped (noted)
  *          - assignees: the plan's ACTIVE staff, or the least-busy ACTIVE staff with the plan's skill in the building
  *          - the plan's previous work order still open → the new one is still created, marked ppmPreviousOpen
+ *          - "needs a tenant appointment" (Step 35) → a TO_BOOK visit with the unit's current resident in the same
+ *            transaction (empty unit → timeline note only); one open visit per work order (partial unique index)
  *          No duplicates: the plan's nextDueDate is moved on with a conditional update (only one run wins) and
  *          every work order has a unique ppmKey "<planId>:<due date>:<assetId|->".
  */
@@ -44,6 +46,7 @@ const PLAN_SELECT = {
     startDate: true,
     endDate: true,
     leadDays: true,
+    needsAppointment: true, // Step 35: a TO_BOOK visit per work order (AppointmentsService.openForPlan)
     nextDueDate: true,
     status: true,
     tasks: { orderBy: { sortOrder: "asc" }, select: { title: true } },
@@ -187,6 +190,7 @@ export class PpmGeneratorService {
                     tasks: plan.tasks.map((t) => t.title),
                     previousOpen: previous?.woNumber ?? null,
                     notes: [...info, ...notes],
+                    needsAppointment: plan.needsAppointment,
                 });
                 made.push(created.woNumber);
             }

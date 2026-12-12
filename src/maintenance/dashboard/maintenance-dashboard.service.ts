@@ -10,17 +10,20 @@
  *          - low / out of stock: PartsService.findAll({ stock: LOW,OUT }) (stockStatus) · warranties: AssetsService
  *            (asset-rules.ts) · under maintenance: the assets list's status filter
  *          - trend: created vs completed per day (report-math periods, company time zone)
+ *          - tenant visits (Step 35): AppointmentsService.dashboardLists() = the Appointments list's quick views
+ *            ("to book" with work-orders.edit, "today" with work-orders.view; work-order scope)
  *          Sections by data scope and permission (a missing section = not allowed):
  *            scope all / assigned → "company": kpis, trend, lists (each KPI / list only with its view permission;
  *            requests to review need work-requests.approve)
- *            scope own → "own": myWork (work-orders.view), myRequests (work-requests.view)
+ *            scope own → "own": myWork (work-orders.view, today's visits first), myRequests (work-requests.view)
  */
 import { Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "../../generated/prisma/client.js";
-import { actorCan, DataScopeService } from "../../auth/data-scope.js";
+import { actorCan, DataScopeService, type DataScope } from "../../auth/data-scope.js";
 import { addDays, zonedMidnight } from "../../common/time-zone.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
+import { AppointmentsService } from "../appointments/appointments.service.js";
 import { AssetsService } from "../assets/assets.service.js";
 import { PartsService } from "../parts/parts.service.js";
 import { PpmService } from "../ppm/ppm.service.js";
@@ -49,6 +52,7 @@ export class MaintenanceDashboardService {
         private readonly parts: PartsService, // stock states (stockStatus)
         private readonly assets: AssetsService, // warranty (asset-rules.ts)
         private readonly reports: ReportsService, // PPM compliance (same as the report)
+        private readonly appointments: AppointmentsService, // tenant visits (Step 35, same quick views as the list)
     ) { }
 
     // GET /maintenance/dashboard
@@ -65,6 +69,7 @@ export class MaintenanceDashboardService {
             tz: general.timezone,
             clock,
             todayIso: clock.today.toISOString().slice(0, 10),
+            scope: actor.scope,
             woBase: [{ companyId: company.id }, workOrderScopeFilter(actor.scope)],
             wrBase: [{ companyId: company.id }, workRequestScopeFilter(actor.scope)],
         };
@@ -78,8 +83,14 @@ export class MaintenanceDashboardService {
             return { view: "own" as const, today: ctx.todayIso, myWork, myRequests };
         }
 
-        const [kpis, trend, lists] = await Promise.all([this.kpis(ctx, can), can("work-orders.view") ? this.trend(ctx) : undefined, this.lists(ctx, can)]);
-        return { view: "company" as const, today: ctx.todayIso, kpis, trend, lists };
+        const [kpis, trend, lists, visits] = await Promise.all([
+            this.kpis(ctx, can),
+            can("work-orders.view") ? this.trend(ctx) : undefined,
+            this.lists(ctx, can),
+            // Tenant visits: "to book" for those who book (work-orders.edit), "today" for every work-order viewer
+            can("work-orders.view") ? this.appointments.dashboardLists(companyCode, actor.scope, TOP_ROWS, { toBook: can("work-orders.edit"), today: true }) : undefined,
+        ]);
+        return { view: "company" as const, today: ctx.todayIso, kpis, trend, lists, visits };
     }
 
     // ---------- Company view ----------
@@ -204,15 +215,17 @@ export class MaintenanceDashboardService {
     // "My work": the work orders assigned to me (workOrderScopeFilter "own")
     private async myWork(ctx: Ctx) {
         const open = this.workOrderWhere(ctx, { status: [...OPEN_STATUSES] });
-        const [dueToday, overdue, inProgress, checklists, next] = await Promise.all([
+        const [dueToday, overdue, inProgress, checklists, next, visits] = await Promise.all([
             this.countWorkOrders(ctx, { due: "today" }),
             this.countWorkOrders(ctx, { overdue: "true" }),
             this.countWorkOrders(ctx, { status: ["IN_PROGRESS"] }),
             this.countWorkOrders(ctx, { checklist: "open" }),
             // Next 5 by due date (no due date last)
             this.prisma.workOrder.findMany({ where: open, orderBy: [{ dueDate: { sort: "asc", nulls: "last" } }, { woNumber: "asc" }], take: TOP_ROWS, select: WO_ROW }),
+            // Today's tenant visits on my work orders (shown first in "My work")
+            this.appointments.dashboardLists(ctx.companyCode, ctx.scope, TOP_ROWS, { toBook: false, today: true }),
         ]);
-        return { dueToday, overdue, inProgress, checklists, next: next.map((w) => toWoRow(w, ctx.clock)) };
+        return { dueToday, overdue, inProgress, checklists, next: next.map((w) => toWoRow(w, ctx.clock)), visitsToday: visits.today };
     }
 
     // "My requests": open ones + the latest 5 (workRequestScopeFilter "own" = sent by me)
@@ -244,6 +257,7 @@ type Ctx = {
     tz: string;
     clock: WorkOrderClock;
     todayIso: string;
+    scope: DataScope; // the actor's data scope (tenant visits)
     woBase: Prisma.WorkOrderWhereInput[]; // company + work-order scope
     wrBase: Prisma.WorkRequestWhereInput[]; // company + work-request scope
 };

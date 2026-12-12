@@ -1,7 +1,7 @@
 /**
  * File: src/maintenance/maintenance.module.ts
  * Purpose: Asset & Maintenance module (module key "maintenance"): categories (4 types), assets,
- *          work orders, work requests, PPM plans (+ the PPM scheduler timer), vendors, stores and spare parts
+ *          work orders, work requests, PPM plans (+ the PPM scheduler timer), tenant appointments (Step 35), vendors, stores and spare parts
  *          (StockService = the only way stock changes). Imports only CORE modules — never
  *          another module: Locations (place rules), Settings (work-order settings), Auth (data scope),
  *          Storage (work-request photos), Import (bulk import: it registers its assets / vendors / parts importers).
@@ -16,6 +16,9 @@ import { ImportModule } from "../import/import.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
+import { AppointmentsController } from "./appointments/appointments.controller.js";
+import { AppointmentsService } from "./appointments/appointments.service.js";
+import { MyAppointmentsController } from "./appointments/my-appointments.controller.js";
 import { AssetsController } from "./assets/assets.controller.js";
 import { AssetFilesService } from "./assets/asset-files.service.js";
 import { AssetsService } from "./assets/assets.service.js";
@@ -51,11 +54,12 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
     // SubscriptionsModule = the PPM scheduler skips companies without this module
     // HistoryModule = unit / building history (this module registers its source there)
     imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule],
-    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController],
+    controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController, AppointmentsController, MyAppointmentsController],
     providers: [
         CategoriesService,
         AssetsService,
         AssetFilesService, // asset photos + PDF documents (Step 29)
+        AppointmentsService, // tenant appointments (Step 35) — used by work orders, the PPM generator and the dashboard
         WorkOrdersService,
         WorkOrderPhotosService, // before / after photos (Step 29)
         WorkRequestsService,

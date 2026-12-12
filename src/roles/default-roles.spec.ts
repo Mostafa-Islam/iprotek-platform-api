@@ -50,9 +50,9 @@ describe("default roles", () => {
         expect(new Set(ALL_PERMISSIONS).size).toBe(ALL_PERMISSIONS.length);
     });
 
-    it("give the Requester only work-request view / create with the own scope", () => {
+    it("give the Requester work-request view / create and My appointments with the own scope", () => {
         const requester = DEFAULT_ROLES.find((r) => r.name === "Requester")!;
         expect(requester.scope).toBe("own");
-        expect([...requester.permissions].sort()).toEqual(["work-requests.create", "work-requests.view"]);
+        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "work-requests.create", "work-requests.view"]);
     });
 });

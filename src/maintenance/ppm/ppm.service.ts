@@ -222,6 +222,7 @@ export class PpmService {
         const actor = await this.scopes.actor(userId);
         const place = await this.units.assertPlace(companyCode, dto);
         if (!allowsBuilding(actor.scope, place.buildingId)) throw new BadRequestException("You can only use your own buildings");
+        await this.assertAppointmentPlace(dto, place.unitId);
         await this.assertRelations(companyCode, place.buildingId, dto);
         assertLeadDays(dto);
 
@@ -268,6 +269,7 @@ export class PpmService {
         const current = await this.findVisible(companyCode, actor, id);
         const place = await this.units.assertPlace(companyCode, dto);
         if (!allowsBuilding(actor.scope, place.buildingId)) throw new BadRequestException("You can only use your own buildings");
+        await this.assertAppointmentPlace(dto, place.unitId);
         await this.assertRelations(companyCode, place.buildingId, dto);
         assertLeadDays(dto);
 
@@ -416,6 +418,14 @@ export class PpmService {
         return firstOnOrAfter(schedule, afterLast > today ? afterLast : today);
     }
 
+    // "Needs a tenant appointment" (Step 35) only for a plan on a unit of category UNIT (not a building, level or common area)
+    private async assertAppointmentPlace(dto: PpmPlanDto, unitId: string | null) {
+        if (!dto.needsAppointment) return;
+        if (!unitId) throw new BadRequestException("A tenant appointment needs a unit — choose the unit of the plan");
+        const unit = await this.prisma.unit.findUnique({ where: { id: unitId }, select: { category: true } });
+        if (unit?.category !== "UNIT") throw new BadRequestException("Common areas don't need a tenant appointment");
+    }
+
     // Ids from the BODY: categories (PM / WORK_ORDER), assets (same building, not disposed), assignees (ACTIVE staff) → 400
     private async assertRelations(companyCode: string, buildingId: string, dto: PpmPlanDto) {
         const company = { company: { code: companyCode } };
@@ -469,6 +479,7 @@ function toData(dto: PpmPlanDto) {
         startDate: parseDate(dto.startDate),
         endDate: dto.endDate ? parseDate(dto.endDate) : null,
         leadDays: dto.leadDays,
+        needsAppointment: dto.needsAppointment,
     };
 }
 

@@ -2,11 +2,12 @@
  * File: src/maintenance/history/history-events.ts
  * Purpose: Pure mapping of Maintenance records → history events (unit-tested in history-events.spec.ts):
  *          work orders (PPM ones = type "ppm"), work requests, assets (installed / moved / status / deleted from the
- *          audit log), parts issued / returned. Costs only when `withCost` (work-orders.view + scope all / assigned);
+ *          audit log), parts issued / returned, tenant visits (Step 35: booked, confirmed, moved, no access…). Costs only when `withCost` (work-orders.view + scope all / assigned);
  *          a work order's cost = THE rule maintenanceCost() (labor + parts, cancelled = none).
  *          Building history: each event carries its place ("03 / U-0301" → the unit page).
  */
 import { zonedMidnight } from "../../common/time-zone.js";
+import { windowLabel } from "../appointments/appointment-rules.js";
 import type { HistoryEvent, HistoryPlace } from "../../history/history.types.js";
 import { round2, UNIT_LABEL } from "../parts/stock-math.js";
 import { maintenanceCost, type CostedWorkOrder } from "../reports/report-math.js";
@@ -78,6 +79,64 @@ export function workRequestEvent(r: WorkRequestRow, view: Pick<HistoryPlace, "ki
         status: r.status,
         place: placeOf(view, r),
         who: r.requesterName,
+    };
+}
+
+// ---------- Tenant visits (Step 35) ----------
+
+export type AppointmentEventRow = {
+    id: string;
+    type: string; // AppointmentEventType
+    startsAt: Date | null;
+    endsAt: Date | null;
+    fromStartsAt: Date | null;
+    fromEndsAt: Date | null;
+    note: string | null;
+    actorType: string; // OFFICE / RESIDENT / SYSTEM
+    actorName: string;
+    at: Date;
+    appointment: { contactName: string | null; workOrder: PlaceBits & { id: string; woNumber: string } };
+};
+
+// Event type → history kind + title (contact changes are not shown: an office detail)
+const VISIT_KIND: Record<string, string> = {
+    CREATED: "to-book",
+    PROPOSED: "proposed",
+    CONFIRMED: "confirmed",
+    RESCHEDULED: "rescheduled",
+    CHANGE_REQUESTED: "change-requested",
+    DONE: "done",
+    NO_ACCESS: "no-access",
+    CANCELLED: "cancelled",
+};
+
+export function appointmentEvent(e: AppointmentEventRow, view: Pick<HistoryPlace, "kind">, tz: string): HistoryEvent | null {
+    const kind = VISIT_KIND[e.type];
+    if (!kind) return null;
+    const wo = e.appointment.workOrder;
+    const when = windowLabel(e, tz);
+    const before = windowLabel({ startsAt: e.fromStartsAt, endsAt: e.fromEndsAt }, tz);
+    const contact = e.appointment.contactName ?? "the resident";
+    const titles: Record<string, string> = {
+        "to-book": `Visit to book with ${contact}`,
+        proposed: `Visit proposed: ${when}`,
+        confirmed: `Visit confirmed: ${when}`,
+        rescheduled: `Visit moved from ${before} to ${when}`,
+        "change-requested": `Resident asked for another time instead of ${before}`,
+        done: `Visit done: ${when}`,
+        "no-access": `No access: ${when}`,
+        cancelled: `Visit cancelled${e.startsAt ? `: ${when}` : ""}`,
+    };
+    return {
+        id: `appointments:${e.id}:${kind}`,
+        type: "appointment",
+        kind,
+        at: e.at.toISOString(),
+        title: e.note && (kind === "no-access" || kind === "cancelled" || kind === "change-requested") ? `${titles[kind]} — ${e.note}` : titles[kind],
+        code: wo.woNumber,
+        href: `/work-orders/${wo.id}`,
+        place: placeOf(view, wo),
+        who: e.actorType === "RESIDENT" ? `${e.actorName} (resident)` : e.actorName,
     };
 }
 

@@ -30,6 +30,9 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         ppm: ALL,
         "spare-parts": CRUD, // parts + stock movements + stores (Settings → Stores)
         vendors: CRUD,
+        // Residents' "My appointments" (Step 35): see / confirm / ask to move the visits of their own unit.
+        // The office books visits with work-orders.view / .edit — not with these.
+        appointments: ["view", "edit"],
     },
     visitors: { visitors: ALL, vehicles: CRUD },
     patrolling: { patrols: ALL },

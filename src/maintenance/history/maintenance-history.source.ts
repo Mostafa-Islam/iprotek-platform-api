@@ -7,6 +7,7 @@
  *          - assets (installed here, moved, status, deleted — audit rows found by the place columns)
  *                                             → assets.view + allowsBuilding (same rule as the asset files / QR)
  *          - parts issued / returned on the place's work orders → work-orders.view + the work-order scope
+ *          - tenant visits (Step 35: AppointmentEvent rows of the place) → work-orders.view + the work-order scope
  *          Summary (ignores the type / status filters): work orders created in the period, open now, last service,
  *          maintenance cost of the period (maintenanceCost — only for scope all / assigned with work-orders.view).
  */
@@ -23,7 +24,7 @@ import { workOrderScopeFilter } from "../work-orders/work-order-scope.js";
 import { OPEN_STATUSES, STATUS_LABEL } from "../work-orders/work-order-status.js";
 import { REQUEST_STATUS_LABEL } from "../work-requests/work-request-status.js";
 import { workRequestScopeFilter } from "../work-requests/work-requests.service.js";
-import { assetAuditEvent, assetInstalledEvent, partEvent, workOrderEvent, workRequestEvent } from "./history-events.js";
+import { appointmentEvent, assetAuditEvent, assetInstalledEvent, partEvent, workOrderEvent, workRequestEvent } from "./history-events.js";
 
 const WO_STATUSES = Object.keys(STATUS_LABEL) as WorkOrderStatus[];
 const WR_STATUSES = Object.keys(REQUEST_STATUS_LABEL) as WorkRequestStatus[];
@@ -35,7 +36,7 @@ const PLACE_SELECT = { unitId: true, level: { select: { code: true } }, unit: { 
 export class MaintenanceHistorySource implements HistorySource, OnModuleInit {
     readonly key = "maintenance";
     readonly module = "maintenance";
-    readonly types = ["work-order", "ppm", "work-request", "asset", "parts"] as const;
+    readonly types = ["work-order", "ppm", "work-request", "appointment", "asset", "parts"] as const;
 
     constructor(
         private readonly prisma: PrismaService,
@@ -47,7 +48,7 @@ export class MaintenanceHistorySource implements HistorySource, OnModuleInit {
     }
 
     async collect(ctx: HistoryContext): Promise<HistorySourceResult> {
-        const parts = await Promise.all([this.workOrders(ctx), this.workRequests(ctx), this.assets(ctx), this.partMoves(ctx)]);
+        const parts = await Promise.all([this.workOrders(ctx), this.workRequests(ctx), this.assets(ctx), this.partMoves(ctx), this.appointments(ctx)]);
         return {
             events: parts.flatMap((p) => p.events),
             summary: parts[0].summary,
@@ -203,6 +204,38 @@ export class MaintenanceHistorySource implements HistorySource, OnModuleInit {
             take: ctx.limit + 1,
         });
         return { events: rows.map((m) => partEvent(m, ctx.place, ctx.actor.scope.kind !== "own")), more: rows.length > ctx.limit };
+    }
+
+    // ---------- Tenant visits (Step 35) ----------
+
+    // Steps of the place's visits (booked, confirmed, moved, no access…) on the work orders this user may see.
+    // Visits have no work-order status → none under a status filter (like assets and parts).
+    private async appointments(ctx: HistoryContext): Promise<HistorySourceResult> {
+        if (!actorCan(ctx.actor, "work-orders.view") || !wantsType(ctx, "appointment") || ctx.status) return { events: [] };
+        const rows = await this.prisma.appointmentEvent.findMany({
+            where: {
+                companyId: ctx.place.companyId,
+                type: { not: "CONTACT_CHANGED" },
+                at: ctx.range,
+                appointment: { is: { AND: [placeWhere(ctx), { workOrder: { is: workOrderScopeFilter(ctx.actor.scope) } }] } },
+            },
+            select: {
+                id: true,
+                type: true,
+                startsAt: true,
+                endsAt: true,
+                fromStartsAt: true,
+                fromEndsAt: true,
+                note: true,
+                actorType: true,
+                actorName: true,
+                at: true,
+                appointment: { select: { contactName: true, workOrder: { select: { id: true, woNumber: true, ...PLACE_SELECT } } } },
+            },
+            orderBy: [{ at: "desc" }, { id: "desc" }],
+            take: ctx.limit + 1,
+        });
+        return { events: rows.flatMap((e) => appointmentEvent(e, ctx.place, ctx.tz) ?? []), more: rows.length > ctx.limit };
     }
 }
 
