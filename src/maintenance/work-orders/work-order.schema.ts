@@ -64,6 +64,7 @@ export const workOrderFilterSchema = z.object({
     priority: z.enum(WORK_ORDER_PRIORITIES).optional(),
     categoryId: z.uuid().optional(),
     buildingId: z.uuid().optional(),
+    unitId: z.uuid().optional(), // the unit page "Work Orders" tab (Step 31)
     assigneeId: z.uuid().optional(),
     assetId: z.uuid().optional(),
     overdue: z.enum(["true", "false"]).optional(),

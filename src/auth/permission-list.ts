@@ -14,7 +14,14 @@ const ALL = ["view", "create", "edit", "delete", "approve", "export"] as const;
 // Module key → its features and the actions each one supports (same order as config/modules.ts)
 export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[]>> = {
     locations: { buildings: CRUD, levels: CRUD, units: CRUD },
-    users: { residents: ALL, staff: CRUD, admins: CRUD, roles: ["view", "create", "edit", "delete"] },
+    users: {
+        residents: ALL,
+        // Personal documents (QID, passport, lease…) — apart from residents.view on purpose; edit = upload / details / delete
+        "resident-documents": ["view", "edit"],
+        staff: CRUD,
+        admins: CRUD,
+        roles: ["view", "create", "edit", "delete"],
+    },
     maintenance: {
         assets: CRUD,
         categories: ["view", "create", "edit", "delete"],
@@ -36,6 +43,10 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
 export const ALL_PERMISSIONS: string[] = Object.values(PERMISSION_FEATURES).flatMap((features) =>
     Object.entries(features).flatMap(([feature, actions]) => actions.map((a) => `${feature}.${a}`)),
 );
+
+// Permissions to personal documents (ID copies, contracts): never given by an "every *.view" rule of a
+// default role (the Auditor) — only on purpose. Support visits still get them (supportPermissions).
+export const PERSONAL_DATA_PERMISSIONS: readonly string[] = ["resident-documents.view", "resident-documents.edit"];
 
 // "*" (everything) or a name from the list
 export const isKnownPermission = (p: string) => p === "*" || ALL_PERMISSIONS.includes(p);

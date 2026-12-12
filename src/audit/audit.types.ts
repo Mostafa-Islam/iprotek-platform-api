@@ -3,6 +3,7 @@
  * Purpose: Shapes used by AuditService.log() and its callers (core and modules).
  */
 import type { AuditAction, AuditActorType } from "../generated/prisma/client.js";
+import type { PlaceIds } from "./audit-labels.js";
 import type { AuditChanges } from "./audit-redact.js";
 
 // Who made the change
@@ -25,6 +26,9 @@ export type AuditEntry = {
     summary: string; // one short sentence, e.g. "Changed status Open → In Progress"
     changes?: AuditChanges | null; // redacted by AuditService
     companyId?: string; // default: the token's company (platform routes must pass it)
+    // Places this change touched (Step 31): place-bound records (units, levels, buildings, residents, assets, work
+    // orders) pass where they are — a move passes BOTH the old and the new place, so it shows on both histories
+    places?: PlaceIds[];
     actor?: AuditActor; // default: the logged-in user of this request
 };
 
@@ -52,4 +56,5 @@ export const AUDIT_ENTITY = {
     part: "part",
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
+    history: "history", // unit / building history exports (entityCode = the unit number / building code)
 } as const;

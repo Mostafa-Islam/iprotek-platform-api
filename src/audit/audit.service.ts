@@ -9,6 +9,7 @@
  *              platform token → PLATFORM "<name> (iProtek)" (companyId must be passed: the token has none)
  *            Without a request (PPM scheduler) the caller passes `actor` (SYSTEM_ACTOR) explicitly.
  *          - `changes` always go through redactChanges(): secrets dropped, ID numbers masked, size capped.
+ *          - `places` → buildingIds / unitIds (unique, no empties): the unit / building history reads them.
  *          Reads are never logged. Modules may call this (core); core never imports module code.
  */
 import { Injectable } from "@nestjs/common";
@@ -17,6 +18,7 @@ import { tokenKind, type JwtPayload } from "../auth/auth.types.js";
 import type { Db } from "../common/db.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { auditContext } from "./audit-context.js";
+import type { PlaceIds } from "./audit-labels.js";
 import { redactChanges } from "./audit-redact.js";
 import type { AuditActor, AuditEntry } from "./audit.types.js";
 
@@ -45,6 +47,7 @@ export class AuditService {
                 ...(changes ? { changes: changes as Prisma.InputJsonValue } : {}),
                 supportSessionId: actor.supportSessionId ?? null,
                 ip: actor.type === "SYSTEM" ? null : (auditContext.getStore()?.ip ?? null), // System has no IP
+                ...placeColumns(entry.places),
             },
         });
     }
@@ -77,4 +80,10 @@ export class AuditService {
         if (kind === "platform") return { type: "PLATFORM", id: user.sub, name: `${name} (iProtek)` };
         return { type: account?.staff ? "STAFF" : account?.resident ? "RESIDENT" : "ADMIN", id: user.sub, name };
     }
+}
+
+// Places of an entry → the two array columns (each id once; a level-only place still counts for its building)
+export function placeColumns(places: PlaceIds[] | undefined): { buildingIds: string[]; unitIds: string[] } {
+    const ids = (pick: (p: PlaceIds) => string | null | undefined) => [...new Set((places ?? []).map(pick).filter((id): id is string => !!id))];
+    return { buildingIds: ids((p) => p.buildingId), unitIds: ids((p) => p.unitId) };
 }

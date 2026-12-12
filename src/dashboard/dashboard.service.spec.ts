@@ -2,11 +2,13 @@
  * File: src/dashboard/dashboard.service.spec.ts
  * Purpose: Unit tests of the core dashboard sections per permission (fake Prisma): no audit-log.view → no recent
  *          activity (the audit list is never read); units only with units.view; people per permission; occupancy
- *          from the shared rule (occupancy.ts); every count limited to the company.
+ *          from the shared rule (occupancy.ts); every count limited to the company; resident documents only with
+ *          residents.view AND resident-documents.view (the Auditor has residents.view only → no section).
  */
 import type { AuditLogsService } from "../audit/audit-logs.service.js";
 import type { DataScopeService } from "../auth/data-scope.js";
 import type { PrismaService } from "../prisma/prisma.service.js";
+import type { ResidentDocumentsService } from "../residents/documents/resident-documents.service.js";
 import { DashboardService } from "./dashboard.service.js";
 
 function setup(permissions: string[]) {
@@ -27,7 +29,13 @@ function setup(permissions: string[]) {
     } as unknown as PrismaService;
     const auditLogs = { list: vi.fn(async () => ({ rows: [{ id: "a1" }], total: 42, page: 1, pageSize: 10 })) };
     const scopes = { actor: vi.fn(async () => ({ userId: "u1", name: "U", staffId: null, permissions, scope: { kind: "all" } })) } as unknown as DataScopeService;
-    return { service: new DashboardService(prisma, scopes, auditLogs as unknown as AuditLogsService), auditLogs, calls };
+    const documents = { overview: vi.fn(async () => ({ expired: 1, expiring: 2, top: [] })) };
+    return {
+        service: new DashboardService(prisma, scopes, auditLogs as unknown as AuditLogsService, documents as unknown as ResidentDocumentsService),
+        auditLogs,
+        documents,
+        calls,
+    };
 }
 
 describe("DashboardService.core", () => {
@@ -57,6 +65,19 @@ describe("DashboardService.core", () => {
 
     it("gives nothing to a requester", async () => {
         const { service } = setup(["work-requests.view", "work-requests.create"]);
-        expect(await service.core("TNT-0001", "u1")).toEqual({ locations: undefined, people: undefined, activity: undefined });
+        expect(await service.core("TNT-0001", "u1")).toEqual({ locations: undefined, people: undefined, activity: undefined, documents: undefined });
+    });
+
+    it("gives resident documents only with residents.view AND resident-documents.view", async () => {
+        const full = setup(["*"]);
+        expect((await full.service.core("TNT-0001", "u1")).documents).toEqual({ expired: 1, expiring: 2, top: [] });
+
+        const both = setup(["residents.view", "resident-documents.view"]);
+        expect((await both.service.core("TNT-0001", "u1")).documents).toBeDefined();
+
+        // The Auditor has residents.view but not the documents → no section, never read
+        const auditor = setup(["residents.view", "audit-log.view"]);
+        expect((await auditor.service.core("TNT-0001", "u1")).documents).toBeUndefined();
+        expect(auditor.documents.overview).not.toHaveBeenCalled();
     });
 });

@@ -74,6 +74,7 @@ export class BuildingsService {
                     entityId: id,
                     entityCode: building.code,
                     summary: `Edited building ${building.name}`,
+                    places: [{ buildingId: id }],
                     changes,
                 });
             }
@@ -103,6 +104,7 @@ export class BuildingsService {
                 entityId: id,
                 entityCode: building.code,
                 summary: `Deleted building ${building.name} with its levels and units`,
+                places: [{ buildingId: id }],
             });
         });
         return { ok: true };
@@ -175,6 +177,7 @@ export class BuildingsService {
                 entityId: building.id,
                 entityCode: building.code,
                 summary: `Created building ${building.name} with ${levels.length} level(s) and ${unitCount} unit(s)`,
+                places: [{ buildingId: building.id }],
             });
             return building;
         });

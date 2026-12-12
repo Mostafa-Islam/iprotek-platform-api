@@ -4,16 +4,16 @@
  *          the seed uses it for IMS now; the Super Admin "create company" will reuse it later.
  *          - Full Access Administrator (locked, "*", scope all) — the only one that can edit settings
  *          - Partial Access Admin (scope all): view locations + people + settings, all maintenance (incl. spare parts, vendors),
- *            reports (view + export)
+ *            reports (view + export), resident documents (view + edit)
  *          - Technician (scope own): work orders view / edit (incl. issuing parts to their work orders),
  *            assets / PPM / spare-parts view, send work requests
- *          - Auditor (scope all): every *.view and *.export
+ *          - Auditor (scope all): every *.view and *.export EXCEPT personal documents (PERSONAL_DATA_PERMISSIONS)
  *          - Requester (scope own): send work requests and see only their own (residents' logins)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
 import type { DataScope, Prisma } from "../generated/prisma/client.js";
-import { ALL_PERMISSIONS, modulePermissions } from "../auth/permission-list.js";
+import { ALL_PERMISSIONS, modulePermissions, PERSONAL_DATA_PERMISSIONS } from "../auth/permission-list.js";
 
 export type DefaultRole = {
     name: string;
@@ -41,7 +41,8 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         locked: false,
         permissions: [
             ...viewsOf(modulePermissions("locations")),
-            ...viewsOf(modulePermissions("users")),
+            ...viewsOf(modulePermissions("users")), // includes resident-documents.view
+            "resident-documents.edit", // upload / edit / delete resident documents
             "settings.view",
             ...modulePermissions("maintenance"), // includes categories.*
             "reports.view",
@@ -60,7 +61,10 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Read-only access to everything, with export",
         scope: "all",
         locked: false,
-        permissions: ALL_PERMISSIONS.filter((p) => p.endsWith(".view") || p.endsWith(".export")),
+        // Every view / export, but never personal documents (ID copies, contracts) — those only on purpose
+        permissions: ALL_PERMISSIONS.filter(
+            (p) => (p.endsWith(".view") || p.endsWith(".export")) && !PERSONAL_DATA_PERMISSIONS.includes(p),
+        ),
     },
     {
         name: "Requester",

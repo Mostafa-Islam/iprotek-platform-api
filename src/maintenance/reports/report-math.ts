@@ -2,7 +2,8 @@
  * File: src/maintenance/reports/report-math.ts
  * Purpose: Pure maths of the reports (Maintenance module), unit-tested in report-math.spec.ts:
  *          averages of durations (hours), percentages, overdue, counting by a key, period buckets (week / month),
- *          PPM compliance per period, technician performance, work-request timings, net parts cost of a line.
+ *          PPM compliance per period, technician performance, work-request timings, net parts cost of a line,
+ *          maintenance cost of work orders (labor + parts — asset costs card and the unit / building history).
  *          ReportsService loads the rows (data scope + company applied in the query) and calls these.
  *          Dates: plain dates are "YYYY-MM-DD" strings (company time zone); instants are Date objects.
  */
@@ -156,4 +157,16 @@ export function technicianPerformance(orders: TechWorkOrder[], today: Date, only
 export function partsCost(lines: { quantity: unknown; returnedQuantity: unknown; unitCost: unknown }[]): number {
     const total = lines.reduce((sum, l) => sum + lineCost({ quantity: Number(l.quantity), returnedQuantity: Number(l.returnedQuantity), unitCost: Number(l.unitCost) }), 0);
     return Math.round(total * 100) / 100;
+}
+
+// One work order's lines for the cost: status, labor cost and its part lines
+export type CostedWorkOrder = { status: string; laborCost: unknown; parts: { quantity: unknown; returnedQuantity: unknown; unitCost: unknown }[] };
+
+// THE maintenance cost of work orders: labor + parts (partsCost), cancelled ones left out (their parts went back
+// to stock). Used by the asset "Maintenance Cost" card and the unit / building history.
+export function maintenanceCost(orders: CostedWorkOrder[]): { laborCost: number; partsCost: number; total: number; workOrders: number } {
+    const counted = orders.filter((o) => o.status !== "CANCELLED");
+    const laborCost = Math.round(counted.reduce((sum, o) => sum + Number(o.laborCost ?? 0), 0) * 100) / 100;
+    const parts = Math.round(counted.reduce((sum, o) => sum + partsCost(o.parts), 0) * 100) / 100;
+    return { laborCost, partsCost: parts, total: Math.round((laborCost + parts) * 100) / 100, workOrders: counted.length };
 }

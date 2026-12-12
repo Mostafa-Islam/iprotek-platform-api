@@ -10,6 +10,7 @@ export const AUDIT_ACTOR_TYPES = ["ADMIN", "STAFF", "RESIDENT", "PLATFORM", "SUP
 export const AUDIT_ACTIONS = [
     "CREATE", "UPDATE", "DELETE", "STATUS_CHANGE", "ASSIGN", "CONVERT", "REJECT",
     "STOCK_MOVEMENT", "IMPORT", "EXPORT", "LOGIN", "PORTAL_ACCESS", "SUPPORT_VISIT",
+    "DOWNLOAD", // a resident document was opened / downloaded (Step 34)
 ] as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];

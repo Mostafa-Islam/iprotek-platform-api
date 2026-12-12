@@ -179,6 +179,7 @@ export function workOrderListWhere(filter: Partial<WorkOrderFilterDto>, clock: W
         filter.priority ? { priority: filter.priority } : {},
         filter.categoryId ? { categoryId: filter.categoryId } : {},
         filter.buildingId ? { buildingId: filter.buildingId } : {},
+        filter.unitId ? { unitId: filter.unitId } : {},
         // An asset's work orders: its own, and SINGLE-mode PPM work orders listing it
         filter.assetId ? { OR: [{ assetId: filter.assetId }, { ppmAssets: { some: { id: filter.assetId } } }] } : {},
         filter.source === "ppm" ? { ppmPlanId: { not: null } } : filter.source === "manual" ? { ppmPlanId: null } : {},
@@ -385,6 +386,7 @@ export class WorkOrdersService {
                     entityId: created.id,
                     entityCode: created.woNumber,
                     summary: `Created work order ${created.woNumber}: ${dto.title}${staff.length ? ` — assigned to ${staff.map((s) => s.name).join(", ")}` : ""}`,
+                    places: [place],
                 });
                 if (afterCreate) await afterCreate(tx, created, (message) => this.log(tx, created.id, actor, "UPDATED", message));
                 // TODO (notifications): tell the assignees
@@ -444,10 +446,11 @@ export class WorkOrdersService {
                     entityCode: current.woNumber,
                     summary: `${current.woNumber}: ${parts.join("; ")}`,
                     changes: { assignees: { from: current.assignees.map((a) => a.name).sort(), to: staff.map((s) => s.name).sort() } },
+                    places: [nextPlace],
                 });
             }
             if (Object.keys(auditChanges).length) {
-                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Edited work order ${current.woNumber}`, changes: auditChanges });
+                await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Edited work order ${current.woNumber}`, changes: auditChanges, places: [current, nextPlace] });
             }
             // A different asset on a busy work order: free the old one, mark the new one
             await this.logAssetChanges(tx, id, await this.assets.refreshStatus(tx, [current.assetId, fields.assetId]));
@@ -511,6 +514,7 @@ export class WorkOrdersService {
                 entityCode: current.woNumber,
                 summary: `${current.woNumber}: ${STATUS_LABEL[from]} → ${STATUS_LABEL[to]}${notes ? ` — ${notes}` : ""}`,
                 changes: { status: { from, to } },
+                places: [current],
             });
             // Cancelled → every part still issued goes back to its store (RETURN movements, same transaction)
             if (to === "CANCELLED") await this.returnAllParts(tx, current, actor);
@@ -586,6 +590,7 @@ export class WorkOrdersService {
             entityId: created.id,
             entityCode: created.woNumber,
             summary: `Created work order ${created.woNumber} from PPM plan ${input.planNumber} (due ${input.dueDate.toISOString().slice(0, 10)})`,
+            places: [input],
         });
         return created;
     }
@@ -694,7 +699,7 @@ export class WorkOrdersService {
         const photos = await this.prisma.workOrderPhoto.findMany({ where: { workOrderId: id }, select: { storedName: true } });
         await this.prisma.$transaction(async (tx) => {
             await tx.workOrder.delete({ where: { id } }); // activity rows go with it (cascade)
-            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Deleted work order ${current.woNumber}: ${current.title}` });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.workOrder, entityId: id, entityCode: current.woNumber, summary: `Deleted work order ${current.woNumber}: ${current.title}`, places: [current] });
         });
         await this.storage.removeQuietly(photos.map((p) => p.storedName));
         return { ok: true };

@@ -10,14 +10,13 @@ import type { AuditChanges } from "./audit-redact.js";
 // A place (building / level / unit ids) as stored on assets, work orders, PPM plans, stores
 export type PlaceIds = { buildingId?: string | null; levelId?: string | null; unitId?: string | null };
 
-// "PRL / 03 / U-0301" (only the parts that are set)
+// "PRL / 03 / U-0301" (only the parts that are set). One query after another, never Promise.all: `db` may be a
+// transaction, whose single connection can't run two queries at once (pg: "already executing a query").
 export async function placeLabel(db: Db | Prisma.TransactionClient, place: PlaceIds): Promise<string | null> {
     if (!place.buildingId) return null;
-    const [building, level, unit] = await Promise.all([
-        db.building.findUnique({ where: { id: place.buildingId }, select: { code: true } }),
-        place.levelId ? db.level.findUnique({ where: { id: place.levelId }, select: { code: true } }) : null,
-        place.unitId ? db.unit.findUnique({ where: { id: place.unitId }, select: { number: true } }) : null,
-    ]);
+    const building = await db.building.findUnique({ where: { id: place.buildingId }, select: { code: true } });
+    const level = place.levelId ? await db.level.findUnique({ where: { id: place.levelId }, select: { code: true } }) : null;
+    const unit = place.unitId ? await db.unit.findUnique({ where: { id: place.unitId }, select: { number: true } }) : null;
     return [building?.code, level?.code, unit?.number].filter(Boolean).join(" / ");
 }
 

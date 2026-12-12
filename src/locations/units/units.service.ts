@@ -64,7 +64,7 @@ export class UnitsService {
                 inTransaction(db, async (tx) => {
                     const rows = await tx.unit.createManyAndReturn({
                         data: dto.units.map((u) => ({ ...u, companyId: building.companyId, buildingId: building.id })),
-                        select: { id: true, number: true },
+                        select: { id: true, number: true, buildingId: true },
                     });
                     await this.audit.logMany(
                         tx,
@@ -75,6 +75,7 @@ export class UnitsService {
                             entityId: u.id,
                             entityCode: u.number,
                             summary: `Added unit ${u.number} to ${building.code}`,
+                            places: [{ buildingId: u.buildingId, unitId: u.id }],
                         })),
                     );
                     return rows;
@@ -100,7 +101,7 @@ export class UnitsService {
                 this.prisma.$transaction(async (tx) => {
                     const updated = await tx.unit.update({ where: { id }, data: dto });
                     if (Object.keys(changes).length) {
-                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: dto.number, summary: `Edited unit ${unit.number}`, changes });
+                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: dto.number, summary: `Edited unit ${unit.number}`, changes, places: [{ buildingId: unit.buildingId, unitId: id }] });
                     }
                     return updated;
                 }),
@@ -118,7 +119,7 @@ export class UnitsService {
         await this.assertNoStores({ unitId: unit.id });
         await this.prisma.$transaction(async (tx) => {
             await tx.unit.delete({ where: { id } });
-            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}` });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}`, places: [{ buildingId: unit.buildingId, unitId: id }] });
         });
         return { ok: true };
     }

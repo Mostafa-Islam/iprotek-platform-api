@@ -7,6 +7,7 @@ import {
     averageHours,
     countBy,
     isOverdue,
+    maintenanceCost,
     partsCost,
     percent,
     periodKey,
@@ -127,5 +128,21 @@ describe("technicianPerformance", () => {
 describe("partsCost", () => {
     it("is (issued − returned) × frozen cost, from Decimal-like values", () => {
         expect(partsCost([{ quantity: "5", returnedQuantity: "2", unitCost: "12.5" }, { quantity: 1, returnedQuantity: 0, unitCost: 3.33 }])).toBe(40.83);
+    });
+});
+
+// THE maintenance cost (asset costs card + unit / building history)
+describe("maintenanceCost", () => {
+    it("adds labor and net parts, leaving cancelled work orders out", () => {
+        const cost = maintenanceCost([
+            { status: "COMPLETED", laborCost: "100.50", parts: [{ quantity: "2", returnedQuantity: "1", unitCost: "25" }] },
+            { status: "OPEN", laborCost: null, parts: [{ quantity: "1", returnedQuantity: "0", unitCost: "10.25" }] },
+            { status: "CANCELLED", laborCost: "999", parts: [{ quantity: "5", returnedQuantity: "0", unitCost: "100" }] },
+        ]);
+        expect(cost).toEqual({ laborCost: 100.5, partsCost: 35.25, total: 135.75, workOrders: 2 });
+    });
+
+    it("is zero for no work orders", () => {
+        expect(maintenanceCost([])).toEqual({ laborCost: 0, partsCost: 0, total: 0, workOrders: 0 });
     });
 });

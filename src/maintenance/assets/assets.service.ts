@@ -41,7 +41,7 @@ import { SettingsService } from "../../settings/settings.service.js";
 import { warrantyInfo } from "./asset-rules.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { normalizeAssetCode, type AssetDto, type AssetFilterDto } from "./asset.schema.js";
-import { partsCost } from "../reports/report-math.js";
+import { maintenanceCost } from "../reports/report-math.js";
 import { workOrderScopeFilter } from "../work-orders/work-order-scope.js";
 
 // Shown when someone tries to set / clear Under Maintenance by hand
@@ -133,17 +133,17 @@ export class AssetsService {
 
         const orders = await this.prisma.workOrder.findMany({
             where: { AND: [{ assetId: asset.id, company: { code: companyCode }, status: { not: "CANCELLED" } }, workOrderScopeFilter(actor.scope)] },
-            select: { laborCost: true, parts: { select: { quantity: true, returnedQuantity: true, unitCost: true } } },
+            select: { status: true, laborCost: true, parts: { select: { quantity: true, returnedQuantity: true, unitCost: true } } },
         });
-        const laborCost = round2(orders.reduce((sum, o) => sum + Number(o.laborCost ?? 0), 0));
-        const parts = round2(orders.reduce((sum, o) => sum + partsCost(o.parts), 0));
+        // THE cost rule (report-math.ts), shared with the unit / building history
+        const cost = maintenanceCost(orders);
         return {
             costs: {
                 purchaseCost: asset.purchaseCost === null ? null : Number(asset.purchaseCost),
-                laborCost,
-                partsCost: parts,
-                maintenanceCost: round2(laborCost + parts),
-                workOrders: orders.length,
+                laborCost: cost.laborCost,
+                partsCost: cost.partsCost,
+                maintenanceCost: cost.total,
+                workOrders: cost.workOrders,
             },
         };
     }
@@ -170,6 +170,7 @@ export class AssetsService {
                         entityId: asset.id,
                         entityCode: asset.assetCode,
                         summary: `Added asset ${asset.name} (${asset.assetCode})`,
+                        places: [place],
                     });
                     return asset;
                 });
@@ -219,6 +220,7 @@ export class AssetsService {
                     entityCode: current.assetCode,
                     summary: changes.status && Object.keys(changes).length === 1 ? `Changed status of ${asset.name} to ${dto.status}` : `Edited asset ${asset.name}`,
                     changes,
+                    places: [current, place], // a move shows on the old AND the new place's history
                 });
             }
             return asset;
@@ -235,7 +237,7 @@ export class AssetsService {
         const files = await this.prisma.assetFile.findMany({ where: { assetId: id }, select: { storedName: true } });
         await this.prisma.$transaction(async (tx) => {
             await tx.asset.delete({ where: { id } });
-            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.asset, entityId: id, entityCode: asset.assetCode, summary: `Deleted asset ${asset.name}` });
+            await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.asset, entityId: id, entityCode: asset.assetCode, summary: `Deleted asset ${asset.name}`, places: [asset] });
         });
         await this.storage.removeQuietly(files.map((f) => f.storedName));
         return { ok: true };
@@ -285,9 +287,6 @@ export class AssetsService {
         if (category.type !== "ASSET") throw new BadRequestException("Select an asset category");
     }
 }
-
-// Money rounded to 2 decimals (QAR)
-const round2 = (n: number) => Math.round(n * 100) / 100;
 
 // Work orders on an asset: its own, and SINGLE-mode PPM work orders listing it
 const onAsset = (assetId: string): Prisma.WorkOrderWhereInput => ({ OR: [{ assetId }, { ppmAssets: { some: { id: assetId } } }] });

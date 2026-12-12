@@ -17,6 +17,9 @@
  *          Stops at once if a default role uses a permission missing from src/auth/permission-list.ts.
  *          Safe to run again: it deletes IMS, TNT-0002 and the 2 platform logins first, then recreates them.
  *          At the end unit.occupied is recomputed from the residents (≥1 ACTIVE resident).
+ *          Resident stays (Step 31, unit / building history): one per resident (moved-out residents closed in the
+ *          past), a former occupant on every 4th lived-in unit (resident deleted since → name only) and 3 residents
+ *          who moved from another unit of their building.
  *          Warranty and due dates are relative to TODAY, so "expired" / "overdue" stay true on every run.
  *          Assets with a work order IN_PROGRESS / ON_HOLD end up UNDER_MAINTENANCE (same rule as the API).
  */
@@ -221,7 +224,7 @@ async function main() {
         }
     }
 
-    const residentCount = await seedResidents(company.id);
+    const { residents: residentCount, stays: stayCount } = await seedResidents(company.id);
     const occupiedCount = await refreshAllOccupancy(company.id);
     const staffCount = await seedStaff(company.id);
     const assetCount = await seedAssets(company.id);
@@ -234,7 +237,7 @@ async function main() {
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
-            `${residentCount} residents, ${occupiedCount} occupied units, ` +
+            `${residentCount} residents (${stayCount} stays), ${occupiedCount} occupied units, ` +
             `${staffCount} staff (${logins} with portal login), ${CATEGORIES.length + OTHER_CATEGORIES.length} categories, ` +
             `${assetCount} assets, ${workOrderCount + 2 + ppm.workOrders} work orders, ${requestCount} work requests, ` +
             `${ppm.plans} PPM plans, ${stock.vendors} vendors, ${stock.stores} stores, ${stock.parts} parts (${stock.issued} issued on work orders)`,
@@ -465,8 +468,68 @@ async function seedResidents(companyId: string) {
         }
     });
 
-    await prisma.resident.createMany({ data: rows });
-    return rows.length;
+    const created = await prisma.resident.createManyAndReturn({
+        data: rows,
+        select: { id: true, name: true, type: true, status: true, unitId: true, buildingId: true, moveInDate: true },
+    });
+    const stays = await seedStays(companyId, created);
+    return { residents: rows.length, stays };
+}
+
+// Resident stays = the move-in / move-out history of the units (what ResidentsService writes in the app):
+// - every resident: a stay from their move-in date; moved-out (INACTIVE) residents leave 2–6 months later (never after today)
+// - every 4th lived-in unit: a former occupant who left a month before the current one came (record deleted → name only)
+// - 3 current residents: an earlier stay in another unit of the same building (moved within the building)
+async function seedStays(
+    companyId: string,
+    residents: { id: string; name: string; type: ResidentType; status: RecordStatus; unitId: string; buildingId: string; moveInDate: Date | null }[],
+) {
+    const todayUtc = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
+    const shift = (d: Date, days: number) => new Date(d.getTime() + days * 86_400_000);
+    const notAfterToday = (d: Date) => (d > todayUtc ? todayUtc : d);
+    const stays: Prisma.ResidentStayCreateManyInput[] = [];
+
+    // ---------- One stay per resident ----------
+    residents.forEach((r, i) => {
+        const movedIn = r.moveInDate ?? todayUtc;
+        const movedOut = r.status === "INACTIVE" ? notAfterToday(shift(movedIn, 60 + (i % 5) * 30)) : null;
+        stays.push({ companyId, residentId: r.id, residentName: r.name, type: r.type, buildingId: r.buildingId, unitId: r.unitId, movedInOn: movedIn, movedOutOn: movedOut });
+    });
+
+    // ---------- Former occupants (their records were deleted: no residentId) ----------
+    const primaries = residents.filter((r) => r.type === "owner" || r.type === "master_tenant");
+    primaries.forEach((r, i) => {
+        if (i % 4 !== 1) return;
+        const movedIn = r.moveInDate ?? todayUtc;
+        stays.push({
+            companyId,
+            residentId: null,
+            residentName: `${FIRST[(i + 5) % FIRST.length]} ${LAST[(i + 3) % LAST.length]}`,
+            type: r.type,
+            buildingId: r.buildingId,
+            unitId: r.unitId,
+            movedInOn: shift(movedIn, -700),
+            movedOutOn: shift(movedIn, -30),
+        });
+    });
+
+    // ---------- Moved within the building: an earlier stay in a unit nobody lives in now ----------
+    const lived = new Set(residents.map((r) => r.unitId));
+    const movers = residents.filter((r) => r.status === "ACTIVE" && r.type === "owner").slice(0, 3);
+    for (const r of movers) {
+        const other = await prisma.unit.findFirst({
+            where: { companyId, buildingId: r.buildingId, category: "UNIT", id: { notIn: [...lived] } },
+            orderBy: { number: "asc" },
+            select: { id: true },
+        });
+        if (!other) continue;
+        lived.add(other.id); // each mover gets a different old unit
+        const movedIn = r.moveInDate ?? todayUtc;
+        stays.push({ companyId, residentId: r.id, residentName: r.name, type: r.type, buildingId: r.buildingId, unitId: other.id, movedInOn: shift(movedIn, -400), movedOutOn: movedIn });
+    }
+
+    await prisma.residentStay.createMany({ data: stays });
+    return stays.length;
 }
 
 // Makes unit.occupied match the residents: occupied = at least one ACTIVE resident

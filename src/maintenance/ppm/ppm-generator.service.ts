@@ -52,6 +52,20 @@ const PLAN_SELECT = {
 } satisfies Prisma.PpmPlanSelect;
 type GeneratorPlan = Prisma.PpmPlanGetPayload<{ select: typeof PLAN_SELECT }>;
 
+// The plan with its tasks, assets and assignees, read INSIDE the generator's transaction one query at a time.
+// One Prisma call selecting several relations runs one query per relation IN PARALLEL; on a transaction's single
+// connection that is "client.query() while already executing a query" (pg warns now, pg@9 will refuse). So: the plan
+// without relations, then each relation in its own call (a call with one relation is sequential).
+async function loadPlan(tx: Prisma.TransactionClient, id: string): Promise<GeneratorPlan | null> {
+    const { tasks: _t, assets: _a, assignees: _s, ...scalars } = PLAN_SELECT;
+    const plan = await tx.ppmPlan.findUnique({ where: { id }, select: scalars });
+    if (!plan) return null;
+    const tasks = await tx.ppmPlan.findUniqueOrThrow({ where: { id }, select: { tasks: PLAN_SELECT.tasks } });
+    const assets = await tx.ppmPlan.findUniqueOrThrow({ where: { id }, select: { assets: PLAN_SELECT.assets } });
+    const assignees = await tx.ppmPlan.findUniqueOrThrow({ where: { id }, select: { assignees: PLAN_SELECT.assignees } });
+    return { ...plan, ...tasks, ...assets, ...assignees };
+}
+
 // Asset statuses that still get maintenance
 const SERVICEABLE = ["ACTIVE", "UNDER_MAINTENANCE"];
 const ASSET_STATUS_LABEL: Record<string, string> = { OUT_OF_SERVICE: "out of service", DISPOSED: "disposed" };
@@ -117,7 +131,7 @@ export class PpmGeneratorService {
     // ---------- Private helpers ----------
 
     private async generate(tx: Prisma.TransactionClient, planId: string, today: Date, force: boolean): Promise<string[]> {
-        const plan = await tx.ppmPlan.findUnique({ where: { id: planId }, select: PLAN_SELECT });
+        const plan = await loadPlan(tx, planId);
         if (!plan || plan.status !== "ACTIVE") return [];
 
         const schedule: Schedule = { frequencyUnit: plan.frequencyUnit, interval: plan.interval, startDate: plan.startDate };

@@ -14,6 +14,7 @@ import { AdminsModule } from "./admins/admins.module.js";
 import { ResidentsModule } from "./residents/residents.module.js";
 import { StaffModule } from "./staff/staff.module.js";
 import { SettingsModule } from "./settings/settings.module.js";
+import { HistoryModule } from "./history/history.module.js";
 import { MaintenanceModule } from "./maintenance/maintenance.module.js";
 import { ImportModule } from "./import/import.module.js";
 import { PlatformModule } from "./platform/platform.module.js";
@@ -25,7 +26,7 @@ import { DashboardModule } from "./dashboard/dashboard.module.js";
   // Core: Audit (global: AuditService + request context), Locations, Roles, Admins, Residents, Staff, Settings,
   // Subscriptions, Import, Dashboard · Super Admin portal: Platform
   // · Modules: Maintenance
-  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, DashboardModule, PlatformModule, MaintenanceModule],
+  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, HistoryModule, DashboardModule, PlatformModule, MaintenanceModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })

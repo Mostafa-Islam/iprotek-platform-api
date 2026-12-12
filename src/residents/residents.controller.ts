@@ -1,11 +1,15 @@
 /**
  * File: src/residents/residents.controller.ts
  * Purpose: Resident routes.
- *          GET    /residents?buildingId=&unitId=  → list (filters optional)        (residents.view)
- *          GET    /residents/:id                  → one resident                   (residents.view)
+ *          GET    /residents?buildingId=&unitId=&status=&documents=expiring|expired
+ *                                                 → list (filters optional; each row has a documents summary
+ *                                                   only with resident-documents.view — the filter needs it too, 403)
+ *                                                                                  (residents.view)
+ *          GET    /residents/:id                  → one resident + all their stays (residents.view)
+ *          Documents: see documents/resident-documents.controller.ts (/residents/:id/documents)
  *          POST   /residents                      → add                            (residents.create)
  *          PATCH  /residents/:id                  → edit (type can't change)       (residents.edit)
- *          PATCH  /residents/:id/status           → activate / deactivate          (residents.edit)
+ *          PATCH  /residents/:id/status           → activate / deactivate (+ moveOutDate) (residents.edit)
  *          DELETE /residents/:id                  → delete                         (residents.delete)
  *          POST   /residents/:id/portal-access         → give a login {roleId}     (admins.create)
  *          POST   /residents/:id/portal-access/resend  → new activation link       (admins.edit)
@@ -28,6 +32,7 @@ import {
     residentStatusFilterSchema,
     type ResidentStatusFilter,
 } from "./resident.schema.js";
+import { documentAlertFilterSchema, type DocumentAlertFilter } from "./documents/resident-document.schema.js";
 import { ResidentsService } from "./residents.service.js";
 
 @Controller("residents")
@@ -39,11 +44,13 @@ export class ResidentsController {
     @Get()
     findAll(
         @CurrentCompany() companyCode: string,
+        @CurrentUser() user: JwtPayload,
         @Query("buildingId", new ParseUUIDPipe({ optional: true })) buildingId?: string,
         @Query("unitId", new ParseUUIDPipe({ optional: true })) unitId?: string,
         @Query("status", new ZodValidationPipe(residentStatusFilterSchema)) status?: ResidentStatusFilter,
+        @Query("documents", new ZodValidationPipe(documentAlertFilterSchema)) documents?: DocumentAlertFilter,
     ) {
-        return this.residents.findAll(companyCode, { buildingId, unitId, status });
+        return this.residents.findAll(companyCode, user.sub, { buildingId, unitId, status, documents });
     }
 
     @RequirePermission("residents.view")
@@ -81,7 +88,7 @@ export class ResidentsController {
         @Param("id", ParseUUIDPipe) id: string,
         @Body(new ZodValidationPipe(residentStatusSchema)) dto: ResidentStatusDto,
     ) {
-        return this.residents.setStatus(companyCode, id, dto.status);
+        return this.residents.setStatus(companyCode, id, dto.status, dto.moveOutDate);
     }
 
     // Delete (409 for an Owner / Master Tenant who still has members)

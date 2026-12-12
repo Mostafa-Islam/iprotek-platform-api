@@ -34,6 +34,18 @@ describe("default roles", () => {
         expect(auditor.permissions.every((p) => p.endsWith(".view") || p.endsWith(".export"))).toBe(true);
     });
 
+    it("never give the Auditor resident documents (personal data)", () => {
+        const auditor = DEFAULT_ROLES.find((r) => r.name === "Auditor")!;
+        expect(auditor.permissions).not.toContain("resident-documents.view");
+        expect(auditor.permissions).not.toContain("resident-documents.edit");
+        expect(auditor.permissions).toContain("residents.view"); // the rest of People stays visible
+    });
+
+    it("give Partial Access Admin resident documents view + edit", () => {
+        const partial = DEFAULT_ROLES.find((r) => r.name === "Partial Access Admin")!;
+        expect(partial.permissions).toEqual(expect.arrayContaining(["resident-documents.view", "resident-documents.edit"]));
+    });
+
     it("has no duplicate permission names in the list", () => {
         expect(new Set(ALL_PERMISSIONS).size).toBe(ALL_PERMISSIONS.length);
     });

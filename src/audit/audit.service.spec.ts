@@ -8,7 +8,7 @@ import type { AuthRequest, JwtPayload } from "../auth/auth.types.js";
 import type { PrismaService } from "../prisma/prisma.service.js";
 import { auditContext } from "./audit-context.js";
 import { MASK } from "./audit-redact.js";
-import { AuditService } from "./audit.service.js";
+import { AuditService, placeColumns } from "./audit.service.js";
 import { SYSTEM_ACTOR } from "./audit.types.js";
 
 type Row = Record<string, unknown>;
@@ -107,5 +107,19 @@ describe("AuditService.log", () => {
         const { prisma, rows } = fakePrisma({ name: "Sara" });
         await inRequest(company, () => new AuditService(prisma).log(prisma, { ...entry, changes: { password: { from: "a", to: "b" } } }));
         expect(rows[0]).not.toHaveProperty("changes");
+    });
+});
+
+// Places of an entry → the two place columns (Step 31: the unit / building history reads them)
+describe("placeColumns", () => {
+    it("keeps each building / unit once and drops empty ones (a move = both places)", () => {
+        expect(placeColumns([{ buildingId: "b1", levelId: "l1", unitId: "u1" }, { buildingId: "b1", unitId: "u2" }, { buildingId: "b2", unitId: null }])).toEqual({
+            buildingIds: ["b1", "b2"],
+            unitIds: ["u1", "u2"],
+        });
+    });
+
+    it("is empty without places", () => {
+        expect(placeColumns(undefined)).toEqual({ buildingIds: [], unitIds: [] });
     });
 });

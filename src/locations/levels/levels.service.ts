@@ -89,6 +89,7 @@ export class LevelsService {
                         entityId: level.id,
                         entityCode: `${building.code} / ${level.code}`,
                         summary: `Added level ${level.name} to ${building.code} with ${units.length} unit(s)`,
+                        places: [{ buildingId: building.id }],
                     });
                     return level;
                 }),
@@ -108,6 +109,7 @@ export class LevelsService {
                     entityId: id,
                     entityCode: `${level.building.code} / ${level.code}`,
                     summary: `Renamed level ${level.code} of ${level.building.code}`,
+                    places: [{ buildingId: level.buildingId }],
                     changes: { name: { from: level.name, to: dto.name } },
                 });
             }
@@ -131,6 +133,7 @@ export class LevelsService {
                 entityId: id,
                 entityCode: `${level.building.code} / ${level.code}`,
                 summary: `Deleted level ${level.name} of ${level.building.code} with its units`,
+                places: [{ buildingId: level.buildingId }],
             });
         });
         return { ok: true };
@@ -142,7 +145,7 @@ export class LevelsService {
     private async findInCompany(companyCode: string, id: string) {
         const level = await this.prisma.level.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true, code: true, name: true, building: { select: { code: true } } },
+            select: { id: true, code: true, name: true, buildingId: true, building: { select: { code: true } } },
         });
         if (!level) throw new NotFoundException("Level not found");
         return level;

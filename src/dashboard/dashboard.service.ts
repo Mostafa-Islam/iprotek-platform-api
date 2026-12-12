@@ -6,6 +6,9 @@
  *          - people: active residents (residents.view), active staff (staff.view)
  *          - activity (audit-log.view): the last 10 audit rows without logins = page 1 of GET /audit-logs?excludeActions=LOGIN
  *            (AuditLogsService.list); the widget links to "Open audit log" without a count (the page shows logins too)
+ *          - documents (residents.view AND resident-documents.view — the numbers link to the residents list): residents with an
+ *            expired / expiring document = the list's ?documents=expired|expiring, + the 5 documents that expire first
+ *            (ResidentDocumentsService.overview → document-rules.ts, the one expiry rule)
  *          Counts are company-wide, like the Buildings / Users / Staff lists they link to (those lists have no data
  *          scope yet — when they get it, these numbers switch in the same step, CLAUDE.md to-do).
  */
@@ -14,6 +17,7 @@ import { AuditLogsService } from "../audit/audit-logs.service.js";
 import { actorCan, DataScopeService } from "../auth/data-scope.js";
 import { occupancyRate } from "../locations/occupancy.js";
 import { PrismaService } from "../prisma/prisma.service.js";
+import { ResidentDocumentsService } from "../residents/documents/resident-documents.service.js";
 
 // Rows of the "Recent activity" widget
 export const ACTIVITY_ROWS = 10;
@@ -24,6 +28,7 @@ export class DashboardService {
         private readonly prisma: PrismaService,
         private readonly scopes: DataScopeService, // core: permissions of the user (support visits too)
         private readonly auditLogs: AuditLogsService, // core: the audit log list
+        private readonly documents: ResidentDocumentsService, // core: resident document alerts
     ) { }
 
     // GET /dashboard/core
@@ -34,12 +39,13 @@ export class DashboardService {
         if (!company) throw new NotFoundException("Company not found");
         const companyId = company.id;
 
-        const [locations, people, activity] = await Promise.all([
+        const [locations, people, activity, documents] = await Promise.all([
             can("buildings.view") ? this.locations(companyId, can("units.view")) : undefined,
             can("residents.view") || can("staff.view") ? this.people(companyId, can("residents.view"), can("staff.view")) : undefined,
             can("audit-log.view") ? this.auditLogs.list(companyCode, { page: 1, pageSize: ACTIVITY_ROWS, excludeActions: ["LOGIN"] }).then((p) => ({ rows: p.rows, total: p.total })) : undefined,
+            can("residents.view") && can("resident-documents.view") ? this.documents.overview(companyCode) : undefined,
         ]);
-        return { locations, people, activity };
+        return { locations, people, activity, documents };
     }
 
     // Buildings, units (all, like the Units list) and occupancy of the rentable units (category UNIT)

@@ -11,6 +11,7 @@
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { StorageModule } from "../common/storage/storage.module.js";
+import { HistoryModule } from "../history/history.module.js";
 import { ImportModule } from "../import/import.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
@@ -20,6 +21,7 @@ import { AssetFilesService } from "./assets/asset-files.service.js";
 import { AssetsService } from "./assets/assets.service.js";
 import { CategoriesController } from "./categories/categories.controller.js";
 import { CategoriesService } from "./categories/categories.service.js";
+import { MaintenanceHistorySource } from "./history/maintenance-history.source.js";
 import { AssetsImporter } from "./import/assets.importer.js";
 import { PartsImporter } from "./import/parts.importer.js";
 import { VendorsImporter } from "./import/vendors.importer.js";
@@ -47,7 +49,8 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
 @Module({
     // All core; ImportModule = bulk import (this module registers its importers there)
     // SubscriptionsModule = the PPM scheduler skips companies without this module
-    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule],
+    // HistoryModule = unit / building history (this module registers its source there)
+    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule],
     controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController],
     providers: [
         CategoriesService,
@@ -69,6 +72,8 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
         AssetsImporter,
         VendorsImporter,
         PartsImporter,
+        // Unit / building history (Step 31): work orders, PPM, requests, assets, parts
+        MaintenanceHistorySource,
     ],
 })
 export class MaintenanceModule { }

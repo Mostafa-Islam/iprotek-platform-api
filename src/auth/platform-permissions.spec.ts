@@ -34,4 +34,10 @@ describe("supportPermissions", () => {
         expect(perms).toContain("work-orders.view");
         expect(perms).not.toContain("*");
     });
+
+    it("read-only visits may view resident documents (to help), never edit them", () => {
+        const perms = supportPermissions("READ_ONLY");
+        expect(perms).toContain("resident-documents.view");
+        expect(perms).not.toContain("resident-documents.edit");
+    });
 });

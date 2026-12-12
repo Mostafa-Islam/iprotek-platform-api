@@ -4,6 +4,9 @@
  *          Optional fields accept null = "clear this field". Dates are "YYYY-MM-DD".
  *          The building is NOT in the body: it is taken from the unit.
  *          Qatar rules (phone, QID, ID type + number) from src/common/qatar.ts.
+ *          Stays (Step 31): moveDate = the day of a move to another unit (edit; default today), moveOutDate = the
+ *          move-out day of an inactive resident (edit) or of a deactivation (status). The service checks them
+ *          against today and the stay's move-in (stay-rules.ts).
  */
 import { z } from "zod";
 import { checkQatarRules, idTypeField } from "../common/qatar.js";
@@ -31,6 +34,8 @@ export const residentSchema = z
         moveInDate: date,
         leaseStart: date,
         leaseEnd: date,
+        moveDate: date, // edit only: when the unit changes (closes the old stay, opens the new one)
+        moveOutDate: date, // edit only: corrects the last stay of an INACTIVE resident
     })
     .superRefine((d, ctx) => {
         // +974 = 8 digits, QID = 11 digits, ID type and number together
@@ -47,7 +52,10 @@ export const residentSchema = z
     });
 
 // Body of PATCH /residents/:id/status (PENDING is set by the app invitation later, not by hand)
-export const residentStatusSchema = z.object({ status: z.enum(["ACTIVE", "INACTIVE"]) });
+// moveOutDate: only with INACTIVE (default today)
+export const residentStatusSchema = z
+    .object({ status: z.enum(["ACTIVE", "INACTIVE"]), moveOutDate: z.iso.date("Use the format YYYY-MM-DD").optional() })
+    .refine((d) => d.status === "INACTIVE" || !d.moveOutDate, { message: "A move-out date is only for deactivating", path: ["moveOutDate"] });
 
 // Body of POST /residents/:id/portal-access: the role of the new login (the form preselects Requester)
 export const portalAccessSchema = z.object({ roleId: z.uuid("Select a role") });
@@ -56,6 +64,8 @@ export const portalAccessSchema = z.object({ roleId: z.uuid("Select a role") });
 export type ResidentDto = z.infer<typeof residentSchema>;
 export type ResidentStatusDto = z.infer<typeof residentStatusSchema>;
 export type PortalAccessDto = z.infer<typeof portalAccessSchema>;
+
+// GET /residents?documents=expiring|expired lives in documents/resident-document.schema.ts (documentAlertFilterSchema)
 
 // GET /residents?status= (optional): ACTIVE / INACTIVE / PENDING (dashboard "active residents" link)
 export const residentStatusFilterSchema = z.enum(["ACTIVE", "INACTIVE", "PENDING"]).optional();

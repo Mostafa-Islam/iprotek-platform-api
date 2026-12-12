@@ -10,19 +10,32 @@
  *          Portal access (login, Requester role) via PortalAccessService — same rules as staff;
  *          deactivating or deleting a resident locks their login.
  *          create takes an optional `db` (a caller's transaction, used by bulk import); it never touches logins.
- *          Every change writes an audit row in the same transaction (AuditService; ID numbers masked).
+ *          Every change writes an audit row in the same transaction (AuditService; ID numbers masked), with the
+ *          unit(s) it touched (places → the unit / building history).
+ *          Stays (Step 31, ResidentStay — written ONLY here, same transaction): create opens a stay; a move to another
+ *          unit closes the old one and opens the new one on the move date (default today); INACTIVE closes it on the
+ *          move-out date (default today); ACTIVE again opens a new one today; delete closes it today (the row keeps
+ *          the name). Open stay = "current" resident (ACTIVE or PENDING). Date rules: stay-rules.ts.
+ *          Documents (Step 34): list rows carry { total, expiring, expired } only for users with resident-documents.view
+ *          (the ?documents= filter needs it too → 403); deleting a resident removes their stored files AFTER the commit.
  */
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, RecordStatus, ResidentType } from "../generated/prisma/client.js";
 import { diffChanges } from "../audit/audit-redact.js";
 import { AuditService } from "../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../audit/audit.types.js";
+import { actorCan, DataScopeService } from "../auth/data-scope.js";
 import { inTransaction, type Db } from "../common/db.js";
+import { StorageService } from "../common/storage/storage.service.js";
 import { withUniqueCheck } from "../common/prisma-errors.js";
 import { UnitsService } from "../locations/units/units.service.js";
 import { PortalAccessService } from "../auth/portal-access.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
+import { SettingsService } from "../settings/settings.service.js";
+import type { DocumentAlertFilter } from "./documents/resident-document.schema.js";
+import { ResidentDocumentsService } from "./documents/resident-documents.service.js";
 import { TENANT_TYPES, type ResidentDto } from "./resident.schema.js";
+import { fromPlainDate, newStayStart, stayDateProblem, toPlainDate, type StayDateKind } from "./stay-rules.js";
 
 // "Current" = still living there. PENDING (invited to the app) counts; INACTIVE = moved out.
 const CURRENT: RecordStatus[] = ["ACTIVE", "PENDING"];
@@ -47,10 +60,12 @@ const LIST_INCLUDE = {
     building: { select: { name: true } },
     unit: { select: { number: true, levelId: true, level: { select: { name: true } } } },
     user: { select: { status: true } }, // portal login → "Portal" badge
+    // The last closed stay → moveOutDate of a moved-out resident (edit form, Step 31)
+    stays: { where: { movedOutOn: { not: null } }, orderBy: { movedOutOn: "desc" }, take: 1, select: { movedOutOn: true } },
 } satisfies Prisma.ResidentInclude;
 
 // The resident as it is now (for the rules)
-type CurrentResident = { id: string; name: string; type: ResidentType; status: RecordStatus; unitId: string; unitNumber: string };
+type CurrentResident = { id: string; name: string; type: ResidentType; status: RecordStatus; buildingId: string; unitId: string; unitNumber: string };
 
 @Injectable()
 export class ResidentsService {
@@ -59,10 +74,17 @@ export class ResidentsService {
         private readonly units: UnitsService,
         private readonly portal: PortalAccessService, // core: login rules shared with staff
         private readonly audit: AuditService, // core audit log
+        private readonly settings: SettingsService, // core: company "today" (stay dates)
+        private readonly scopes: DataScopeService, // core: may this user see document counts?
+        private readonly documents: ResidentDocumentsService, // documents summary per row (the one expiry rule)
+        private readonly storage: StorageService, // core: document files removed on delete
     ) { }
 
-    // Residents of the company, optionally of one building or one unit
-    async findAll(companyCode: string, filter: { buildingId?: string; unitId?: string; status?: RecordStatus }) {
+    // Residents of the company, optionally of one building or one unit, or with an expiring / expired document
+    async findAll(companyCode: string, userId: string, filter: { buildingId?: string; unitId?: string; status?: RecordStatus; documents?: DocumentAlertFilter }) {
+        const canDocuments = actorCan(await this.scopes.actor(userId), "resident-documents.view");
+        if (filter.documents && !canDocuments) throw new ForbiddenException("You don't have access to resident documents");
+
         const rows = await this.prisma.resident.findMany({
             where: {
                 company: { code: companyCode },
@@ -73,14 +95,35 @@ export class ResidentsService {
             orderBy: [{ building: { code: "asc" } }, { unit: { number: "asc" } }, { name: "asc" }],
             include: LIST_INCLUDE,
         });
-        return rows.map(flatten);
+        if (!canDocuments) return rows.map((r) => ({ ...flatten(r), documents: null }));
+
+        // Documents: { total, expiring, expired } per row (document-rules.ts), then the optional ?documents= filter
+        const summaries = await this.documents.summaries(rows, await this.settings.companyToday(companyCode));
+        return rows
+            .map((r) => ({ ...flatten(r), documents: summaries.get(r.id)! }))
+            .filter((r) => !filter.documents || (filter.documents === "expired" ? r.documents.expired > 0 : r.documents.expiring > 0));
     }
 
-    // One resident; 404 if missing or another company's
+    // One resident + all their stays (newest first); 404 if missing or another company's
     async findOne(companyCode: string, id: string) {
         const row = await this.prisma.resident.findFirst({ where: { id, company: { code: companyCode } }, include: LIST_INCLUDE });
         if (!row) throw new NotFoundException("Resident not found");
-        return flatten(row);
+        const stays = await this.prisma.residentStay.findMany({
+            where: { residentId: id },
+            orderBy: [{ movedInOn: "desc" }, { createdAt: "desc" }],
+            select: { id: true, movedInOn: true, movedOutOn: true, unit: { select: { id: true, number: true } }, building: { select: { name: true } } },
+        });
+        return {
+            ...flatten(row),
+            stays: stays.map((s) => ({
+                id: s.id,
+                movedInOn: fromPlainDate(s.movedInOn),
+                movedOutOn: s.movedOutOn ? fromPlainDate(s.movedOutOn) : null,
+                unitId: s.unit.id,
+                unitNumber: s.unit.number,
+                buildingName: s.building.name,
+            })),
+        };
     }
 
     // Adds a resident (ACTIVE) and marks the unit as occupied
@@ -89,12 +132,17 @@ export class ResidentsService {
         const unit = await this.findUnit(companyCode, dto.unitId, db);
         await this.assertEmailFree(unit.companyId, dto.email, undefined, db);
         await this.assertRules(unit, dto.type, undefined, db);
+        const today = await this.today(companyCode);
 
         return withUniqueCheck(
             () =>
                 inTransaction(db, async (tx) => {
                     const resident = await tx.resident.create({
                         data: { ...toData(dto), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id },
+                    });
+                    // History: the first stay starts on the move-in date (else today)
+                    await tx.residentStay.create({
+                        data: { ...stayCopy(resident), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id, movedInOn: toPlainDate(newStayStart(dto.moveInDate, today)) },
                     });
                     await this.units.refreshOccupancy(tx, [unit.id]);
                     await this.audit.log(tx, {
@@ -104,6 +152,7 @@ export class ResidentsService {
                         entityId: resident.id,
                         entityCode: resident.name,
                         summary: `Added ${LABEL[dto.type]} ${resident.name} to unit ${unit.number}`,
+                        places: [{ buildingId: unit.buildingId, unitId: unit.id }],
                     });
                     return resident;
                 }),
@@ -127,21 +176,58 @@ export class ResidentsService {
             await this.assertRules(unit, dto.type, id);
         }
 
+        // Stays: a current resident moving to another unit closes the open stay and opens a new one on the move
+        // date (default today; it also becomes the move-in date). An INACTIVE resident's move-out date can be corrected.
+        const moving = unit.id !== current.unitId;
+        const isCurrent = CURRENT.includes(current.status);
+        if (dto.moveOutDate && current.status !== "INACTIVE") throw new BadRequestException("Only a moved-out (inactive) resident has a move-out date");
+        const today = await this.today(companyCode);
+        const openStay = isCurrent ? await this.openStay(id) : null;
+        const moveDate = moving && isCurrent ? (dto.moveDate || today) : null;
+        if (moveDate) this.assertStayDate(moveDate, "move", today, openStay);
+        const lastStay = dto.moveOutDate ? await this.prisma.residentStay.findFirst({ where: { residentId: id, movedOutOn: { not: null } }, orderBy: { movedInOn: "desc" } }) : null;
+        if (dto.moveOutDate && lastStay) this.assertStayDate(dto.moveOutDate, "move-out", today, lastStay);
+
         // What changed (the unit by number; ID numbers are masked by the audit redact list)
         const before = await this.prisma.resident.findUnique({ where: { id } });
-        const changes = diffChanges(before, toData(dto));
-        if (unit.id !== current.unitId) changes.unit = { from: current.unitNumber, to: unit.number };
+        const data = { ...toData(dto), ...(moveDate ? { moveInDate: toPlainDate(moveDate) } : {}) };
+        const changes = diffChanges(before, data);
+        if (moving) changes.unit = { from: current.unitNumber, to: unit.number };
+        if (lastStay && dto.moveOutDate && fromPlainDate(lastStay.movedOutOn!) !== dto.moveOutDate) {
+            changes.moveOutDate = { from: fromPlainDate(lastStay.movedOutOn!), to: dto.moveOutDate };
+        }
 
         return withUniqueCheck(
             () =>
                 this.prisma.$transaction(async (tx) => {
                     const resident = await tx.resident.update({
                         where: { id },
-                        data: { ...toData(dto), buildingId: unit.buildingId, unitId: unit.id },
+                        data: { ...data, buildingId: unit.buildingId, unitId: unit.id },
                     });
+                    // ---------- Stays (close before open: one open stay per resident is a database rule) ----------
+                    if (moveDate) {
+                        if (openStay) await tx.residentStay.update({ where: { id: openStay.id }, data: { movedOutOn: toPlainDate(moveDate) } });
+                        await tx.residentStay.create({
+                            data: { ...stayCopy(resident), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id, movedInOn: toPlainDate(moveDate) },
+                        });
+                    } else if (openStay && data.moveInDate && data.moveInDate.getTime() !== openStay.movedInOn.getTime()) {
+                        await tx.residentStay.update({ where: { id: openStay.id }, data: { movedInOn: data.moveInDate } }); // corrected move-in
+                    }
+                    if (lastStay && dto.moveOutDate) await tx.residentStay.update({ where: { id: lastStay.id }, data: { movedOutOn: toPlainDate(dto.moveOutDate) } });
+                    // The name / type copies follow the person (a typo fix shows everywhere in the history)
+                    if (before && (before.name !== resident.name)) await tx.residentStay.updateMany({ where: { residentId: id }, data: { residentName: resident.name } });
+
                     await this.units.refreshOccupancy(tx, [current.unitId, unit.id]);
                     if (Object.keys(changes).length) {
-                        await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.resident, entityId: id, entityCode: resident.name, summary: `Edited resident ${resident.name}`, changes });
+                        await this.audit.log(tx, {
+                            action: "UPDATE",
+                            entityType: AUDIT_ENTITY.resident,
+                            entityId: id,
+                            entityCode: resident.name,
+                            summary: moving ? `Moved resident ${resident.name} from unit ${current.unitNumber} to ${unit.number}` : `Edited resident ${resident.name}`,
+                            changes,
+                            places: [current, { buildingId: unit.buildingId, unitId: unit.id }], // a move shows on both units
+                        });
                     }
                     return resident;
                 }),
@@ -150,8 +236,15 @@ export class ResidentsService {
     }
 
     // Activate / deactivate (moved out). The unit's occupancy follows.
-    async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE") {
+    // Deactivating closes the open stay on moveOutDate (default today); activating a moved-out resident opens a new
+    // stay today. PENDING → ACTIVE changes no stay (PENDING already counts as current).
+    async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE", moveOutDate?: string) {
         const current = await this.findInCompany(companyCode, id);
+        const today = await this.today(companyCode);
+        const openStay = await this.openStay(id);
+        const closing = status === "INACTIVE" && openStay ? (moveOutDate || today) : null;
+        if (closing) this.assertStayDate(closing, "move-out", today, openStay);
+        const reopening = status === "ACTIVE" && current.status === "INACTIVE" && !openStay;
 
         if (status === "INACTIVE") await this.assertNoMembersLeft(current);
         if (status === "ACTIVE" && current.status === "INACTIVE") {
@@ -162,6 +255,12 @@ export class ResidentsService {
 
         return this.prisma.$transaction(async (tx) => {
             const resident = await tx.resident.update({ where: { id }, data: { status } });
+            if (closing) await tx.residentStay.update({ where: { id: openStay!.id }, data: { movedOutOn: toPlainDate(closing) } });
+            if (reopening) {
+                await tx.residentStay.create({
+                    data: { ...stayCopy(resident), companyId: resident.companyId, buildingId: resident.buildingId, unitId: resident.unitId, movedInOn: toPlainDate(today) },
+                });
+            }
             if (status === "INACTIVE" && resident.userId) await this.portal.lock(tx, resident.userId); // moved out → no login
             await this.units.refreshOccupancy(tx, [current.unitId]);
             await this.audit.log(tx, {
@@ -170,7 +269,8 @@ export class ResidentsService {
                 entityId: id,
                 entityCode: current.name,
                 summary: `${status === "ACTIVE" ? "Activated" : "Deactivated (moved out)"} resident ${current.name}${status === "INACTIVE" && resident.userId ? " — portal login locked" : ""}`,
-                changes: { status: { from: current.status, to: status } },
+                changes: { status: { from: current.status, to: status }, ...(closing ? { moveOutDate: { from: null, to: closing } } : {}) },
+                places: [current],
             });
             return resident;
         });
@@ -187,7 +287,11 @@ export class ResidentsService {
             throw new ConflictException(`${current.name} is the requester of ${requested} work order(s) — deactivate instead of deleting`);
         }
 
+        const today = await this.today(companyCode);
+        const storedNames = await this.documents.storedNamesOf(id); // the rows cascade; the files go after the commit
         await this.prisma.$transaction(async (tx) => {
+            // The history keeps the stay (residentId becomes null, the name stays): a current resident leaves today
+            await tx.residentStay.updateMany({ where: { residentId: id, movedOutOn: null }, data: { movedOutOn: toPlainDate(today) } });
             const { userId } = await tx.resident.delete({ where: { id } });
             if (userId) await this.portal.lock(tx, userId); // the login stays, inactive
             await this.units.refreshOccupancy(tx, [current.unitId]);
@@ -197,8 +301,10 @@ export class ResidentsService {
                 entityId: id,
                 entityCode: current.name,
                 summary: `Deleted ${LABEL[current.type]} ${current.name} (unit ${current.unitNumber})`,
+                places: [current],
             });
         });
+        await this.storage.removeQuietly(storedNames);
         return { ok: true };
     }
 
@@ -250,10 +356,10 @@ export class ResidentsService {
     private async findInCompany(companyCode: string, id: string): Promise<CurrentResident> {
         const r = await this.prisma.resident.findFirst({
             where: { id, company: { code: companyCode } },
-            select: { id: true, name: true, type: true, status: true, unitId: true, unit: { select: { number: true } } },
+            select: { id: true, name: true, type: true, status: true, buildingId: true, unitId: true, unit: { select: { number: true } } },
         });
         if (!r) throw new NotFoundException("Resident not found");
-        return { id: r.id, name: r.name, type: r.type, status: r.status, unitId: r.unitId, unitNumber: r.unit.number };
+        return { id: r.id, name: r.name, type: r.type, status: r.status, buildingId: r.buildingId, unitId: r.unitId, unitNumber: r.unit.number };
     }
 
     // Unit from the BODY: must be in this company (400) and a real unit, not a common area (400)
@@ -305,6 +411,24 @@ export class ResidentsService {
         }
     }
 
+    // ---------- Stays ----------
+
+    // The company's today as "YYYY-MM-DD"
+    private async today(companyCode: string) {
+        return fromPlainDate(await this.settings.companyToday(companyCode));
+    }
+
+    // The resident's open stay (at most one — database rule), or null
+    private openStay(residentId: string) {
+        return this.prisma.residentStay.findFirst({ where: { residentId, movedOutOn: null } });
+    }
+
+    // A move / move-out date: not in the future, not before the stay's move-in → 400
+    private assertStayDate(date: string, kind: StayDateKind, today: string, stay: { movedInOn: Date } | null) {
+        const problem = stayDateProblem(date, kind, { today, movedInOn: stay ? fromPlainDate(stay.movedInOn) : null });
+        if (problem) throw new BadRequestException(problem);
+    }
+
     // Email is unique per company when given (except this resident when editing)
     private async assertEmailFree(companyId: string, email?: string | null, exceptId?: string, db: Db = this.prisma) {
         if (!email) return;
@@ -335,9 +459,11 @@ function toData(dto: ResidentDto) {
 }
 
 // Flat shape for the front end: names next to the resident fields
-function flatten({ building, unit, user, ...r }: Prisma.ResidentGetPayload<{ include: typeof LIST_INCLUDE }>) {
+function flatten({ building, unit, user, stays, ...r }: Prisma.ResidentGetPayload<{ include: typeof LIST_INCLUDE }>) {
     return {
         ...r,
+        // Moved out (INACTIVE): the day they left, "YYYY-MM-DD"; current residents: null
+        moveOutDate: r.status === "INACTIVE" && stays[0]?.movedOutOn ? fromPlainDate(stays[0].movedOutOn) : null,
         portalStatus: user?.status ?? null, // ACTIVE / PENDING / INACTIVE login, null = none
         buildingName: building.name,
         unitNumber: unit.number,
@@ -345,3 +471,6 @@ function flatten({ building, unit, user, ...r }: Prisma.ResidentGetPayload<{ inc
         levelName: unit.level.name,
     };
 }
+
+// The resident fields copied onto a stay (kept when the resident is deleted)
+const stayCopy = (r: { id: string; name: string; type: ResidentType }) => ({ residentId: r.id, residentName: r.name, type: r.type });

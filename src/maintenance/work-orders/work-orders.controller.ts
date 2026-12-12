@@ -2,7 +2,7 @@
  * File: src/maintenance/work-orders/work-orders.controller.ts
  * Purpose: Work-order routes (Maintenance module). The data scope (all / assigned / own) applies
  *          to every route — outside it → 404.
- *          GET    /work-orders?status=OPEN,IN_PROGRESS&priority=&categoryId=&buildingId=&assigneeId=
+ *          GET    /work-orders?status=OPEN,IN_PROGRESS&priority=&categoryId=&buildingId=&unitId=&assigneeId=
  *                  &assetId=&overdue=true&source=ppm|manual&ppmPlanId=&search=
  *                                                          → list                      (work-orders.view)
  *          GET    /work-orders/form-options               → lists for the form        (work-orders.view)

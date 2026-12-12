@@ -93,12 +93,14 @@ model Company {
   modules         CompanyModule[]
   supportSessions SupportSession[]
 
-  buildings Building[]
-  levels    Level[]
-  units     Unit[]
-  users     User[]
-  roles     Role[]
-  residents Resident[]
+  buildings         Building[]
+  levels            Level[]
+  units             Unit[]
+  users             User[]
+  roles             Role[]
+  residents         Resident[]
+  residentStays     ResidentStay[] // move-in / move-out history (Step 31)
+  residentDocuments ResidentDocument[] // QID / passport / lease copies (Step 34)
 
   // Core: staff (used by Maintenance now, TimeTec TA later)
   staff Staff[]
@@ -149,17 +151,18 @@ model Building {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  levels       Level[]
-  units        Unit[]
-  admins       User[] // admins with access to this building ("assigned" scope)
-  residents    Resident[]
-  staff        Staff[]       @relation("StaffBuildings") // staff who work in this building
-  assets       Asset[]
-  workOrders   WorkOrder[]
-  workRequests WorkRequest[]
-  ppmPlans     PpmPlan[]
-  stores       Store[] // store rooms in this building
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  levels        Level[]
+  units         Unit[]
+  admins        User[] // admins with access to this building ("assigned" scope)
+  residents     Resident[]
+  residentStays ResidentStay[] // move-in / move-out history of its units
+  staff         Staff[]        @relation("StaffBuildings") // staff who work in this building
+  assets        Asset[]
+  workOrders    WorkOrder[]
+  workRequests  WorkRequest[]
+  ppmPlans      PpmPlan[]
+  stores        Store[] // store rooms in this building
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -207,12 +210,13 @@ model Unit {
   building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
   level    Level    @relation(fields: [levelId], references: [id], onDelete: Cascade)
 
-  residents    Resident[] // people living in / owning / renting this unit
-  assets       Asset[] // equipment installed here (AC, pumps…)
-  workOrders   WorkOrder[]
-  workRequests WorkRequest[]
-  ppmPlans     PpmPlan[]
-  stores       Store[] // a store room is a unit / common area
+  residents     Resident[] // people living in / owning / renting this unit
+  residentStays ResidentStay[] // who lived here and when (Step 31)
+  assets        Asset[] // equipment installed here (AC, pumps…)
+  workOrders    WorkOrder[]
+  workRequests  WorkRequest[]
+  ppmPlans      PpmPlan[]
+  stores        Store[] // a store room is a unit / common area
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -261,6 +265,7 @@ model User {
   modulesUpdated       CompanyModule[] // subscriptions this platform user changed last
   workOrderPhotos      WorkOrderPhoto[] // work-order photos this user uploaded
   assetFiles           AssetFile[] // asset photos / documents this user uploaded
+  residentDocuments    ResidentDocument[] // resident documents this user uploaded
 
   @@index([companyId])
 }
@@ -316,12 +321,86 @@ model Resident {
 
   workOrdersRequested WorkOrder[] // work orders this resident asked for
   workRequests        WorkRequest[] // work requests this resident sent
-  user                User?         @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
+  stays               ResidentStay[] // one row per stay in a unit (move-in → move-out)
+  documents           ResidentDocument[] // QID / passport / lease contract copies (Step 34)
+  user                User?              @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
   @@index([companyId])
   @@index([buildingId])
   @@index([unitId])
+}
+
+// One stay of a resident in a unit (Step 31): the unit / building history shows "moved in" / "moved out" from it.
+// Written ONLY by ResidentsService, in the same transaction as the resident change:
+// create → open a stay; move to another unit → close the old one + open a new one; INACTIVE or delete → close it;
+// ACTIVE again → open a new one. Open (movedOutOn null) = a "current" resident (ACTIVE or PENDING).
+model ResidentStay {
+  id           String       @id @default(uuid())
+  companyId    String
+  residentId   String? // SetNull: the history survives a resident delete
+  residentName String // copy of the name at that time
+  type         ResidentType // copy: owner, tenant…
+  buildingId   String
+  unitId       String
+  movedInOn    DateTime     @db.Date
+  movedOutOn   DateTime?    @db.Date // null = still living here
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  // Cascade: deleting a unit / building (only possible without residents) removes its history with it
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  resident Resident? @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  building Building  @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  unit     Unit      @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  documents ResidentDocument[] // contracts that belong to this stay (Step 34)
+
+  // At most one open stay per resident (database rule, like the one main photo per asset)
+  @@unique([residentId], map: "ResidentStay_one_open_stay", where: raw("\"movedOutOn\" IS NULL"))
+  @@index([companyId])
+  @@index([unitId, movedInOn])
+  @@index([buildingId, movedInOn])
+}
+
+// Kinds of resident documents (Step 34). QID / PASSPORT / LEASE_CONTRACT have an expiry rule (document-rules.ts).
+enum ResidentDocumentKind {
+  QID
+  PASSPORT
+  LEASE_CONTRACT
+  OWNERSHIP_DEED
+  TENANCY_REGISTRATION
+  OTHER
+}
+
+// A resident's personal document (ID copy, contract…): a PDF or a photo, kept by the core StorageService.
+// Seen only with resident-documents.view; every open / download writes a DOWNLOAD audit row.
+model ResidentDocument {
+  id             String               @id @default(uuid())
+  companyId      String
+  residentId     String
+  kind           ResidentDocumentKind
+  title          String? // optional, e.g. "QID (renewed)"
+  fileName       String // original name (shown)
+  storedName     String // path inside the storage
+  mimeType       String // image/jpeg | image/png | image/webp | application/pdf (from the magic bytes)
+  size           Int // bytes
+  issueDate      DateTime?            @db.Date
+  expiryDate     DateTime?            @db.Date // QID / passport / lease → expired / expiring soon
+  stayId         String? // the stay a lease contract belongs to (SetNull: the document outlives the stay row)
+  uploadedById   String?
+  uploadedByName String // copy of the name → survives a user delete
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  company    Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  resident   Resident      @relation(fields: [residentId], references: [id], onDelete: Cascade)
+  stay       ResidentStay? @relation(fields: [stayId], references: [id], onDelete: SetNull)
+  uploadedBy User?         @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([companyId, expiryDate])
+  @@index([residentId])
+  @@index([stayId])
 }
 
 // ---------- Core: Staff ----------
@@ -1149,6 +1228,7 @@ enum AuditAction {
   LOGIN
   PORTAL_ACCESS
   SUPPORT_VISIT
+  DOWNLOAD // a personal document (resident ID copy, contract…) was opened / downloaded — the only logged read
 }
 
 // Core audit log: one row per change (never reads). Written by AuditService.log() inside the same
@@ -1167,6 +1247,10 @@ model AuditLog {
   changes          Json? // { field: { from, to } } — changed fields only, redacted
   supportSessionId String?
   ip               String? // informational only
+  // Places this row touched (Step 31, filled from then on — older rows have none): the unit / building history
+  // reads them. A move fills BOTH places (old and new), so it shows on both histories.
+  buildingIds      String[]       @default([])
+  unitIds          String[]       @default([])
   createdAt        DateTime       @default(now())
 
   company        Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -1175,4 +1259,6 @@ model AuditLog {
   @@index([companyId, createdAt])
   @@index([companyId, entityType, entityId])
   @@index([companyId, actorId])
+  @@index([buildingIds], type: Gin)
+  @@index([unitIds], type: Gin)
 }
