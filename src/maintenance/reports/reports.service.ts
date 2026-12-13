@@ -45,8 +45,8 @@ import {
     type DefectReportRow,
 } from "./report-math.js";
 import type { ReportKey, ReportFilterDto } from "./reports.schema.js";
-import type { ReportCell, ReportResult, ReportTable } from "./report.types.js";
-import { buildReportWorkbook } from "./reports-xlsx.js";
+import type { ReportCell, ReportResult, ReportTable } from "../../reports/report.types.js";
+import { buildReportWorkbook } from "../../reports/reports-xlsx.js";
 
 // Most rows in one report table (the rest is counted in totalRows)
 export const MAX_TABLE_ROWS = 1000;

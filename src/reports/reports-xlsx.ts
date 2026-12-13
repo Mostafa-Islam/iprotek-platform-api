@@ -1,6 +1,7 @@
 /**
- * File: src/maintenance/reports/reports-xlsx.ts
- * Purpose: Turns a ReportResult into an .xlsx (exceljs): a "Summary" sheet (title, generated at, filters, KPI values,
+ * File: src/reports/reports-xlsx.ts
+ * Purpose: CORE (shared by every module's reports; moved from src/maintenance/reports/ in Step 37c-1).
+ *          Turns a ReportResult into an .xlsx (exceljs): a "Summary" sheet (title, generated at, filters, KPI values,
  *          then every bar list as a small table) and one sheet per report table. Same numbers as the screen.
  *          Money as 0.00, hours / percent with 1 decimal, dates in the company time zone.
  */

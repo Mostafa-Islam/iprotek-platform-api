@@ -1,9 +1,10 @@
 /**
- * File: src/maintenance/reports/report.types.ts
- * Purpose: ONE result shape for every report: the applied filters (readable), KPI tiles, bar lists and tables.
- *          The front end draws any report from it (features/maintenance/reports/components/report-view.tsx) and the
+ * File: src/reports/report.types.ts
+ * Purpose: ONE result shape for every report (CORE — every module's reports use it; moved here from
+ *          src/maintenance/reports/ in Step 37c-1): the applied filters (readable), KPI tiles, bar lists and tables.
+ *          The front end draws any report from it (core features/reports/components/report-view.tsx) and the
  *          Excel export writes the same data (reports-xlsx.ts) → the screen, the print page and the file always match.
- *          ⚠ Mirrored by the front end features/maintenance/reports/types.ts — change both.
+ *          ⚠ Mirrored by the front end features/reports/types.ts — change both.
  */
 
 // How a value is shown: money = QAR, percent = "85.5 %", hours = "12.3 h", date = a timestamp in the company time zone
