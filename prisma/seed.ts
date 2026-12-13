@@ -29,6 +29,10 @@
  *          ends in 50 days → "Ending soon"), DLP-0002 Lusail Residence levels 01–03 (MEP contractor, ended 60 days ago, not
  *          closed → "Ended"), 10 defects in every state (to assess — from the resident login's request —, eligible, overdue,
  *          inspected, rectified, closed, reopened, not eligible by override, converted after the DLP ended, back-charged).
+ *          Facility Booking (Step 37): the "facilities" module for IMS, 5 facilities (Pearl Tower: Gym in the gym area — shared,
+ *          10 places —, Swimming Pool — shared, free times —, BBQ Area — exclusive, approval, deposit; Lusail Residence: Function
+ *          Hall — exclusive, approval, fee + deposit —, Tennis Court), a Pool closure in 5 days that flags one booking, one blocked
+ *          unit in Lusail and 17 bookings in every state (5 of the resident login), relative to today in Doha time.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -120,6 +124,9 @@ async function main() {
         const where = { company: { code } };
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
+        // Facility Booking (Step 37): bookings point to facilities, units and buildings (NoAction) → before them
+        await prisma.facilityBooking.deleteMany({ where });
+        await prisma.facility.deleteMany({ where });
         // DLP (Step 36): defects point to work orders, periods and vendors (NoAction) → before them
         await prisma.defect.deleteMany({ where });
         await prisma.dlpPeriod.deleteMany({ where });
@@ -153,6 +160,8 @@ async function main() {
     });
     // Subscription: Asset & Maintenance (the only built sellable module)
     await prisma.companyModule.create({ data: { companyId: company.id, module: "maintenance", enabled: true, notes: "Seed: full IMS demo" } });
+    // Facility Booking (Step 37)
+    await prisma.companyModule.create({ data: { companyId: company.id, module: "facilities", enabled: true, notes: "Seed: facility booking demo" } });
     // The 4 default roles (same function the Super Admin "create company" will use);
     // returns the locked Full Access role
     const fullAccess = await createDefaultRoles(prisma, company.id);
@@ -248,6 +257,7 @@ async function main() {
     const stock = await seedParts(company.id);
     const visits = await seedAppointments(company.id, resident);
     const dlp = await seedDlp(company.id, resident);
+    const fac = await seedFacilities(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -258,6 +268,7 @@ async function main() {
             `${visits.appointments} tenant appointments (+${visits.workOrders} work orders)`,
     );
     console.log(`DLP (Step 36): ${dlp.periods} DLP periods (DLP-0001 ending in 50 days, DLP-0002 ended), ${dlp.defects} defects (+${dlp.workOrders} work orders, 1 from the resident's request)`);
+    console.log(`Facility Booking (Step 37): ${fac.facilities} facilities, ${fac.bookings} bookings (${fac.mine} of the resident login), 1 closure, 1 blocked unit`);
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------
@@ -2171,4 +2182,170 @@ async function seedDlp(companyId: string, resident: ResidentLogin) {
     });
 
     return { periods: 2, defects: created.length, workOrders: 2 };
+}
+
+// ---------- Facility Booking (Step 37, module "facilities") ----------
+
+// Doha midnight of today + n, and an instant "HH:MM" on that day (the rules and the grid use the company time zone)
+const FAC_TZ = "Asia/Qatar";
+const dohaToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: FAC_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+const plusDays = (iso: string, n: number) => {
+    const d = new Date(`${iso}T00:00:00.000Z`);
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+};
+const atDoha = (days: number, hhmm: string) => {
+    const [h, m] = hhmm.split(":").map(Number);
+    return new Date(zonedMidnight(plusDays(dohaToday(), days), FAC_TZ).getTime() + (h * 60 + m) * 60_000);
+};
+
+// 7 weekdays (Sunday first) with the same window; "fri" = another window on Friday
+const week = (open: string, close: string, fri?: { open: string; close: string } | null) =>
+    Array.from({ length: 7 }, (_, i) => (i === 5 && fri !== undefined ? fri : { open, close }));
+
+type FacilityKey = "gym" | "pool" | "bbq" | "hall" | "tennis";
+type BookingSeed = {
+    facility: FacilityKey;
+    who: "me" | "p1" | "p2" | "l1" | "l2"; // me = the resident login; p = Pearl Tower, l = Lusail residents
+    day: number;
+    start: string;
+    end: string;
+    status: "REQUESTED" | "CONFIRMED" | "COMPLETED" | "NO_SHOW" | "CANCELLED" | "REJECTED";
+    guests?: number;
+    office?: boolean; // booked by the office for the resident
+    reason?: string; // reject / cancel reason
+    byResident?: boolean; // cancelled by the resident
+    closure?: boolean; // inside the Pool closure → flagged
+    notes?: string;
+};
+
+const BOOKINGS: BookingSeed[] = [
+    { facility: "gym", who: "me", day: 1, start: "18:00", end: "19:00", status: "CONFIRMED" },
+    { facility: "gym", who: "p1", day: 1, start: "18:00", end: "19:00", status: "CONFIRMED", guests: 1 },
+    { facility: "gym", who: "me", day: -1, start: "07:00", end: "08:00", status: "COMPLETED" },
+    { facility: "gym", who: "p2", day: -3, start: "19:00", end: "20:00", status: "NO_SHOW" },
+    { facility: "gym", who: "p1", day: 0, start: "21:00", end: "22:00", status: "CONFIRMED" },
+    { facility: "pool", who: "p2", day: 2, start: "16:00", end: "17:30", status: "CONFIRMED", guests: 2 },
+    { facility: "pool", who: "me", day: 4, start: "10:00", end: "11:00", status: "CANCELLED", byResident: true, reason: "Cancelled by the resident" },
+    { facility: "pool", who: "p1", day: 5, start: "10:00", end: "11:00", status: "CONFIRMED", closure: true },
+    { facility: "bbq", who: "me", day: 6, start: "18:00", end: "20:00", status: "REQUESTED", guests: 8, notes: "Birthday dinner" },
+    { facility: "bbq", who: "p1", day: 3, start: "20:00", end: "22:00", status: "REQUESTED", guests: 6 },
+    { facility: "bbq", who: "p2", day: 2, start: "16:00", end: "18:00", status: "REJECTED", reason: "The roof terrace is booked for façade cleaning that afternoon" },
+    { facility: "bbq", who: "me", day: -2, start: "18:00", end: "20:00", status: "CONFIRMED", guests: 5 }, // over, outcome not marked
+    { facility: "hall", who: "l1", day: 8, start: "16:00", end: "20:00", status: "CONFIRMED", guests: 40, office: true, notes: "Engagement party" },
+    { facility: "hall", who: "l2", day: 10, start: "12:00", end: "16:00", status: "REQUESTED", guests: 25 },
+    { facility: "hall", who: "l1", day: -1, start: "16:00", end: "20:00", status: "CANCELLED", reason: "Family event postponed (asked by phone)" },
+    { facility: "tennis", who: "l2", day: -2, start: "07:00", end: "08:00", status: "COMPLETED", guests: 1 },
+    { facility: "tennis", who: "l1", day: 1, start: "07:00", end: "08:00", status: "CONFIRMED", guests: 1 },
+];
+
+async function seedFacilities(companyId: string, resident: ResidentLogin) {
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const pearl = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-001" }, select: { id: true } });
+    const lusail = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-003" }, select: { id: true } });
+    const level = async (buildingId: string, code: string) => (await prisma.level.findFirstOrThrow({ where: { buildingId, code }, select: { id: true } })).id;
+    const gymArea = await prisma.unit.findFirstOrThrow({ where: { buildingId: pearl.id, number: "A-G02" }, select: { id: true, levelId: true } });
+    const all = ["owner", "member", "master_tenant", "tenant_member"] as ResidentType[];
+    const householders = ["owner", "master_tenant"] as ResidentType[];
+
+    // ---------- Facilities (codes FAC-0001…) ----------
+    const specs: (Prisma.FacilityUncheckedCreateInput & { key: FacilityKey })[] = [
+        { key: "gym", companyId, code: "FAC-0001", name: "Gym", nameAr: "النادي الرياضي", kind: "GYM", buildingId: pearl.id, levelId: gymArea.levelId, unitId: gymArea.id, capacity: 10, maxGuests: 1, mode: "SLOTS", slotMinutes: 60, minMinutes: 60, maxMinutes: 120, openingHours: week("05:00", "23:00"), minNoticeHours: 0, maxAdvanceDays: 7, cancelCutoffHours: 2, maxPerDay: 1, maxPerWeek: 5, allowedTypes: all, requiresApproval: false, rulesText: "Towel and indoor shoes required. Children under 14 with an adult." },
+        { key: "pool", companyId, code: "FAC-0002", name: "Swimming Pool", nameAr: "المسبح", kind: "POOL", buildingId: pearl.id, levelId: await level(pearl.id, "R"), capacity: 20, maxGuests: 3, mode: "FLEXIBLE", minMinutes: 30, maxMinutes: 180, openingHours: week("06:00", "21:00", { open: "13:00", close: "21:00" }), minNoticeHours: 1, maxAdvanceDays: 14, cancelCutoffHours: 4, maxPerDay: 1, allowedTypes: all, requiresApproval: false, rulesText: "No glass by the pool. Shower before swimming. No lifeguard on duty." },
+        { key: "bbq", companyId, code: "FAC-0003", name: "BBQ Area", nameAr: "منطقة الشواء", kind: "BBQ", buildingId: pearl.id, levelId: await level(pearl.id, "R"), capacity: 1, maxGuests: 15, mode: "SLOTS", slotMinutes: 120, minMinutes: 120, maxMinutes: 240, openingHours: week("16:00", "24:00"), minNoticeHours: 24, maxAdvanceDays: 30, cancelCutoffHours: 48, maxPerWeek: 1, allowedTypes: householders, requiresApproval: true, deposit: 200, rulesText: "Leave the grill clean. Music off by 23:00. The deposit is returned after the inspection." },
+        { key: "hall", companyId, code: "FAC-0004", name: "Function Hall", nameAr: "قاعة المناسبات", kind: "HALL", buildingId: lusail.id, levelId: await level(lusail.id, "G"), capacity: 1, maxGuests: 80, mode: "SLOTS", slotMinutes: 240, minMinutes: 240, maxMinutes: 480, openingHours: week("08:00", "24:00"), minNoticeHours: 72, maxAdvanceDays: 60, cancelCutoffHours: 72, maxPerWeek: 1, allowedTypes: householders, requiresApproval: true, fee: 500, deposit: 1000, rulesText: "Catering through approved vendors only. Decorations without nails or tape on the walls." },
+        { key: "tennis", companyId, code: "FAC-0005", name: "Tennis Court", nameAr: "ملعب التنس", kind: "COURT", buildingId: lusail.id, levelId: await level(lusail.id, "G"), capacity: 1, maxGuests: 3, mode: "SLOTS", slotMinutes: 60, minMinutes: 60, maxMinutes: 120, openingHours: week("06:00", "22:00"), minNoticeHours: 0, maxAdvanceDays: 7, cancelCutoffHours: 6, maxPerDay: 1, allowedTypes: all, requiresApproval: false },
+    ];
+    const facilities = new Map<FacilityKey, { id: string; buildingId: string; fee: number | null; deposit: number | null; approval: boolean; name: string }>();
+    for (const { key, ...data } of specs) {
+        const f = await prisma.facility.create({ data: { ...data, createdById: admin.id }, select: { id: true, buildingId: true, name: true } });
+        facilities.set(key, { ...f, fee: (data.fee as number | undefined) ?? null, deposit: (data.deposit as number | undefined) ?? null, approval: !!data.requiresApproval });
+    }
+
+    // ---------- Who books: the resident login + householders with an open stay in each building ----------
+    const householdersOf = async (buildingId: string, skip: string[], take: number) =>
+        prisma.resident.findMany({
+            where: { companyId, buildingId, status: "ACTIVE", type: { in: householders }, id: { notIn: skip }, stays: { some: { movedOutOn: null } } },
+            orderBy: { name: "asc" },
+            take,
+            select: { id: true, name: true, type: true, stays: { where: { movedOutOn: null }, select: { id: true, unitId: true } } },
+        });
+    const meRow = await prisma.resident.findUniqueOrThrow({ where: { id: resident.id }, select: { id: true, name: true, type: true, stays: { where: { movedOutOn: null }, select: { id: true, unitId: true } } } });
+    const [p1, p2] = await householdersOf(pearl.id, [resident.id], 2);
+    const [l1, l2, l3] = await householdersOf(lusail.id, [], 3);
+    if (!p1 || !p2 || !l1 || !l2) throw new Error("Facility seed: Pearl Tower and Lusail Residence need 2 current owners / master tenants each");
+    const people = { me: meRow, p1, p2, l1, l2 };
+
+    // ---------- Pool closure in 5 days (whole day) ----------
+    const pool = facilities.get("pool")!;
+    await prisma.facilityClosure.create({
+        data: { companyId, facilityId: pool.id, startsAt: atDoha(5, "00:00"), endsAt: atDoha(6, "00:00"), reason: "Pool maintenance — deep cleaning and water treatment", createdById: admin.id, createdByName: admin.name },
+    });
+
+    // ---------- Bookings (BKG-000001…) with their timeline ----------
+    let n = 0;
+    for (const b of BOOKINGS) {
+        const f = facilities.get(b.facility)!;
+        const who = people[b.who];
+        const stay = who.stays[0];
+        const startsAt = atDoha(b.day, b.start);
+        const endsAt = atDoha(b.day, b.end);
+        const createdAt = new Date(Math.min(startsAt.getTime(), Date.now()) - 3 * 86_400_000);
+        const final = !["REQUESTED", "CONFIRMED"].includes(b.status);
+        const decided = b.status !== "REQUESTED" && (f.approval || final) && !b.byResident;
+        const booking = await prisma.facilityBooking.create({
+            data: {
+                companyId,
+                code: `BKG-${String(++n).padStart(6, "0")}`,
+                facilityId: f.id,
+                buildingId: f.buildingId,
+                unitId: stay.unitId,
+                residentId: who.id,
+                residentName: who.name,
+                stayId: stay.id,
+                startsAt,
+                endsAt,
+                day: new Date(`${plusDays(dohaToday(), b.day)}T00:00:00.000Z`),
+                guests: b.guests ?? 0,
+                pax: 1 + (b.guests ?? 0),
+                notes: b.notes ?? null,
+                status: b.status,
+                fee: f.fee,
+                deposit: f.deposit,
+                source: b.office ? "OFFICE" : "RESIDENT",
+                bookedById: b.office ? admin.id : null,
+                bookedByName: b.office ? admin.name : who.name,
+                ...(decided ? { decidedById: admin.id, decidedByName: admin.name, decidedAt: new Date(createdAt.getTime() + 86_400_000) } : {}),
+                ...(b.byResident ? { decidedByName: who.name, decidedAt: new Date(createdAt.getTime() + 86_400_000) } : {}),
+                reason: b.reason ?? null,
+                closureFlag: !!b.closure,
+                closureNote: b.closure ? "Pool maintenance — deep cleaning and water treatment" : null,
+                closedAt: final ? (b.status === "COMPLETED" || b.status === "NO_SHOW" ? endsAt : new Date(createdAt.getTime() + 86_400_000)) : null,
+                createdAt,
+            },
+            select: { id: true },
+        });
+
+        // Timeline: booked, then what happened
+        const office = { actorType: "OFFICE" as const, actorId: admin.id, actorName: admin.name };
+        const res = { actorType: "RESIDENT" as const, actorId: null, actorName: who.name };
+        const events: Prisma.FacilityBookingEventCreateManyInput[] = [
+            { companyId, bookingId: booking.id, type: "CREATED", note: f.approval && !b.office ? "Waiting for approval" : null, at: createdAt, ...(b.office ? office : res) },
+        ];
+        const later = (h: number) => new Date(createdAt.getTime() + h * 3_600_000);
+        if (f.approval && !b.office && ["CONFIRMED", "COMPLETED", "NO_SHOW"].includes(b.status)) events.push({ companyId, bookingId: booking.id, type: "APPROVED", at: later(20), ...office });
+        if (b.status === "REJECTED") events.push({ companyId, bookingId: booking.id, type: "REJECTED", note: b.reason, at: later(20), ...office });
+        if (b.status === "CANCELLED") events.push({ companyId, bookingId: booking.id, type: "CANCELLED", note: b.reason, at: later(24), ...(b.byResident ? res : office) });
+        if (b.status === "COMPLETED") events.push({ companyId, bookingId: booking.id, type: "COMPLETED", at: endsAt, ...office });
+        if (b.status === "NO_SHOW") events.push({ companyId, bookingId: booking.id, type: "NO_SHOW", note: "Nobody came", at: endsAt, ...office });
+        if (b.closure) events.push({ companyId, bookingId: booking.id, type: "CLOSURE_FLAGGED", note: "Closure: Pool maintenance — deep cleaning and water treatment", at: later(30), ...office });
+        await prisma.facilityBookingEvent.createMany({ data: events });
+    }
+
+    // ---------- Blocked unit (defaulters hook): a third Lusail householder ----------
+    if (l3) {
+        await prisma.facilityUnitBlock.create({ data: { companyId, unitId: l3.stays[0].unitId, reason: "Service charges unpaid (Q3) — please contact the management office", blockedById: admin.id, blockedByName: admin.name } });
+    }
+
+    return { facilities: specs.length, bookings: BOOKINGS.length, mine: BOOKINGS.filter((b) => b.who === "me").length };
 }
