@@ -1,0 +1,278 @@
+/**
+ * File: src/leasing/contracts/contracts.service.spec.ts
+ * Purpose: Unit tests of the lease → resident / stay hand-off in ContractsService (Step 38), with a fake Prisma:
+ *          - activating a signed lease creates the Master Tenant through the CORE ResidentsService.create, in the SAME
+ *            transaction, AFTER the overlap check (unit locked); a COMPANY tenant → its contact person
+ *          - an existing Master Tenant / a renewal → only the lease dates (setLeaseDates); the renewed lease → RENEWED
+ *          - before the start date → 400 and nothing changes; a draft → 409; registration required by the setting → 400
+ *          - bad tenant details (core resident schema) → 400 naming the party
+ *          - renewal: the resident must still be the unit's current Master Tenant (a new one moved in → 400, no resident → 400)
+ *          - terminate → the core setStatus(INACTIVE, the end day, tx) ONLY for a current resident living in the contract's
+ *            unit; moved out / moved to another unit / no resident → only the contract closes ("no longer lives in this unit")
+ *          Run: npm test
+ */
+import { BadRequestException, ConflictException } from "@nestjs/common";
+import type { AuditService } from "../../audit/audit.service.js";
+import type { DataScopeService } from "../../auth/data-scope.js";
+import type { StorageService } from "../../common/storage/storage.service.js";
+import type { PrismaService } from "../../prisma/prisma.service.js";
+import type { ResidentsService } from "../../residents/residents.service.js";
+import type { SettingsService } from "../../settings/settings.service.js";
+import type { OffersService } from "../offers/offers.service.js";
+import type { PartiesService } from "../parties/parties.service.js";
+import { ContractsService } from "./contracts.service.js";
+import type { HoldingsService } from "./holdings.service.js";
+
+const TODAY = "2026-12-13";
+const d = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
+const UNIT = "11111111-1111-4111-8111-111111111111"; // the core resident schema wants a real uuid
+
+const LEASING_DEFAULTS = {
+    offerApproval: "ALWAYS",
+    fourEyes: true,
+    defaultTermMonths: 12,
+    defaultNoticeMonths: 2,
+    defaultDepositMonths: 1,
+    defaultChequeCount: 12,
+    requireRegistrationToActivate: false,
+    offerValidDays: 7,
+};
+
+// A signed lease of U-0301 from 1 Dec 2026 (the row as findVisible reads it)
+const lease = (over: Record<string, unknown> = {}) => ({
+    id: "k1",
+    companyId: "c1",
+    code: "LSE-000007",
+    kind: "TENANT_LEASE",
+    status: "SIGNED",
+    offerId: null,
+    buildingId: "b1",
+    ownerPartyId: "p-owner",
+    tenantPartyId: "p-tenant",
+    residentId: null,
+    renewalOfId: null,
+    startDate: d("2026-12-01"),
+    endDate: d("2027-11-30"),
+    plannedEndDate: null,
+    noticeGivenOn: null,
+    activatedOn: null,
+    endedOn: null,
+    endReason: null,
+    registrationNumber: "REG-123",
+    registrationDate: d("2026-11-28"),
+    updatedAt: new Date("2026-11-30T10:00:00Z"),
+    units: [{ unit: { id: UNIT, number: "U-0301" } }],
+    renewal: null,
+    renewalOf: null,
+    offer: null,
+    resident: null,
+    ...over,
+});
+
+const person = {
+    id: "p-tenant",
+    code: "PTY-0002",
+    type: "INDIVIDUAL",
+    name: "Ahmed Al-Kuwari",
+    phone: "+974 55123456",
+    email: "ahmed@example.qa",
+    idType: "QID",
+    idNumber: "28763412345",
+    contactName: null,
+    contactPhone: null,
+    contactEmail: null,
+    contactIdType: null,
+    contactIdNumber: null,
+};
+
+// Fake Prisma + services; every call is written in `calls` (order checks); $transaction runs on the same fake
+function setup(row = lease(), opts: { party?: Record<string, unknown>; resident?: Record<string, unknown> | null; renewed?: Record<string, unknown> | null; setting?: Record<string, unknown> } = {}) {
+    const calls: string[] = [];
+    const track = <T>(name: string, value: T) => vi.fn(async (..._args: unknown[]): Promise<unknown> => (calls.push(name), value));
+    const prisma = {
+        contract: {
+            findFirst: track("contract.findFirst", row),
+            findUnique: track("contract.findUnique", opts.renewed ?? null),
+            updateMany: track("contract.updateMany", { count: 1 }),
+        },
+        leaseParty: { findUniqueOrThrow: track("party", opts.party ?? person) },
+        resident: {
+            findFirst: track("resident.findFirst", opts.resident ?? null),
+            findUnique: track("resident.findUnique", opts.resident ?? null),
+        },
+        leasingEvent: { create: track("event", null) },
+        $transaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) => work(prisma)),
+    };
+    const residents = {
+        create: vi.fn(async () => (calls.push("residents.create"), { id: "r-new", name: "Ahmed Al-Kuwari" })),
+        setLeaseDates: vi.fn(async () => (calls.push("residents.setLeaseDates"), { ok: true })),
+        setStatus: vi.fn(async () => (calls.push("residents.setStatus"), {})),
+    };
+    const holdings = {
+        assertUnitFree: vi.fn(async () => void calls.push("holdings.unit")),
+        assertManagementFree: vi.fn(async () => void calls.push("holdings.building")),
+    };
+    const audit = { log: vi.fn(async () => undefined) };
+    const scopes = { actor: vi.fn(async () => ({ userId: "u-admin", name: "Admin", staffId: null, permissions: ["*"], scope: { kind: "all" } })) };
+    const settings = {
+        companyToday: vi.fn(async () => d(TODAY)),
+        getSetting: vi.fn(async () => ({ ...LEASING_DEFAULTS, ...opts.setting })),
+    };
+    const service = new ContractsService(
+        prisma as unknown as PrismaService,
+        audit as unknown as AuditService,
+        scopes as unknown as DataScopeService,
+        settings as unknown as SettingsService,
+        residents as unknown as ResidentsService,
+        { removeQuietly: vi.fn() } as unknown as StorageService,
+        {} as PartiesService,
+        {} as OffersService,
+        holdings as unknown as HoldingsService,
+    );
+    return { service, prisma, residents, holdings, audit, calls };
+}
+
+describe("activate a lease (hand-off to the core residents)", () => {
+    it("creates the Master Tenant in the same transaction, after the overlap check", async () => {
+        const { service, prisma, residents, calls } = setup();
+        const result = await service.activate("TNT-0001", "u-admin", "k1", { moveInDate: "2026-12-05" });
+
+        expect(result).toEqual({ ok: true, residentId: "r-new", warnings: [] });
+        expect(residents.create).toHaveBeenCalledWith(
+            "TNT-0001",
+            expect.objectContaining({ unitId: UNIT, type: "master_tenant", name: "Ahmed Al-Kuwari", idType: "QID", idNumber: "28763412345", moveInDate: "2026-12-05", leaseStart: "2026-12-01", leaseEnd: "2027-11-30" }),
+            prisma, // the caller's transaction
+        );
+        expect(calls.indexOf("holdings.unit")).toBeLessThan(calls.indexOf("residents.create"));
+        expect(prisma.contract.updateMany).toHaveBeenCalledWith({
+            where: { id: "k1", status: "SIGNED", updatedAt: lease().updatedAt },
+            data: expect.objectContaining({ status: "ACTIVE", residentId: "r-new", activatedOn: d("2026-12-05") }),
+        });
+        expect(residents.setLeaseDates).not.toHaveBeenCalled();
+    });
+
+    it("makes a COMPANY tenant's contact person the Master Tenant (the contract keeps the company)", async () => {
+        const company = { ...person, type: "COMPANY", name: "Gulf Trading WLL", idType: null, idNumber: null, contactName: "Sara Haddad", contactPhone: "+974 66123456", contactEmail: null, contactIdType: "Passport", contactIdNumber: "N1234567" };
+        const { service, residents } = setup(lease(), { party: company });
+        await service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(residents.create).toHaveBeenCalledWith(
+            "TNT-0001",
+            expect.objectContaining({ name: "Sara Haddad", phone: "+974 66123456", idType: "Passport", idNumber: "N1234567", tags: ["Gulf Trading WLL"], moveInDate: TODAY }),
+            expect.anything(),
+        );
+    });
+
+    it("refuses bad tenant details with the core resident rules (400), nothing written", async () => {
+        const { service, prisma, residents } = setup(lease(), { party: { ...person, idNumber: "123" } }); // QID must be 11 digits
+        await expect(service.activate("TNT-0001", "u-admin", "k1", {})).rejects.toThrow("Tenant details (PTY-0002): QID must be 11 digits");
+        expect(residents.create).not.toHaveBeenCalled();
+        expect(prisma.contract.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("only sets the lease dates of an existing current Master Tenant", async () => {
+        const { service, residents } = setup(lease({ residentId: "r-old" }), { resident: { type: "master_tenant", status: "ACTIVE", unitId: UNIT, name: "Old Tenant" } });
+        await service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(residents.create).not.toHaveBeenCalled();
+        expect(residents.setLeaseDates).toHaveBeenCalledWith("TNT-0001", "r-old", { leaseStart: "2026-12-01", leaseEnd: "2027-11-30" }, "LSE-000007", expect.anything());
+    });
+
+    it("renews: the same resident's lease dates, and the old lease → RENEWED", async () => {
+        const renewed = { id: "k0", code: "LSE-000001", status: "ACTIVE", residentId: "r-1", updatedAt: new Date("2026-10-01T00:00:00Z") };
+        const { service, prisma, residents } = setup(lease({ renewalOfId: "k0" }), { renewed, resident: { type: "master_tenant", status: "ACTIVE", unitId: UNIT, name: "Ahmed" } });
+        await service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(residents.create).not.toHaveBeenCalled();
+        expect(residents.setLeaseDates).toHaveBeenCalledWith("TNT-0001", "r-1", { leaseStart: "2026-12-01", leaseEnd: "2027-11-30" }, "LSE-000007", prisma);
+        expect(prisma.contract.updateMany).toHaveBeenCalledWith({
+            where: { id: "k0", status: "ACTIVE", updatedAt: renewed.updatedAt },
+            data: { status: "RENEWED", endedOn: d("2026-11-30") },
+        });
+    });
+
+    it("refuses a renewal whose resident is gone (400 \"Choose the tenant again\"), nothing written", async () => {
+        const renewed = { id: "k0", code: "LSE-000001", status: "ACTIVE", residentId: null, updatedAt: new Date("2026-10-01T00:00:00Z") };
+        const { service, prisma, residents } = setup(lease({ renewalOfId: "k0" }), { renewed });
+        await expect(service.activate("TNT-0001", "u-admin", "k1", {})).rejects.toThrow("Choose the tenant again");
+        expect(residents.setLeaseDates).not.toHaveBeenCalled();
+        expect(prisma.contract.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("refuses a renewal when the unit has a new Master Tenant (the old one moved out) — 400, nothing written", async () => {
+        const renewed = { id: "k0", code: "LSE-000001", status: "ACTIVE", residentId: "r-1", updatedAt: new Date("2026-10-01T00:00:00Z") };
+        const { service, prisma, residents } = setup(lease({ renewalOfId: "k0" }), { renewed, resident: { type: "master_tenant", status: "INACTIVE", unitId: UNIT, name: "Ahmed" } });
+        await expect(service.activate("TNT-0001", "u-admin", "k1", {})).rejects.toThrow("Choose a current Master Tenant of this unit");
+        expect(residents.setLeaseDates).not.toHaveBeenCalled();
+        expect(prisma.contract.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("refuses activation before the start date (400) — the lease stays SIGNED", async () => {
+        const { service, prisma, residents } = setup(lease({ startDate: d("2026-12-20"), endDate: d("2027-12-19") }));
+        await expect(service.activate("TNT-0001", "u-admin", "k1", {})).rejects.toThrow("This contract starts on 2026-12-20 (in 7 days) — activate it on or after that day");
+        expect(residents.create).not.toHaveBeenCalled();
+        expect(prisma.contract.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("refuses a draft (409) and, with the setting, a lease without registration (400)", async () => {
+        await expect(setup(lease({ status: "DRAFT" })).service.activate("TNT-0001", "u-admin", "k1", {})).rejects.toBeInstanceOf(ConflictException);
+
+        const unregistered = setup(lease({ registrationNumber: null, registrationDate: null }), { setting: { requireRegistrationToActivate: true } });
+        await expect(unregistered.service.activate("TNT-0001", "u-admin", "k1", {})).rejects.toBeInstanceOf(BadRequestException);
+
+        const warned = setup(lease({ registrationNumber: null, registrationDate: null }));
+        expect((await warned.service.activate("TNT-0001", "u-admin", "k1", {})).warnings).toHaveLength(1);
+    });
+});
+
+describe("terminate a lease (move-out through the core residents)", () => {
+    const active = () => lease({ status: "ACTIVE", residentId: "r-1", activatedOn: d("2026-12-01") });
+
+    it("moves the Master Tenant out on the end day, in the same transaction", async () => {
+        const { service, prisma, residents } = setup(active(), { resident: { status: "ACTIVE", name: "Ahmed Al-Kuwari", unitId: UNIT } });
+        await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(residents.setStatus).toHaveBeenCalledWith("TNT-0001", "r-1", "INACTIVE", "2026-12-12", prisma);
+        expect(prisma.contract.updateMany).toHaveBeenCalledWith({
+            where: { id: "k1", status: "ACTIVE", updatedAt: active().updatedAt },
+            data: expect.objectContaining({ status: "TERMINATED", endedOn: d("2026-12-12"), endReason: "Tenant left Qatar early" }),
+        });
+    });
+
+    // The timeline line of the closing contract
+    const closingMessage = (prisma: ReturnType<typeof setup>["prisma"]) =>
+        (prisma.leasingEvent.create.mock.calls.at(-1)![0] as { data: { message: string } }).data.message;
+
+    it("moves out a PENDING resident too (current = ACTIVE or PENDING)", async () => {
+        const { service, residents } = setup(active(), { resident: { status: "PENDING", name: "Ahmed", unitId: UNIT } });
+        await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(residents.setStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it("only closes the contract when the tenant already moved out in Users", async () => {
+        const { service, prisma, residents } = setup(active(), { resident: { status: "INACTIVE", name: "Ahmed Al-Kuwari", unitId: UNIT } });
+        await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(residents.setStatus).not.toHaveBeenCalled();
+        expect(prisma.contract.updateMany).toHaveBeenCalled();
+        expect(closingMessage(prisma)).toContain("the tenant no longer lives in this unit");
+    });
+
+    it("only closes the contract when the tenant moved to ANOTHER unit (never moves them out of it)", async () => {
+        const { service, prisma, residents } = setup(active(), { resident: { status: "ACTIVE", name: "Ahmed", unitId: "22222222-2222-4222-8222-222222222222" } });
+        await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(residents.setStatus).not.toHaveBeenCalled();
+        expect(prisma.contract.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "TERMINATED" }) }));
+        expect(closingMessage(prisma)).toContain("the tenant no longer lives in this unit");
+    });
+
+    it("never reads a resident when the lease has none (null residentId)", async () => {
+        const { service, prisma, residents } = setup(lease({ status: "ACTIVE", residentId: null, activatedOn: d("2026-12-01") }));
+        await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(prisma.resident.findUnique).not.toHaveBeenCalled();
+        expect(residents.setStatus).not.toHaveBeenCalled();
+        expect(closingMessage(prisma)).toContain("the tenant no longer lives in this unit");
+    });
+
+    it("refuses a future end day (400) and closing as expired before the end (400)", async () => {
+        const { service, residents } = setup(active(), { resident: { status: "ACTIVE", name: "A", unitId: UNIT } });
+        await expect(service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-20", reason: "Tenant left Qatar early" })).rejects.toBeInstanceOf(BadRequestException);
+        await expect(service.closeExpired("TNT-0001", "u-admin", "k1", {})).rejects.toThrow("This contract runs until 2027-11-30 — terminate it instead");
+        expect(residents.setStatus).not.toHaveBeenCalled();
+    });
+});

@@ -60,6 +60,11 @@ export const AUDIT_ENTITY = {
     facilityBooking: "facility-booking",
     facilityClosure: "facility-closure",
     facilityUnitBlock: "facility-unit-block",
+    leasableUnit: "leasable-unit", // Step 38 (leasing data of a unit)
+    leaseParty: "lease-party",
+    leaseEnquiry: "lease-enquiry",
+    leaseOffer: "lease-offer",
+    contract: "contract", // tenant leases + owner management agreements
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)

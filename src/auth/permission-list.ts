@@ -49,7 +49,13 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
     },
     visitors: { visitors: ALL, vehicles: CRUD },
     patrolling: { patrols: ALL },
-    tenants: { leases: ALL, "tenant-requests": ALL },
+    // Leasing & Contracts (Step 38): enquiries, viewings, offers, tenant leases, owner management agreements, parties,
+    // leasable unit data. approve = offer approval, contract activation, notice, termination / close as expired.
+    // contract-documents = signed contracts, ID copies… (personal data: every open writes a DOWNLOAD audit row).
+    leasing: {
+        leasing: ALL,
+        "contract-documents": ["view", "edit"],
+    },
     reports: { reports: ["view", "export"] },
     audit: { "audit-log": ["view", "export"] },
     settings: { settings: ["view", "edit"] },
@@ -62,7 +68,12 @@ export const ALL_PERMISSIONS: string[] = Object.values(PERMISSION_FEATURES).flat
 
 // Permissions to personal documents (ID copies, contracts): never given by an "every *.view" rule of a
 // default role (the Auditor) — only on purpose. Support visits still get them (supportPermissions).
-export const PERSONAL_DATA_PERMISSIONS: readonly string[] = ["resident-documents.view", "resident-documents.edit"];
+export const PERSONAL_DATA_PERMISSIONS: readonly string[] = [
+    "resident-documents.view",
+    "resident-documents.edit",
+    "contract-documents.view", // Step 38: signed contracts, ID copies of contract parties
+    "contract-documents.edit",
+];
 
 // "*" (everything) or a name from the list
 export const isKnownPermission = (p: string) => p === "*" || ALL_PERMISSIONS.includes(p);

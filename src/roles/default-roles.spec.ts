@@ -77,4 +77,18 @@ describe("default roles", () => {
         expect(role("Auditor")).not.toContain("defects.approve");
         expect(role("Requester").some((p) => p.startsWith("defects."))).toBe(false);
     });
+
+    // Step 38 (Leasing & Contracts): the office (Partial Access) runs it; the Auditor looks but never opens contract documents
+    // (personal data); technicians and residents get nothing. The "tenants" placeholder permissions are gone.
+    it("give Leasing: Partial Access everything, Auditor view / export without documents, Technician / Requester nothing", () => {
+        const role = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions;
+        for (const p of ["leasing.view", "leasing.create", "leasing.edit", "leasing.delete", "leasing.approve", "leasing.export", "contract-documents.view", "contract-documents.edit"]) {
+            expect(role("Partial Access Admin")).toContain(p);
+        }
+        expect(role("Auditor")).toEqual(expect.arrayContaining(["leasing.view", "leasing.export"]));
+        expect(role("Auditor")).not.toContain("leasing.approve");
+        expect(role("Auditor").some((p) => p.startsWith("contract-documents."))).toBe(false);
+        for (const name of ["Technician", "Requester"]) expect(role(name).some((p) => p.startsWith("leasing.") || p.startsWith("contract-documents."))).toBe(false);
+        expect(DEFAULT_ROLES.flatMap((r) => r.permissions).some((p) => p.startsWith("leases.") || p.startsWith("tenant-requests."))).toBe(false);
+    });
 });

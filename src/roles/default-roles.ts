@@ -11,7 +11,8 @@
  *          - Requester (scope own): send work requests and see only their own (residents' logins), and
  *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35), and
  *            "My Bookings" (bookings.view / .create: facility bookings of their own unit, Step 37)
- *          - Partial Access Admin also runs Facility Booking (every facilities.* permission, Step 37)
+ *          - Partial Access Admin also runs Facility Booking (every facilities.* permission, Step 37) and
+ *            Leasing & Contracts (every leasing.* + contract-documents.*, Step 38); Requester / Technician get no leasing
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
@@ -49,6 +50,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             "settings.view",
             ...modulePermissions("maintenance"), // includes categories.*
             ...modulePermissions("facilities"), // Facility Booking (Step 37): facilities.* (+ bookings.*, harmless: not a resident → empty)
+            ...modulePermissions("leasing"), // Leasing & Contracts (Step 38): leasing.* + contract-documents.*
             "reports.view",
             "reports.export",
         ],

@@ -18,6 +18,9 @@
  *          the name). Open stay = "current" resident (ACTIVE or PENDING). Date rules: stay-rules.ts.
  *          Documents (Step 34): list rows carry { total, expiring, expired } only for users with resident-documents.view
  *          (the ?documents= filter needs it too → 403); deleting a resident removes their stored files AFTER the commit.
+ *          Leasing hand-off (Step 38): create, setStatus and setLeaseDates take an optional `db` (the caller's
+ *          transaction) — a module's lease activation / termination runs THESE rules, never a copy of them. They have no
+ *          side effects outside the database.
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Prisma, RecordStatus, ResidentType } from "../generated/prisma/client.js";
@@ -238,22 +241,23 @@ export class ResidentsService {
     // Activate / deactivate (moved out). The unit's occupancy follows.
     // Deactivating closes the open stay on moveOutDate (default today); activating a moved-out resident opens a new
     // stay today. PENDING → ACTIVE changes no stay (PENDING already counts as current).
-    async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE", moveOutDate?: string) {
-        const current = await this.findInCompany(companyCode, id);
+    // db = a caller's transaction (Step 38: a lease termination moves the Master Tenant out in the same transaction)
+    async setStatus(companyCode: string, id: string, status: "ACTIVE" | "INACTIVE", moveOutDate?: string, db: Db = this.prisma) {
+        const current = await this.findInCompany(companyCode, id, db);
         const today = await this.today(companyCode);
-        const openStay = await this.openStay(id);
+        const openStay = await this.openStay(id, db);
         const closing = status === "INACTIVE" && openStay ? (moveOutDate || today) : null;
         if (closing) this.assertStayDate(closing, "move-out", today, openStay);
         const reopening = status === "ACTIVE" && current.status === "INACTIVE" && !openStay;
 
-        if (status === "INACTIVE") await this.assertNoMembersLeft(current);
+        if (status === "INACTIVE") await this.assertNoMembersLeft(current, db);
         if (status === "ACTIVE" && current.status === "INACTIVE") {
             // Coming back: the same rules as adding (e.g. the unit may have a new owner now)
-            const unit = await this.findUnit(companyCode, current.unitId);
-            await this.assertRules(unit, current.type, id);
+            const unit = await this.findUnit(companyCode, current.unitId, db);
+            await this.assertRules(unit, current.type, id, db);
         }
 
-        return this.prisma.$transaction(async (tx) => {
+        return inTransaction(db, async (tx) => {
             const resident = await tx.resident.update({ where: { id }, data: { status } });
             if (closing) await tx.residentStay.update({ where: { id: openStay!.id }, data: { movedOutOn: toPlainDate(closing) } });
             if (reopening) {
@@ -273,6 +277,37 @@ export class ResidentsService {
                 places: [current],
             });
             return resident;
+        });
+    }
+
+    // Sets a tenant's lease start / end (Step 38: a lease activated or renewed in the Leasing module). Same lease rules
+    // as the resident form (tenant types only, end after start → 400); ONE audit UPDATE row on the resident with the
+    // changed dates; nothing is written when both dates are already the same. `source` names the contract in the
+    // summary ("from LSE-000004"). db = the caller's transaction.
+    async setLeaseDates(companyCode: string, id: string, dates: { leaseStart: string; leaseEnd: string }, source?: string, db: Db = this.prisma) {
+        const current = await this.findInCompany(companyCode, id, db);
+        if (!TENANT_TYPES.includes(current.type)) throw new BadRequestException("Lease dates are only for tenants");
+        if (dates.leaseEnd <= dates.leaseStart) throw new BadRequestException("Lease end must be after lease start");
+
+        const before = await db.resident.findUnique({ where: { id }, select: { leaseStart: true, leaseEnd: true } });
+        const changes = diffChanges(
+            { leaseStart: before?.leaseStart ? fromPlainDate(before.leaseStart) : null, leaseEnd: before?.leaseEnd ? fromPlainDate(before.leaseEnd) : null },
+            dates,
+        );
+        if (!Object.keys(changes).length) return { ok: true };
+
+        return inTransaction(db, async (tx) => {
+            await tx.resident.update({ where: { id }, data: { leaseStart: toPlainDate(dates.leaseStart), leaseEnd: toPlainDate(dates.leaseEnd) } });
+            await this.audit.log(tx, {
+                action: "UPDATE",
+                entityType: AUDIT_ENTITY.resident,
+                entityId: id,
+                entityCode: current.name,
+                summary: `Lease dates of ${current.name} set to ${dates.leaseStart} → ${dates.leaseEnd}${source ? ` (from ${source})` : ""}`,
+                changes,
+                places: [current],
+            });
+            return { ok: true };
         });
     }
 
@@ -353,8 +388,8 @@ export class ResidentsService {
     }
 
     // Resident of this company by id (from the URL) → 404 if missing
-    private async findInCompany(companyCode: string, id: string): Promise<CurrentResident> {
-        const r = await this.prisma.resident.findFirst({
+    private async findInCompany(companyCode: string, id: string, db: Db = this.prisma): Promise<CurrentResident> {
+        const r = await db.resident.findFirst({
             where: { id, company: { code: companyCode } },
             select: { id: true, name: true, type: true, status: true, buildingId: true, unitId: true, unit: { select: { number: true } } },
         });
@@ -397,11 +432,11 @@ export class ResidentsService {
     }
 
     // An Owner / Master Tenant can't leave while their members are still current on the unit
-    private async assertNoMembersLeft(resident: CurrentResident) {
+    private async assertNoMembersLeft(resident: CurrentResident, db: Db = this.prisma) {
         const memberType = MEMBERS_OF[resident.type];
         if (!memberType || !CURRENT.includes(resident.status)) return;
 
-        const members = await this.prisma.resident.count({
+        const members = await db.resident.count({
             where: { unitId: resident.unitId, type: memberType, status: { in: CURRENT } },
         });
         if (members > 0) {
@@ -419,8 +454,8 @@ export class ResidentsService {
     }
 
     // The resident's open stay (at most one — database rule), or null
-    private openStay(residentId: string) {
-        return this.prisma.residentStay.findFirst({ where: { residentId, movedOutOn: null } });
+    private openStay(residentId: string, db: Db = this.prisma) {
+        return db.residentStay.findFirst({ where: { residentId, movedOutOn: null } });
     }
 
     // A move / move-out date: not in the future, not before the stay's move-in → 400

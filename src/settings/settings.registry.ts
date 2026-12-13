@@ -8,6 +8,8 @@
  *                            (read by the Maintenance module's work orders in Step 21).
  *          - "defects"     → DLP tracking (Step 36): target fix days per severity, default DLP length,
  *                            joint inspection required before "rectified".
+ *          - "leasing"     → Leasing & Contracts (Step 38): offer approval mode, four-eyes, default term / notice /
+ *                            deposit / cheques, registration required to activate, offer validity.
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -119,6 +121,36 @@ const DEFECT_DEFAULTS: z.infer<typeof defectsSchema> = {
     requireInspectionBeforeRectified: false,
 };
 
+// ---------- "leasing" (Step 38, Leasing & Contracts) ----------
+
+// Which offers need an approver (leasing.approve): every offer, only those below the unit's asking rent (or with free
+// months), or none (the offer goes straight to APPROVED when submitted)
+export const OFFER_APPROVAL_MODES = ["ALWAYS", "BELOW_ASKING", "NEVER"] as const;
+
+const leasingSchema = z.object({
+    offerApproval: z.enum(OFFER_APPROVAL_MODES),
+    fourEyes: z.boolean(), // the person who submitted an offer can't approve it
+    defaultTermMonths: z.int("Whole months").min(1, "At least 1 month").max(120, "At most 120 months"),
+    defaultNoticeMonths: z.int("Whole months").min(0, "0 or more").max(12, "At most 12 months"),
+    defaultDepositMonths: z.number().min(0, "0 or more").max(12, "At most 12 months"), // deposit = N × monthly rent (recorded only)
+    defaultChequeCount: z.int("Whole number").min(1, "At least 1").max(60, "At most 60"),
+    requireRegistrationToActivate: z.boolean(), // activation needs the lease registration number + date
+    offerValidDays: z.int("Whole days").min(1, "At least 1 day").max(90, "At most 90 days"), // default "valid until" = today + N
+});
+
+// Qatar practice (to confirm with the customer): 1-year leases, 12 post-dated cheques, 1 month deposit, 2 months notice;
+// registration usually happens after signing → a warning, not a block
+const LEASING_DEFAULTS: z.infer<typeof leasingSchema> = {
+    offerApproval: "ALWAYS",
+    fourEyes: true,
+    defaultTermMonths: 12,
+    defaultNoticeMonths: 2,
+    defaultDepositMonths: 1,
+    defaultChequeCount: 12,
+    requireRegistrationToActivate: false,
+    offerValidDays: 7,
+};
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
@@ -126,6 +158,7 @@ export const SETTINGS = {
     general: { schema: generalSchema, defaults: GENERAL_DEFAULTS, module: undefined },
     "work-orders": { schema: workOrdersSchema, defaults: WORK_ORDER_DEFAULTS, module: "maintenance" },
     defects: { schema: defectsSchema, defaults: DEFECT_DEFAULTS, module: "maintenance" },
+    leasing: { schema: leasingSchema, defaults: LEASING_DEFAULTS, module: "leasing" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

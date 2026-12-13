@@ -5,7 +5,8 @@
  *          (LevelsService, BuildingsService, ResidentsService):
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
  *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans, assertNoStores and assertNoDlp
- *          (Maintenance module tables, read only), assertNoFacilities (Facility Booking tables, read only — Step 37).
+ *          (Maintenance module tables, read only), assertNoFacilities (Facility Booking tables, read only — Step 37),
+ *          assertNoLeasing (Leasing tables, read only — Step 38; no module code is imported, CLAUDE.md §3.1-3).
  *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
  *          used by bulk import — src/common/db.ts).
  *          Create (one audit row per unit) / edit / delete write audit rows with the same transaction (AuditService).
@@ -94,6 +95,8 @@ export class UnitsService {
         if (dto.category === "AREA") await this.assertNoResidents({ id: unit.id });
         // A facility lives in a common area → it can't become a normal unit while one is there
         if (dto.category === "UNIT") await this.assertNoFacilities({ unitId: unit.id }, { id: { in: [] } });
+        // A leasable or leased unit stays a unit (Step 38)
+        if (dto.category === "AREA") await this.assertNoLeasing({ unitId: unit.id }, { asArea: true });
 
         // Number must stay unique in the building (except this unit itself)
         await this.assertNumbersFree(unit.buildingId, [dto.number], id);
@@ -122,6 +125,7 @@ export class UnitsService {
         await this.assertNoStores({ unitId: unit.id });
         await this.assertNoDlp({ unitId: unit.id }, { units: { some: { id: unit.id } } });
         await this.assertNoFacilities({ unitId: unit.id }, { unitId: unit.id });
+        await this.assertNoLeasing({ unitId: unit.id });
         await this.prisma.$transaction(async (tx) => {
             await tx.unit.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}`, places: [{ buildingId: unit.buildingId, unitId: id }] });
@@ -268,6 +272,36 @@ export class UnitsService {
         }
         const booked = await this.prisma.facilityBooking.count({ where: bookings });
         if (booked > 0) throw new ConflictException(`${booked} facility booking(s) were made from here — they are kept as history, so this place can't be deleted`);
+    }
+
+    // Leasing (Step 38, read only): places with enquiries, viewings, offers or contracts can't be deleted — they are kept as
+    // history (the leasing data of a unit itself, LeasableUnit, goes with it). asArea: a unit becoming a common area must
+    // not be leasable or under a contract / open offer either.
+    // A building is checked by its own id (whole-building management agreements, enquiries); a level / unit through its units.
+    async assertNoLeasing(place: { buildingId?: string; levelId?: string; unitId?: string }, opts: { asArea?: boolean } = {}) {
+        const units: Prisma.UnitWhereInput = place.unitId ? { id: place.unitId } : place.levelId ? { levelId: place.levelId } : { buildingId: place.buildingId };
+        const byBuilding = place.buildingId && !place.levelId && !place.unitId ? place.buildingId : null;
+
+        const contracts = await this.prisma.contract.findMany({
+            where: byBuilding ? { buildingId: byBuilding } : { units: { some: { unit: { is: units } } } },
+            select: { code: true },
+            orderBy: { code: "asc" },
+        });
+        const offers = await this.prisma.leaseOffer.findMany({ where: { unit: { is: units } }, select: { code: true }, orderBy: { code: "asc" } });
+        const enquiries = await this.prisma.leaseEnquiry.findMany({
+            where: byBuilding ? { buildingId: byBuilding } : { OR: [{ units: { some: units } }, { viewings: { some: { unit: { is: units } } } }] },
+            select: { code: true },
+            orderBy: { code: "asc" },
+        });
+        const codes = [...contracts, ...offers, ...enquiries].map((r) => r.code);
+        if (codes.length > 0) {
+            const what = opts.asArea ? "this unit can't become a common area" : "this place can't be deleted";
+            throw new ConflictException(`${codes.length} leasing record(s) are linked here (${listNumbers(codes, 3)}) — they are kept as history, so ${what}`);
+        }
+        if (opts.asArea) {
+            const leasable = await this.prisma.leasableUnit.count({ where: { unit: { is: units }, leasable: true } });
+            if (leasable > 0) throw new ConflictException("This unit is marked as leasable — turn that off in Leasing first");
+        }
     }
 
     async assertNoDlp(defects: Prisma.DefectWhereInput, periods: Prisma.DlpPeriodWhereInput) {

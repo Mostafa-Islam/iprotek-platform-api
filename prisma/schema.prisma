@@ -143,6 +143,17 @@ model Company {
   facilityBookings   FacilityBooking[]
   facilityBookingLog FacilityBookingEvent[]
   facilityUnitBlocks FacilityUnitBlock[]
+
+  // Leasing & Contracts module (Step 38)
+  leasableUnits     LeasableUnit[]
+  leaseParties      LeaseParty[]
+  leaseEnquiries    LeaseEnquiry[]
+  leaseViewings     LeaseViewing[]
+  leaseOffers       LeaseOffer[]
+  contracts         Contract[]
+  contractUnits     ContractUnit[]
+  contractDocuments ContractDocument[]
+  leasingEvents     LeasingEvent[]
 }
 
 // Building owned by one company
@@ -184,6 +195,9 @@ model Building {
   facilities       Facility[]        @relation("FacilityBuilding") // shared facilities (Step 37)
   facilityBookings FacilityBooking[] @relation("FacilityBookingBuilding")
   facilityClosures FacilityClosure[] @relation("FacilityClosureBuilding") // building-wide closures
+  leaseEnquiries   LeaseEnquiry[] // leasing enquiries for this building (Step 38)
+  leaseOffers      LeaseOffer[]
+  contracts        Contract[] // tenant leases and owner management agreements
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -247,6 +261,11 @@ model Unit {
   facility         Facility?          @relation("FacilityPlace") // the facility in this common area (Step 37)
   facilityBookings FacilityBooking[]  @relation("FacilityBookingUnit") // bookings made by this unit's residents
   facilityBlock    FacilityUnitBlock? // "bookings blocked" (defaulters hook)
+  leasable         LeasableUnit? // leasing data: asking rent, furnishing, parking (Step 38, module table)
+  leaseEnquiries   LeaseEnquiry[]     @relation("LeaseEnquiryUnits") // enquiries interested in this unit
+  leaseViewings    LeaseViewing[]
+  leaseOffers      LeaseOffer[]
+  contractUnits    ContractUnit[] // leases / management agreements covering this unit
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -355,6 +374,7 @@ model Resident {
   documents           ResidentDocument[] // QID / passport / lease contract copies (Step 34)
   appointments        Appointment[] // visits where this resident is the contact (Step 35)
   facilityBookings    FacilityBooking[] // facility bookings made for this resident (Step 37)
+  contracts           Contract[] // tenant leases where this resident is the Master Tenant (Step 38)
   user                User?              @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
@@ -672,25 +692,25 @@ model WorkOrder {
 
   // NoAction like assets / residents (company delete still cascades); users SetNull so deleting
   // an admin keeps the work order (names stay in the activity timeline)
-  company   Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  category  Category?           @relation(fields: [categoryId], references: [id], onDelete: NoAction)
-  building  Building            @relation(fields: [buildingId], references: [id], onDelete: NoAction)
-  level     Level?              @relation(fields: [levelId], references: [id], onDelete: NoAction)
-  unit      Unit?               @relation(fields: [unitId], references: [id], onDelete: NoAction)
-  asset     Asset?              @relation(fields: [assetId], references: [id], onDelete: NoAction)
-  requester Resident?           @relation(fields: [requesterResidentId], references: [id], onDelete: NoAction)
-  createdBy User?               @relation("WorkOrderCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
-  closedBy  User?               @relation("WorkOrderClosedBy", fields: [closedById], references: [id], onDelete: SetNull)
-  assignees Staff[]             @relation("WorkOrderAssignees") // many-to-many
-  activity  WorkOrderActivity[]
-  request   WorkRequest? // the work request it was converted from (if any)
-  ppmPlan   PpmPlan?            @relation(fields: [ppmPlanId], references: [id], onDelete: NoAction)
-  ppmAssets Asset[]             @relation("WorkOrderPpmAssets") // SINGLE-mode PPM work order: every asset of the plan
-  tasks     WorkOrderTask[] // checklist (copied from the PPM plan)
-  vendor    Vendor?             @relation(fields: [vendorId], references: [id], onDelete: NoAction)
-  parts     WorkOrderPart[] // spare parts issued to it
-  partMoves PartMovement[] // ISSUE / RETURN movements of those parts
-  photos    WorkOrderPhoto[] // before / after / other photos (Step 29)
+  company      Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category     Category?           @relation(fields: [categoryId], references: [id], onDelete: NoAction)
+  building     Building            @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  level        Level?              @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit         Unit?               @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  asset        Asset?              @relation(fields: [assetId], references: [id], onDelete: NoAction)
+  requester    Resident?           @relation(fields: [requesterResidentId], references: [id], onDelete: NoAction)
+  createdBy    User?               @relation("WorkOrderCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  closedBy     User?               @relation("WorkOrderClosedBy", fields: [closedById], references: [id], onDelete: SetNull)
+  assignees    Staff[]             @relation("WorkOrderAssignees") // many-to-many
+  activity     WorkOrderActivity[]
+  request      WorkRequest? // the work request it was converted from (if any)
+  ppmPlan      PpmPlan?            @relation(fields: [ppmPlanId], references: [id], onDelete: NoAction)
+  ppmAssets    Asset[]             @relation("WorkOrderPpmAssets") // SINGLE-mode PPM work order: every asset of the plan
+  tasks        WorkOrderTask[] // checklist (copied from the PPM plan)
+  vendor       Vendor?             @relation(fields: [vendorId], references: [id], onDelete: NoAction)
+  parts        WorkOrderPart[] // spare parts issued to it
+  partMoves    PartMovement[] // ISSUE / RETURN movements of those parts
+  photos       WorkOrderPhoto[] // before / after / other photos (Step 29)
   appointments Appointment[] // visits agreed with the unit's resident (Step 35; at most one open)
   defect       Defect? // the defect it was converted from (not eligible / back-charge, Step 36)
 
@@ -1343,21 +1363,21 @@ enum AppointmentActorType {
 // Times are instants (timestamptz); the forms enter a date + "09:00"–"11:00" in the company time zone.
 // User ids have no relation (like AuditLog.actorId): the names are copies, so a deleted login keeps the history.
 model Appointment {
-  id                String            @id @default(uuid())
+  id                String                @id @default(uuid())
   companyId         String
   workOrderId       String
   buildingId        String // copied from the work order (list filters, building history)
   unitId            String // copied from the work order (category UNIT only)
   contactResidentId String? // SetNull: the appointment survives a resident delete
   contactName       String? // copy of the contact's name
-  status            AppointmentStatus @default(TO_BOOK)
+  status            AppointmentStatus     @default(TO_BOOK)
   startsAt          DateTime? // null while TO_BOOK
   endsAt            DateTime?
   notes             String? // office notes ("call after 4 pm") — never shown to residents
   residentNote      String? // the resident's "another time please" text
-  changeRequested   Boolean           @default(false) // the resident asked for another time (shown in "To book")
+  changeRequested   Boolean               @default(false) // the resident asked for another time (shown in "To book")
   outcomeNote       String? // NO_ACCESS reason / DONE note
-  rescheduleCount   Int               @default(0)
+  rescheduleCount   Int                   @default(0)
   bookedById        String?
   bookedByName      String?
   bookedAt          DateTime?
@@ -1366,8 +1386,8 @@ model Appointment {
   confirmedAt       DateTime?
   confirmedVia      AppointmentActorType? // OFFICE (phone call) or RESIDENT (portal)
   closedAt          DateTime? // set when DONE / NO_ACCESS / CANCELLED; null = open
-  createdAt         DateTime          @default(now())
-  updatedAt         DateTime          @updatedAt
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
 
   // Work order Cascade (a deletable work order takes its visits with it); places NoAction like work orders
   company   Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -1855,4 +1875,404 @@ model FacilityUnitBlock {
   unit    Unit    @relation(fields: [unitId], references: [id], onDelete: Cascade)
 
   @@index([companyId])
+}
+
+// ---------- Module "leasing": Leasing & Contracts (Step 38) ----------
+// Enquiry → viewing → offer → approval → contract → signed → move-in (#9), and two kinds of contract (#14):
+// TENANT_LEASE (owner / landlord ↔ tenant) and MANAGEMENT (owner ↔ the FM company). Payments are NOT here:
+// the rent schedule, cheques and deposits (Step 39) and owner invoices (Step 40) will hang off Contract.id.
+// THE rules: src/leasing/contracts/lease-rules.ts (overlap, expiry) and leasing-status.ts (the 3 flows).
+
+enum LeaseFurnishing {
+  UNFURNISHED
+  SEMI_FURNISHED
+  FURNISHED
+}
+
+// Leasing data of one unit (module table — core Unit holds no module data, like FacilityUnitBlock).
+// Area comes from the core Unit.areaSqm (not copied).
+model LeasableUnit {
+  id            String          @id @default(uuid())
+  companyId     String
+  unitId        String          @unique
+  leasable      Boolean         @default(true) // false = kept off the market (owner-occupied, reserved…)
+  askingRent    Decimal?        @db.Decimal(12, 2) // QAR per month
+  furnishing    LeaseFurnishing @default(UNFURNISHED)
+  parkingSpaces Int             @default(0)
+  notes         String?
+  updatedById   String? // no relation
+  updatedByName String?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  unit    Unit    @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+}
+
+enum LeasePartyType {
+  INDIVIDUAL
+  COMPANY
+}
+
+// A party to a contract: a tenant (person or company) or an owner / landlord. Not a resident: a prospect becomes
+// a resident (Master Tenant) only when the lease is activated. A COMPANY tenant has a contact person (name, phone,
+// ID) — that person becomes the Master Tenant; the contract keeps the company. ID numbers: masked in lists.
+model LeaseParty {
+  id         String         @id @default(uuid())
+  companyId  String
+  code       String // PTY-0001 (unique per company)
+  type       LeasePartyType
+  name       String // person's name, or the company's name
+  nameAr     String?
+  idType     String? // INDIVIDUAL: QID, Passport… (src/common/qatar.ts)
+  idNumber   String?
+  crNumber   String? // COMPANY: Commercial Registration
+  phone      String // "+974 55123456"
+  email      String?
+  city       String? // Qatar National Address
+  zone       String?
+  street     String?
+  buildingNo String?
+
+  // COMPANY only: the contact person (becomes the Master Tenant on a tenant lease)
+  contactName     String?
+  contactPhone    String?
+  contactEmail    String?
+  contactIdType   String?
+  contactIdNumber String?
+
+  notes         String?
+  status        RecordStatus @default(ACTIVE)
+  createdById   String? // no relation
+  createdByName String
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  company         Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  enquiries       LeaseEnquiry[]
+  ownerContracts  Contract[]     @relation("ContractOwner")
+  tenantContracts Contract[]     @relation("ContractTenant")
+
+  @@unique([companyId, code])
+  @@index([companyId])
+}
+
+enum LeaseEnquirySource {
+  WALK_IN
+  PHONE
+  WEBSITE
+  AGENT
+  REFERRAL
+  OTHER
+}
+
+// NEW → VIEWING → OFFERED → WON (a contract) / LOST (reason). Flow: leasing-status.ts
+enum LeaseEnquiryStatus {
+  NEW
+  VIEWING
+  OFFERED
+  WON
+  LOST
+}
+
+// A prospect looking for a unit in one building (data scope = the building)
+model LeaseEnquiry {
+  id             String             @id @default(uuid())
+  companyId      String
+  code           String // ENQ-000001
+  buildingId     String
+  partyId        String? // the prospect as a party (set by the time an offer is made)
+  prospectName   String
+  prospectPhone  String
+  prospectEmail  String?
+  budgetMonthly  Decimal?           @db.Decimal(12, 2) // QAR per month
+  wantedFrom     DateTime?          @db.Date
+  unitType       String? // apartment, office, shop… (as the core unit types)
+  source         LeaseEnquirySource
+  agentName      String? // broker / agent who brought the prospect
+  assignedToId   String? // the leasing officer (user, no relation) — scope "own"
+  assignedToName String?
+  notes          String?
+  status         LeaseEnquiryStatus @default(NEW)
+  lostReason     String?
+  closedAt       DateTime? // null = open (NEW / VIEWING / OFFERED)
+  createdById    String? // no relation
+  createdByName  String
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  party    LeaseParty?    @relation(fields: [partyId], references: [id], onDelete: NoAction)
+  units    Unit[]         @relation("LeaseEnquiryUnits") // units the prospect is interested in
+  viewings LeaseViewing[]
+  offers   LeaseOffer[]
+  events   LeasingEvent[]
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@index([buildingId])
+}
+
+enum LeaseViewingOutcome {
+  INTERESTED
+  NOT_INTERESTED
+  THINKING
+  NO_SHOW
+}
+
+// One viewing of a unit for an enquiry (outcome null = planned)
+model LeaseViewing {
+  id            String               @id @default(uuid())
+  companyId     String
+  enquiryId     String
+  unitId        String
+  at            DateTime
+  outcome       LeaseViewingOutcome?
+  notes         String?
+  createdById   String? // no relation
+  createdByName String
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  company Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  enquiry LeaseEnquiry @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  unit    Unit         @relation(fields: [unitId], references: [id], onDelete: NoAction)
+
+  @@index([enquiryId, at])
+  @@index([unitId])
+}
+
+enum LeasePaymentFrequency {
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  YEARLY
+}
+
+// DRAFT → PENDING_APPROVAL → APPROVED / REJECTED → ACCEPTED → CONTRACTED; WITHDRAWN / EXPIRED from the open ones.
+// "Expired" is computed from validUntil (no scheduler); EXPIRED is stored only by an office action.
+enum LeaseOfferStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  ACCEPTED
+  CONTRACTED
+  WITHDRAWN
+  EXPIRED
+}
+
+// The commercial terms offered to a prospect for ONE unit
+model LeaseOffer {
+  id               String                @id @default(uuid())
+  companyId        String
+  code             String // OFR-000001
+  enquiryId        String
+  buildingId       String // the unit's building (data scope)
+  unitId           String
+  monthlyRent      Decimal               @db.Decimal(12, 2) // QAR
+  askingRent       Decimal?              @db.Decimal(12, 2) // copy of the unit's asking rent when submitted (approval rule)
+  paymentFrequency LeasePaymentFrequency @default(MONTHLY)
+  chequeCount      Int                   @default(12) // post-dated cheques
+  depositAmount    Decimal?              @db.Decimal(12, 2) // security deposit, recorded only
+  freeMonths       Int                   @default(0) // rent-free months at the start
+  startDate        DateTime              @db.Date
+  termMonths       Int
+  endDate          DateTime              @db.Date // start + term − 1 day
+  terms            String? // special conditions
+  validUntil       DateTime              @db.Date // the prospect must accept by this day (company today)
+  status           LeaseOfferStatus      @default(DRAFT)
+  submittedById    String? // no relation — four-eyes: may not approve it
+  submittedAt      DateTime?
+  decidedById      String? // approve / reject (no relation)
+  decidedByName    String?
+  decidedAt        DateTime?
+  decisionNote     String? // reject reason (≥ 10) / approval note
+  closedAt         DateTime? // null = open (DRAFT, PENDING_APPROVAL, APPROVED, ACCEPTED)
+  createdById      String? // no relation
+  createdByName    String
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+
+  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  enquiry  LeaseEnquiry   @relation(fields: [enquiryId], references: [id], onDelete: NoAction)
+  building Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  unit     Unit           @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  contract Contract?
+  events   LeasingEvent[]
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@index([unitId, startDate])
+  @@index([enquiryId])
+}
+
+enum ContractKind {
+  TENANT_LEASE // owner / landlord ↔ tenant (LSE-000001)
+  MANAGEMENT // owner ↔ the FM company (MGT-0001)
+}
+
+// DRAFT → SIGNED → ACTIVE → RENEWED / TERMINATED / EXPIRED; DRAFT / SIGNED → CANCELLED (leasing-status.ts).
+// "Expiring" and "ended — not renewed" are computed (lease-rules.ts expiryInfo), never stored.
+enum ContractStatus {
+  DRAFT
+  SIGNED
+  ACTIVE
+  RENEWED
+  TERMINATED
+  EXPIRED
+  CANCELLED
+}
+
+enum ManagementFeeType {
+  PERCENT // % of the rent collected
+  FIXED // QAR per payment period
+}
+
+// A tenant lease or an owner management agreement. Terms are frozen once ACTIVE (changes = a renewal), so the
+// Step 39 rent schedule / cheques and the Step 40 owner invoices can rely on them.
+model Contract {
+  id        String         @id @default(uuid())
+  companyId String
+  code      String // LSE-000001 / MGT-0001
+  kind      ContractKind
+  status    ContractStatus @default(DRAFT)
+
+  offerId       String? @unique // the accepted offer it came from (tenant leases)
+  buildingId    String
+  ownerPartyId  String // landlord (lease) / owner (management agreement)
+  tenantPartyId String? // tenant leases only
+  residentId    String? // the Master Tenant resident (set on activation, or an existing one) — SetNull
+
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date // last day included
+
+  // Tenant lease terms (QAR)
+  monthlyRent      Decimal?               @db.Decimal(12, 2)
+  paymentFrequency LeasePaymentFrequency?
+  chequeCount      Int?
+  depositAmount    Decimal?               @db.Decimal(12, 2) // recorded only (Step 39 tracks it)
+  freeMonths       Int                    @default(0)
+
+  // Management agreement terms
+  feeType  ManagementFeeType?
+  feeValue Decimal?           @db.Decimal(12, 2) // % (PERCENT) or QAR (FIXED)
+  services String[] // fixed list (leasing, rent collection, maintenance…) — contract-rules / schema
+
+  // Both kinds
+  renewalTerms       String?
+  noticeMonths       Int       @default(2)
+  terms              String? // special conditions
+  registrationNumber String? // Ministry of Municipality lease registration (Law No. 4 of 2008)
+  registrationDate   DateTime? @db.Date
+  signedOn           DateTime? @db.Date
+  activatedOn        DateTime? @db.Date // move-in day (tenant lease) / start of the agreement
+  renewalOfId        String?   @unique // the contract this one renews (one renewal per contract)
+  noticeGivenOn      DateTime? @db.Date
+  plannedEndDate     DateTime? @db.Date // end date in the notice (the lease stays ACTIVE until the move-out)
+  endedOn            DateTime? @db.Date // terminated / expired on (= the move-out date)
+  endReason          String?
+  notes              String? // office notes
+
+  createdById   String? // no relation
+  createdByName String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  company     Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  offer       LeaseOffer?        @relation(fields: [offerId], references: [id], onDelete: NoAction)
+  building    Building           @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  ownerParty  LeaseParty         @relation("ContractOwner", fields: [ownerPartyId], references: [id], onDelete: NoAction)
+  tenantParty LeaseParty?        @relation("ContractTenant", fields: [tenantPartyId], references: [id], onDelete: NoAction)
+  resident    Resident?          @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  renewalOf   Contract?          @relation("ContractRenewal", fields: [renewalOfId], references: [id], onDelete: NoAction)
+  renewal     Contract?          @relation("ContractRenewal")
+  units       ContractUnit[] // a tenant lease: exactly one · a management agreement: none = the whole building
+  documents   ContractDocument[]
+  events      LeasingEvent[]
+
+  @@unique([companyId, code])
+  @@index([companyId, kind, status])
+  @@index([buildingId])
+  @@index([endDate])
+}
+
+// The units a contract covers (a join table so multi-unit leases can come later without a migration)
+model ContractUnit {
+  id         String @id @default(uuid())
+  companyId  String
+  contractId String
+  unitId     String
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract Contract @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  unit     Unit     @relation(fields: [unitId], references: [id], onDelete: NoAction)
+
+  @@unique([contractId, unitId])
+  @@index([unitId])
+}
+
+enum ContractDocumentKind {
+  SIGNED_CONTRACT
+  ADDENDUM
+  REGISTRATION // lease registration certificate
+  ID_COPY
+  OTHER
+}
+
+// A file of a contract (StorageService, contracts/<company id>/…). Personal data: contract-documents.view, every
+// open writes a DOWNLOAD audit row, no thumbnails, no-store (like resident documents, Step 34).
+model ContractDocument {
+  id             String               @id @default(uuid())
+  companyId      String
+  contractId     String
+  kind           ContractDocumentKind
+  title          String?
+  fileName       String
+  storedName     String
+  mimeType       String // from the magic bytes
+  size           Int
+  uploadedById   String? // no relation
+  uploadedByName String
+  createdAt      DateTime             @default(now())
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract Contract @relation(fields: [contractId], references: [id], onDelete: Cascade)
+
+  @@index([contractId])
+}
+
+enum LeasingEventType {
+  CREATED
+  UPDATED
+  STATUS_CHANGED
+  VIEWING
+  DOCUMENT
+  NOTE
+}
+
+// ONE timeline for enquiries, offers and contracts (exactly one of the three ids is set)
+model LeasingEvent {
+  id         String           @id @default(uuid())
+  companyId  String
+  enquiryId  String?
+  offerId    String?
+  contractId String?
+  type       LeasingEventType
+  message    String
+  actorId    String? // no relation; null = System
+  actorName  String
+  at         DateTime         @default(now())
+
+  company  Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  enquiry  LeaseEnquiry? @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  offer    LeaseOffer?   @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  contract Contract?     @relation(fields: [contractId], references: [id], onDelete: Cascade)
+
+  @@index([enquiryId, at])
+  @@index([offerId, at])
+  @@index([contractId, at])
 }

@@ -22,12 +22,13 @@ import { SubscriptionsModule } from "./subscriptions/subscriptions.module.js";
 import { AuditModule } from "./audit/audit.module.js";
 import { DashboardModule } from "./dashboard/dashboard.module.js";
 import { FacilitiesModule } from "./facilities/facilities.module.js";
+import { LeasingModule } from "./leasing/leasing.module.js";
 @Module({
   // Database client available everywhere.
   // Core: Audit (global: AuditService + request context), Locations, Roles, Admins, Residents, Staff, Settings,
   // Subscriptions, Import, Dashboard · Super Admin portal: Platform
-  // · Modules: Maintenance, Facility Booking (Step 37)
-  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, HistoryModule, DashboardModule, PlatformModule, MaintenanceModule, FacilitiesModule],
+  // · Modules: Maintenance, Facility Booking (Step 37), Leasing & Contracts (Step 38)
+  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, HistoryModule, DashboardModule, PlatformModule, MaintenanceModule, FacilitiesModule, LeasingModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })
