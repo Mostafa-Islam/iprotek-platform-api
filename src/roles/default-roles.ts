@@ -9,7 +9,9 @@
  *            assets / PPM / spare-parts view, send work requests, report defects and see the ones they reported (Step 36)
  *          - Auditor (scope all): every *.view and *.export EXCEPT personal documents (PERSONAL_DATA_PERMISSIONS)
  *          - Requester (scope own): send work requests and see only their own (residents' logins), and
- *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35)
+ *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35), and
+ *            "My Bookings" (bookings.view / .create: facility bookings of their own unit, Step 37)
+ *          - Partial Access Admin also runs Facility Booking (every facilities.* permission, Step 37)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
@@ -46,6 +48,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             "resident-documents.edit", // upload / edit / delete resident documents
             "settings.view",
             ...modulePermissions("maintenance"), // includes categories.*
+            ...modulePermissions("facilities"), // Facility Booking (Step 37): facilities.* (+ bookings.*, harmless: not a resident → empty)
             "reports.view",
             "reports.export",
         ],
@@ -72,7 +75,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Residents and others who report problems: sends work requests and sees only their own",
         scope: "own",
         locked: false,
-        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit"],
+        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create"],
     },
 ];
 

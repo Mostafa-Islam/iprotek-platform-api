@@ -5,7 +5,7 @@
  *          (LevelsService, BuildingsService, ResidentsService):
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
  *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans, assertNoStores and assertNoDlp
- *          (Maintenance module tables, read only).
+ *          (Maintenance module tables, read only), assertNoFacilities (Facility Booking tables, read only — Step 37).
  *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
  *          used by bulk import — src/common/db.ts).
  *          Create (one audit row per unit) / edit / delete write audit rows with the same transaction (AuditService).
@@ -92,6 +92,8 @@ export class UnitsService {
 
         // Only real units can have residents → can't turn a lived-in unit into a common area
         if (dto.category === "AREA") await this.assertNoResidents({ id: unit.id });
+        // A facility lives in a common area → it can't become a normal unit while one is there
+        if (dto.category === "UNIT") await this.assertNoFacilities({ unitId: unit.id }, { id: { in: [] } });
 
         // Number must stay unique in the building (except this unit itself)
         await this.assertNumbersFree(unit.buildingId, [dto.number], id);
@@ -119,6 +121,7 @@ export class UnitsService {
         await this.assertNoPpmPlans({ unitId: unit.id });
         await this.assertNoStores({ unitId: unit.id });
         await this.assertNoDlp({ unitId: unit.id }, { units: { some: { id: unit.id } } });
+        await this.assertNoFacilities({ unitId: unit.id }, { unitId: unit.id });
         await this.prisma.$transaction(async (tx) => {
             await tx.unit.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}`, places: [{ buildingId: unit.buildingId, unitId: id }] });
@@ -255,6 +258,18 @@ export class UnitsService {
     // a period narrowed to this level / unit would silently lose it). Step 36. Core only READS the module's tables.
     // Message: "2 defects are recorded here (DEF-000001, DEF-000004) — delete them first" /
     //          "1 DLP period covers this place (DLP-0001) — edit or delete it first"
+    // Facility Booking (Step 37, read only — no module code): a place holding a facility, or units with facility bookings
+    // (FacilityBooking → Facility / Unit / Building are NoAction) → 409
+    async assertNoFacilities(facilities: Prisma.FacilityWhereInput, bookings: Prisma.FacilityBookingWhereInput) {
+        const found = await this.prisma.facility.findMany({ where: facilities, select: { code: true }, orderBy: { code: "asc" } });
+        if (found.length > 0) {
+            const label = found.length === 1 ? "facility is" : "facilities are";
+            throw new ConflictException(`${found.length} ${label} here (${listNumbers(found.map((f) => f.code), 3)}) — move or delete ${found.length === 1 ? "it" : "them"} first`);
+        }
+        const booked = await this.prisma.facilityBooking.count({ where: bookings });
+        if (booked > 0) throw new ConflictException(`${booked} facility booking(s) were made from here — they are kept as history, so this place can't be deleted`);
+    }
+
     async assertNoDlp(defects: Prisma.DefectWhereInput, periods: Prisma.DlpPeriodWhereInput) {
         const found = await this.prisma.defect.findMany({ where: defects, select: { defectNumber: true }, orderBy: { defectNumber: "asc" } });
         if (found.length > 0) {

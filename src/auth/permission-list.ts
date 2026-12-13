@@ -39,6 +39,14 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         // verify & close, reopen, convert to a work order (+ work-orders.create)
         defects: ALL,
     },
+    // Facility Booking (Step 37). Office: view = facilities, bookings, closures, blocks · create = facilities, closures,
+    // unit blocks, book on behalf of a resident · edit = facility rules / photos, office notes · delete = facilities,
+    // closures, unit blocks · approve = approve / reject, cancel, completed / no-show, override the booking rules ·
+    // export = the usage report. Residents use "bookings" (My Bookings: their own unit only).
+    facilities: {
+        facilities: ALL,
+        bookings: ["view", "create"], // create = book for my unit + cancel my unit's booking before the cut-off
+    },
     visitors: { visitors: ALL, vehicles: CRUD },
     patrolling: { patrols: ALL },
     tenants: { leases: ALL, "tenant-requests": ALL },

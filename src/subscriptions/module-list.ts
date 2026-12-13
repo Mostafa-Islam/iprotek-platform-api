@@ -14,6 +14,7 @@ export const CORE_MODULES = ["locations", "users", "settings", "reports", "audit
 // Sold per company; "built: false" = shown as "Coming soon" and can't be turned on yet
 export const SELLABLE_MODULES = [
     { key: "maintenance", label: "Asset & Maintenance", built: true },
+    { key: "facilities", label: "Facility Booking", built: true }, // Step 37 — no company used it before, so no data step
     { key: "visitors", label: "Visitor Management", built: false },
     { key: "patrolling", label: "Patrolling", built: false },
     { key: "tenants", label: "Tenant Management", built: false },

@@ -115,26 +115,34 @@ model Company {
   auditLogs AuditLog[]
 
   // Maintenance module
-  categories      Category[]
-  assets          Asset[]
-  workOrders      WorkOrder[]
-  workRequests    WorkRequest[]
-  ppmPlans        PpmPlan[]
-  vendors         Vendor[]
-  stores          Store[]
-  parts           Part[]
-  partStock       PartStock[]
-  partMoves       PartMovement[]
-  workOrderParts  WorkOrderPart[]
-  workOrderPhotos WorkOrderPhoto[]
-  assetFiles      AssetFile[]
-  appointments    Appointment[] // visits to occupied units (Step 35)
-  appointmentLog  AppointmentEvent[]
+  categories        Category[]
+  assets            Asset[]
+  workOrders        WorkOrder[]
+  workRequests      WorkRequest[]
+  ppmPlans          PpmPlan[]
+  vendors           Vendor[]
+  stores            Store[]
+  parts             Part[]
+  partStock         PartStock[]
+  partMoves         PartMovement[]
+  workOrderParts    WorkOrderPart[]
+  workOrderPhotos   WorkOrderPhoto[]
+  assetFiles        AssetFile[]
+  appointments      Appointment[] // visits to occupied units (Step 35)
+  appointmentLog    AppointmentEvent[]
   dlpPeriods        DlpPeriod[] // Defect Liability Periods (Step 36)
   defects           Defect[]
   defectInspections DefectInspection[]
   defectPhotos      DefectPhoto[]
   defectActivity    DefectActivity[]
+
+  // Facility Booking module (Step 37)
+  facilities         Facility[]
+  facilityPhotos     FacilityPhoto[]
+  facilityClosures   FacilityClosure[]
+  facilityBookings   FacilityBooking[]
+  facilityBookingLog FacilityBookingEvent[]
+  facilityUnitBlocks FacilityUnitBlock[]
 }
 
 // Building owned by one company
@@ -158,21 +166,24 @@ model Building {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  levels        Level[]
-  units         Unit[]
-  admins        User[] // admins with access to this building ("assigned" scope)
-  residents     Resident[]
-  residentStays ResidentStay[] // move-in / move-out history of its units
-  staff         Staff[]        @relation("StaffBuildings") // staff who work in this building
-  assets        Asset[]
-  workOrders    WorkOrder[]
-  workRequests  WorkRequest[]
-  ppmPlans      PpmPlan[]
-  stores        Store[] // store rooms in this building
-  appointments  Appointment[] // visits to its units (Step 35)
-  dlpPeriods    DlpPeriod[] // contractor defect liability periods (Step 36)
-  defects       Defect[]
+  company          Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  levels           Level[]
+  units            Unit[]
+  admins           User[] // admins with access to this building ("assigned" scope)
+  residents        Resident[]
+  residentStays    ResidentStay[] // move-in / move-out history of its units
+  staff            Staff[]           @relation("StaffBuildings") // staff who work in this building
+  assets           Asset[]
+  workOrders       WorkOrder[]
+  workRequests     WorkRequest[]
+  ppmPlans         PpmPlan[]
+  stores           Store[] // store rooms in this building
+  appointments     Appointment[] // visits to its units (Step 35)
+  dlpPeriods       DlpPeriod[] // contractor defect liability periods (Step 36)
+  defects          Defect[]
+  facilities       Facility[]        @relation("FacilityBuilding") // shared facilities (Step 37)
+  facilityBookings FacilityBooking[] @relation("FacilityBookingBuilding")
+  facilityClosures FacilityClosure[] @relation("FacilityClosureBuilding") // building-wide closures
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -199,6 +210,7 @@ model Level {
   stores       Store[]
   dlpPeriods   DlpPeriod[]   @relation("DlpPeriodLevels") // DLP periods narrowed to this level (Step 36)
   defects      Defect[]
+  facilities   Facility[] // shared facilities on this level (Step 37)
 
   @@unique([buildingId, code])
   @@index([companyId])
@@ -222,16 +234,19 @@ model Unit {
   building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
   level    Level    @relation(fields: [levelId], references: [id], onDelete: Cascade)
 
-  residents     Resident[] // people living in / owning / renting this unit
-  residentStays ResidentStay[] // who lived here and when (Step 31)
-  assets        Asset[] // equipment installed here (AC, pumps…)
-  workOrders    WorkOrder[]
-  workRequests  WorkRequest[]
-  ppmPlans      PpmPlan[]
-  stores        Store[] // a store room is a unit / common area
-  appointments  Appointment[] // visits agreed with its residents (Step 35)
-  dlpPeriods    DlpPeriod[]    @relation("DlpPeriodUnits") // DLP periods narrowed to this unit (Step 36)
-  defects       Defect[]
+  residents        Resident[] // people living in / owning / renting this unit
+  residentStays    ResidentStay[] // who lived here and when (Step 31)
+  assets           Asset[] // equipment installed here (AC, pumps…)
+  workOrders       WorkOrder[]
+  workRequests     WorkRequest[]
+  ppmPlans         PpmPlan[]
+  stores           Store[] // a store room is a unit / common area
+  appointments     Appointment[] // visits agreed with its residents (Step 35)
+  dlpPeriods       DlpPeriod[]        @relation("DlpPeriodUnits") // DLP periods narrowed to this unit (Step 36)
+  defects          Defect[]
+  facility         Facility?          @relation("FacilityPlace") // the facility in this common area (Step 37)
+  facilityBookings FacilityBooking[]  @relation("FacilityBookingUnit") // bookings made by this unit's residents
+  facilityBlock    FacilityUnitBlock? // "bookings blocked" (defaulters hook)
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -339,6 +354,7 @@ model Resident {
   stays               ResidentStay[] // one row per stay in a unit (move-in → move-out)
   documents           ResidentDocument[] // QID / passport / lease contract copies (Step 34)
   appointments        Appointment[] // visits where this resident is the contact (Step 35)
+  facilityBookings    FacilityBooking[] // facility bookings made for this resident (Step 37)
   user                User?              @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
@@ -370,7 +386,8 @@ model ResidentStay {
   building Building  @relation(fields: [buildingId], references: [id], onDelete: Cascade)
   unit     Unit      @relation(fields: [unitId], references: [id], onDelete: Cascade)
 
-  documents ResidentDocument[] // contracts that belong to this stay (Step 34)
+  documents        ResidentDocument[] // contracts that belong to this stay (Step 34)
+  facilityBookings FacilityBooking[] // bookings made during this stay (Step 37)
 
   // At most one open stay per resident (database rule, like the one main photo per asset)
   @@unique([residentId], map: "ResidentStay_one_open_stay", where: raw("\"movedOutOn\" IS NULL"))
@@ -1608,4 +1625,234 @@ model DefectActivity {
   defect  Defect  @relation(fields: [defectId], references: [id], onDelete: Cascade)
 
   @@index([defectId, createdAt])
+}
+
+// ---------- Module "facilities": Facility Booking (Step 37) ----------
+// Residents book shared facilities of their own building (gym, pool, BBQ area, hall…); the office manages the
+// facilities, their rules, closures and approvals. THE booking rules: src/facilities/bookings/booking-rules.ts.
+
+enum FacilityKind {
+  GYM
+  POOL
+  BBQ
+  HALL
+  COURT
+  MEETING_ROOM
+  PLAYGROUND
+  OTHER
+}
+
+// SLOTS = fixed slots of slotMinutes from the opening time · FLEXIBLE = free start / end in 15-minute steps
+enum FacilityBookingMode {
+  SLOTS
+  FLEXIBLE
+}
+
+// REQUESTED (waiting for approval) and CONFIRMED are "open" (they use capacity); the others are final
+enum FacilityBookingStatus {
+  REQUESTED
+  CONFIRMED
+  COMPLETED
+  NO_SHOW
+  CANCELLED
+  REJECTED
+}
+
+// Who made a booking / an event: the resident (portal), the office, or the system
+enum FacilityActorType {
+  RESIDENT
+  OFFICE
+  SYSTEM
+}
+
+enum FacilityBookingEventType {
+  CREATED
+  APPROVED
+  REJECTED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+  CLOSURE_FLAGGED // a closure was added over this booking
+  CLOSURE_KEPT // the office kept it despite the closure
+}
+
+// A shared facility in a building: a common area (Unit of category AREA) or a building-level space (no unit)
+model Facility {
+  id          String       @id @default(uuid())
+  companyId   String
+  code        String // FAC-0001 (unique per company)
+  name        String
+  nameAr      String?
+  kind        FacilityKind
+  buildingId  String
+  levelId     String?
+  unitId      String?      @unique // a common area holds at most one facility
+  description String?
+  rulesText   String? // house rules shown to residents before booking
+
+  // Booking rules (per facility, all editable — checked by booking-rules.ts)
+  capacity          Int // 1 = exclusive (one booking at a time); > 1 = shared places (1 + guests per booking)
+  maxGuests         Int                 @default(0) // guests one booking may bring
+  mode              FacilityBookingMode @default(SLOTS)
+  slotMinutes       Int? // SLOTS mode: length of a slot
+  minMinutes        Int                 @default(30) // FLEXIBLE mode: shortest booking
+  maxMinutes        Int                 @default(120) // longest booking (both modes)
+  openingHours      Json // [7 × { "open": "06:00", "close": "22:00" } | null] — index 0 = Sunday, company time zone
+  minNoticeHours    Int                 @default(0)
+  maxAdvanceDays    Int                 @default(30)
+  cancelCutoffHours Int                 @default(24) // residents cancel until N hours before the start
+  maxPerDay         Int? // per unit, this facility (null = no limit)
+  maxPerWeek        Int? // per unit, this facility (week starts on the General setting weekStart)
+  allowedTypes      ResidentType[] // which current residents may book
+  requiresApproval  Boolean             @default(false)
+  fee               Decimal?            @db.Decimal(12, 2) // QAR, recorded only (payments = Phase 2)
+  deposit           Decimal?            @db.Decimal(12, 2)
+  status            RecordStatus        @default(ACTIVE) // INACTIVE = no new bookings
+
+  createdById String? // no relation (like AuditLog): survives a user delete
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Places NoAction: a place holding a facility can't be deleted (UnitsService.assertNoFacilities)
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building @relation("FacilityBuilding", fields: [buildingId], references: [id], onDelete: NoAction)
+  level    Level?   @relation(fields: [levelId], references: [id], onDelete: NoAction)
+  unit     Unit?    @relation("FacilityPlace", fields: [unitId], references: [id], onDelete: NoAction)
+
+  photos   FacilityPhoto[]
+  closures FacilityClosure[]
+  bookings FacilityBooking[]
+
+  @@unique([companyId, code])
+  @@index([companyId])
+  @@index([buildingId])
+}
+
+// Photo of a facility (StorageService, facilities/<company id>/…). At most 10; one main photo (partial unique index).
+model FacilityPhoto {
+  id             String   @id @default(uuid())
+  companyId      String
+  facilityId     String
+  fileName       String
+  storedName     String
+  mimeType       String // from the magic bytes
+  size           Int
+  isMain         Boolean  @default(false)
+  uploadedById   String? // no relation
+  uploadedByName String
+  createdAt      DateTime @default(now())
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  facility Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+
+  @@unique([facilityId], map: "FacilityPhoto_one_main_photo", where: { isMain: true })
+  @@index([facilityId])
+}
+
+// A closure / blackout: ONE facility, or every facility of a building (facilityId XOR buildingId — checked by the service).
+// Blocks new bookings in the window; open bookings inside it get closureFlag (the office cancels or keeps them).
+model FacilityClosure {
+  id            String   @id @default(uuid())
+  companyId     String
+  facilityId    String?
+  buildingId    String?
+  startsAt      DateTime
+  endsAt        DateTime
+  reason        String
+  createdById   String? // no relation
+  createdByName String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  facility Facility? @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  building Building? @relation("FacilityClosureBuilding", fields: [buildingId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, endsAt])
+  @@index([facilityId, startsAt])
+  @@index([buildingId, startsAt])
+}
+
+// One booking of a facility by a unit (the resident's OPEN stay at booking time)
+model FacilityBooking {
+  id              String                @id @default(uuid())
+  companyId       String
+  code            String // BKG-000001 (unique per company)
+  facilityId      String
+  buildingId      String // the facility's building (list filters, data scope)
+  unitId          String // the booking unit (from the resident's open stay) — limits count per unit
+  residentId      String? // SetNull: the booking survives a resident delete
+  residentName    String // copy
+  stayId          String?
+  startsAt        DateTime
+  endsAt          DateTime
+  day             DateTime              @db.Date // local day of startsAt (company time zone) — limits and lists
+  guests          Int                   @default(0)
+  pax             Int // 1 + guests = places used on a shared facility
+  notes           String? // the resident's note
+  officeNotes     String? // never shown to residents
+  status          FacilityBookingStatus
+  fee             Decimal?              @db.Decimal(12, 2) // copies of the facility's amounts at booking time
+  deposit         Decimal?              @db.Decimal(12, 2)
+  source          FacilityActorType // RESIDENT (portal) or OFFICE (on behalf)
+  bookedById      String? // no relation
+  bookedByName    String
+  decidedById     String? // approve / reject / cancel / complete / no-show
+  decidedByName   String?
+  decidedAt       DateTime?
+  reason          String? // reject / cancel / no-show reason
+  rulesOverridden Boolean               @default(false) // office booking past notice / advance / limits (reason in the audit row)
+  closureFlag     Boolean               @default(false) // a closure covers it — the office still has to decide
+  closureNote     String?
+  closedAt        DateTime? // null = open (REQUESTED / CONFIRMED)
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  company  Company                @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  facility Facility               @relation(fields: [facilityId], references: [id], onDelete: NoAction)
+  building Building               @relation("FacilityBookingBuilding", fields: [buildingId], references: [id], onDelete: NoAction)
+  unit     Unit                   @relation("FacilityBookingUnit", fields: [unitId], references: [id], onDelete: NoAction)
+  resident Resident?              @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  stay     ResidentStay?          @relation(fields: [stayId], references: [id], onDelete: SetNull)
+  events   FacilityBookingEvent[]
+
+  @@unique([companyId, code])
+  @@index([facilityId, startsAt])
+  @@index([companyId, status, day])
+  @@index([unitId, day])
+  @@index([buildingId])
+}
+
+// One step in a booking's life (timeline)
+model FacilityBookingEvent {
+  id        String                   @id @default(uuid())
+  companyId String
+  bookingId String
+  type      FacilityBookingEventType
+  note      String?
+  actorType FacilityActorType
+  actorId   String?
+  actorName String
+  at        DateTime                 @default(now())
+
+  company Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  booking FacilityBooking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId, at])
+}
+
+// "Bookings blocked" for one unit (defaulters hook, requirement #11 — set by hand now). New bookings → 400.
+model FacilityUnitBlock {
+  id            String   @id @default(uuid())
+  companyId     String
+  unitId        String   @unique
+  reason        String
+  blockedById   String? // no relation
+  blockedByName String
+  createdAt     DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  unit    Unit    @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
 }

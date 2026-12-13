@@ -53,7 +53,18 @@ describe("default roles", () => {
     it("give the Requester work-request view / create and My appointments with the own scope", () => {
         const requester = DEFAULT_ROLES.find((r) => r.name === "Requester")!;
         expect(requester.scope).toBe("own");
-        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "work-requests.create", "work-requests.view"]);
+        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "work-requests.create", "work-requests.view"]);
+    });
+
+    // Step 37 (Facility Booking): residents book through "bookings"; the office set goes to Partial Access; Auditor only looks
+    it("give Facility Booking: Requester the resident pair, Partial Access the office set, Auditor view / export only, Technician nothing", () => {
+        const role = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions;
+        expect(role("Requester").filter((p) => p.startsWith("facilities."))).toEqual([]);
+        for (const p of ["facilities.view", "facilities.create", "facilities.edit", "facilities.delete", "facilities.approve", "facilities.export"]) expect(role("Partial Access Admin")).toContain(p);
+        expect(role("Auditor")).toEqual(expect.arrayContaining(["facilities.view", "facilities.export"]));
+        expect(role("Auditor")).not.toContain("facilities.approve");
+        expect(role("Auditor")).not.toContain("bookings.create");
+        expect(role("Technician").some((p) => p.startsWith("facilities.") || p.startsWith("bookings."))).toBe(false);
     });
 
     // Step 36 (DLP): technicians report defects; the office (Partial Access) runs the whole flow; the Auditor only looks
