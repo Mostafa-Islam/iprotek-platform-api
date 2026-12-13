@@ -32,10 +32,12 @@ export const enquirySchema = z
         if (d.source === "AGENT" && !d.agentName) ctx.addIssue({ code: "custom", path: ["agentName"], message: "Enter the agent's name" });
     });
 
-// POST /lease-enquiries/:id/viewings and PATCH …/viewings/:viewingId
+// POST /lease-enquiries/:id/viewings and PATCH …/viewings/:viewingId — date + time in the company time zone
+// (the API turns them into an instant, like the facility bookings)
 export const viewingSchema = z.object({
     unitId: z.uuid("Select a unit"),
-    at: z.iso.datetime({ offset: true, message: "Pick a date and time" }),
+    date: plainDate,
+    time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use the time format HH:MM"),
     outcome: z.enum(VIEWING_OUTCOMES).nullish(), // null = planned
     notes: note.nullish(),
 });

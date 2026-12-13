@@ -14,6 +14,7 @@
  */
 import type { LeasingEventType, Prisma } from "../generated/prisma/client.js";
 import { scopeWhere, type Actor, type DataScope } from "../auth/data-scope.js";
+import { zonedMidnight } from "../common/time-zone.js";
 import { fromPlainDate, toPlainDate } from "../residents/stay-rules.js";
 import { addDaysIso, MAX_EXPIRY_DAYS } from "./contracts/lease-rules.js";
 import type { ContractFilterDto } from "./contracts/contract.schema.js";
@@ -170,6 +171,21 @@ export type EventTarget = { enquiryId: string } | { offerId: string } | { contra
 // One line in the leasing timeline (inside the caller's transaction)
 export async function addEvent(tx: Tx, companyId: string, target: EventTarget, type: LeasingEventType, message: string, actor: { userId: string | null; name: string }) {
     await tx.leasingEvent.create({ data: { companyId, ...target, type, message, actorId: actor.userId, actorName: actor.name } });
+}
+
+// ---------- Company time zone ----------
+
+// "YYYY-MM-DD" + "HH:MM" in the company time zone → the instant (midnight of that day + the minutes, as bookings do)
+export function zonedInstant(date: string, time: string, timeZone: string): Date {
+    const [h, m] = time.split(":").map(Number);
+    return new Date(zonedMidnight(date, timeZone).getTime() + (h * 60 + m) * 60_000);
+}
+
+// An instant → its local "YYYY-MM-DD" and "HH:MM" in the company time zone (edit forms get them from the API)
+export function localDateTime(instant: Date, timeZone: string): { date: string; time: string } {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(instant);
+    const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? "00";
+    return { date: `${get("year")}-${get("month")}-${get("day")}`, time: `${get("hour")}:${get("minute")}` };
 }
 
 // ---------- Values ----------

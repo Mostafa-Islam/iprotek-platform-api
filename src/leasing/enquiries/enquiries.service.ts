@@ -21,7 +21,8 @@ import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { allowsBuilding, DataScopeService, type Actor } from "../../auth/data-scope.js";
 import { withCodeRetry } from "../../common/codes.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
-import { addEvent, enquiryScopeFilter, nextLeasingCode, plain, toDateCol, toNum, type Tx } from "../leasing-scope.js";
+import { SettingsService } from "../../settings/settings.service.js";
+import { addEvent, enquiryScopeFilter, localDateTime, nextLeasingCode, plain, toDateCol, toNum, zonedInstant, type Tx } from "../leasing-scope.js";
 import { ENQUIRY_STATUS_LABEL, enquiryMoveProblem, OPEN_ENQUIRY_STATUSES } from "../leasing-status.js";
 import { PartiesService } from "../parties/parties.service.js";
 import type { EnquiryDto, EnquiryFilterDto, EnquiryStatusDto, ViewingDto } from "./enquiry.schema.js";
@@ -45,6 +46,7 @@ export class EnquiriesService {
         private readonly audit: AuditService,
         private readonly scopes: DataScopeService,
         private readonly parties: PartiesService,
+        private readonly settings: SettingsService, // core: the company time zone (viewing times)
     ) { }
 
     async findAll(companyCode: string, userId: string, filter: EnquiryFilterDto) {
@@ -88,9 +90,11 @@ export class EnquiriesService {
             orderBy: { createdAt: "desc" },
         });
         const events = await this.prisma.leasingEvent.findMany({ where: { enquiryId: id }, orderBy: { at: "desc" }, take: 200 });
+        const tz = await this.timeZone(companyCode);
         return {
             ...toRow(enquiry),
-            viewings: viewings.map((v) => ({ id: v.id, unitId: v.unitId, unitNumber: v.unit.number, at: v.at, outcome: v.outcome, notes: v.notes, createdByName: v.createdByName })),
+            // date / time = the viewing in the company time zone (the edit form uses them as they are)
+            viewings: viewings.map((v) => ({ id: v.id, unitId: v.unitId, unitNumber: v.unit.number, at: v.at, ...localDateTime(v.at, tz), outcome: v.outcome, notes: v.notes, createdByName: v.createdByName })),
             offers: offers.map((o) => ({
                 id: o.id,
                 code: o.code,
@@ -209,10 +213,11 @@ export class EnquiriesService {
         const enquiry = await this.findVisible(companyCode, actor, id);
         if (!OPEN_ENQUIRY_STATUSES.includes(enquiry.status)) throw new ConflictException(`${enquiry.code} is ${ENQUIRY_STATUS_LABEL[enquiry.status].toLowerCase()} — no new viewings`);
         const unit = await this.assertUnit(enquiry.buildingId, dto.unitId);
+        const at = zonedInstant(dto.date, dto.time, await this.timeZone(companyCode));
 
         await this.prisma.$transaction(async (tx) => {
             await tx.leaseViewing.create({
-                data: { companyId: enquiry.companyId, enquiryId: id, unitId: unit.id, at: new Date(dto.at), outcome: dto.outcome ?? null, notes: dto.notes || null, createdById: actor.userId, createdByName: actor.name },
+                data: { companyId: enquiry.companyId, enquiryId: id, unitId: unit.id, at, outcome: dto.outcome ?? null, notes: dto.notes || null, createdById: actor.userId, createdByName: actor.name },
             });
             await addEvent(tx, enquiry.companyId, { enquiryId: id }, "VIEWING", `Viewing of ${unit.number}${dto.outcome ? ` — ${dto.outcome.toLowerCase().replace("_", " ")}` : " planned"}`, actor);
             await this.advance(tx, enquiry, "VIEWING", actor);
@@ -236,10 +241,11 @@ export class EnquiriesService {
         const viewing = await this.prisma.leaseViewing.findFirst({ where: { id: viewingId, enquiryId: id }, include: { unit: { select: { number: true } } } });
         if (!viewing) throw new NotFoundException("Viewing not found");
         const unit = await this.assertUnit(enquiry.buildingId, dto.unitId);
-        const changes = diffChanges({ unit: viewing.unit.number, at: viewing.at.toISOString(), outcome: viewing.outcome, notes: viewing.notes }, { unit: unit.number, at: new Date(dto.at).toISOString(), outcome: dto.outcome ?? null, notes: dto.notes || null });
+        const at = zonedInstant(dto.date, dto.time, await this.timeZone(companyCode));
+        const changes = diffChanges({ unit: viewing.unit.number, at: viewing.at.toISOString(), outcome: viewing.outcome, notes: viewing.notes }, { unit: unit.number, at: at.toISOString(), outcome: dto.outcome ?? null, notes: dto.notes || null });
         if (!Object.keys(changes).length) return { ok: true };
         await this.prisma.$transaction(async (tx) => {
-            await tx.leaseViewing.update({ where: { id: viewingId }, data: { unitId: unit.id, at: new Date(dto.at), outcome: dto.outcome ?? null, notes: dto.notes || null } });
+            await tx.leaseViewing.update({ where: { id: viewingId }, data: { unitId: unit.id, at, outcome: dto.outcome ?? null, notes: dto.notes || null } });
             if (changes.outcome) await addEvent(tx, enquiry.companyId, { enquiryId: id }, "VIEWING", `Viewing of ${unit.number}: ${String(dto.outcome ?? "planned").toLowerCase().replace("_", " ")}`, actor);
             await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.leaseEnquiry, entityId: id, entityCode: enquiry.code, summary: `Enquiry ${enquiry.code}: viewing of ${unit.number} updated`, changes, places: [{ buildingId: enquiry.buildingId, unitId: unit.id }] });
         });
@@ -287,6 +293,10 @@ export class EnquiriesService {
     }
 
     // ---------- Private ----------
+
+    private async timeZone(companyCode: string) {
+        return (await this.settings.getSetting(companyCode, "general")).timezone;
+    }
 
     // Building (company + scope), units of it, party, leasing officer → 400 when wrong
     private async checkBody(companyCode: string, actor: Actor, dto: EnquiryDto) {
