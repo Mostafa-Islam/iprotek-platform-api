@@ -145,15 +145,25 @@ model Company {
   facilityUnitBlocks FacilityUnitBlock[]
 
   // Leasing & Contracts module (Step 38)
-  leasableUnits     LeasableUnit[]
-  leaseParties      LeaseParty[]
-  leaseEnquiries    LeaseEnquiry[]
-  leaseViewings     LeaseViewing[]
-  leaseOffers       LeaseOffer[]
-  contracts         Contract[]
-  contractUnits     ContractUnit[]
-  contractDocuments ContractDocument[]
-  leasingEvents     LeasingEvent[]
+  leasableUnits      LeasableUnit[]
+  leaseParties       LeaseParty[]
+  leaseEnquiries     LeaseEnquiry[]
+  leaseViewings      LeaseViewing[]
+  leaseOffers        LeaseOffer[]
+  contracts          Contract[]
+  contractUnits      ContractUnit[]
+  contractDocuments  ContractDocument[]
+  leasingEvents      LeasingEvent[]
+  // Leasing: rent schedule, cheques, deposits (Step 39)
+  rentInstallments   RentInstallment[]
+  rentPayments       RentPayment[]
+  rentAllocations    RentAllocation[]
+  rentCheques        RentCheque[]
+  deposits           Deposit[]
+  depositEntries     DepositEntry[]
+  depositSettlements DepositSettlement[]
+  depositDeductions  DepositDeduction[]
+  rentReceipts       RentReceipt[]
 }
 
 // Building owned by one company
@@ -1879,8 +1889,8 @@ model FacilityUnitBlock {
 
 // ---------- Module "leasing": Leasing & Contracts (Step 38) ----------
 // Enquiry → viewing → offer → approval → contract → signed → move-in (#9), and two kinds of contract (#14):
-// TENANT_LEASE (owner / landlord ↔ tenant) and MANAGEMENT (owner ↔ the FM company). Payments are NOT here:
-// the rent schedule, cheques and deposits (Step 39) and owner invoices (Step 40) will hang off Contract.id.
+// TENANT_LEASE (owner / landlord ↔ tenant) and MANAGEMENT (owner ↔ the FM company). The rent schedule, cheques and
+// deposits (Step 39, at the end of this file) hang off Contract.id; owner invoices (Step 40) will too.
 // THE rules: src/leasing/contracts/lease-rules.ts (overlap, expiry) and leasing-status.ts (the 3 flows).
 
 enum LeaseFurnishing {
@@ -2077,7 +2087,7 @@ model LeaseOffer {
   askingRent       Decimal?              @db.Decimal(12, 2) // copy of the unit's asking rent when submitted (approval rule)
   paymentFrequency LeasePaymentFrequency @default(MONTHLY)
   chequeCount      Int                   @default(12) // post-dated cheques
-  depositAmount    Decimal?              @db.Decimal(12, 2) // security deposit, recorded only
+  depositAmount    Decimal?              @db.Decimal(12, 2) // agreed security deposit (copied to the contract)
   freeMonths       Int                   @default(0) // rent-free months at the start
   startDate        DateTime              @db.Date
   termMonths       Int
@@ -2102,6 +2112,7 @@ model LeaseOffer {
   building Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
   unit     Unit           @relation(fields: [unitId], references: [id], onDelete: NoAction)
   contract Contract?
+  deposit  Deposit? // booking deposit taken on the accepted offer (Step 39)
   events   LeasingEvent[]
 
   @@unique([companyId, code])
@@ -2154,7 +2165,7 @@ model Contract {
   monthlyRent      Decimal?               @db.Decimal(12, 2)
   paymentFrequency LeasePaymentFrequency?
   chequeCount      Int?
-  depositAmount    Decimal?               @db.Decimal(12, 2) // recorded only (Step 39 tracks it)
+  depositAmount    Decimal?               @db.Decimal(12, 2) // agreed security deposit; what is really held = Deposit (Step 39)
   freeMonths       Int                    @default(0)
 
   // Management agreement terms
@@ -2193,6 +2204,12 @@ model Contract {
   units       ContractUnit[] // a tenant lease: exactly one · a management agreement: none = the whole building
   documents   ContractDocument[]
   events      LeasingEvent[]
+
+  // Money of a tenant lease (Step 39) — all NoAction: a contract with money on it is kept as history
+  installments RentInstallment[]
+  rentPayments RentPayment[]
+  rentCheques  RentCheque[]
+  deposit      Deposit? // the security deposit
 
   @@unique([companyId, code])
   @@index([companyId, kind, status])
@@ -2252,6 +2269,7 @@ enum LeasingEventType {
   VIEWING
   DOCUMENT
   NOTE
+  RENT // money (Step 39): schedule, payments, cheques, deposits — sent only with rent.view, never in the unit history
 }
 
 // ONE timeline for enquiries, offers and contracts (exactly one of the three ids is set)
@@ -2275,4 +2293,321 @@ model LeasingEvent {
   @@index([enquiryId, at])
   @@index([offerId, at])
   @@index([contractId, at])
+}
+
+// ---------- Leasing: rent schedule, payments, post-dated cheques, deposits (Step 39) ----------
+// Requirements #12 (cheque status) and #10 (booking deposit). Only TENANT_LEASE contracts have them.
+// Money is never edited: payments are voided, allocations and deposit entries are reversed with a new row (ledger, like
+// PartMovement). paidAmount / heldAmount are running totals written ONLY together with those rows, in the same
+// transaction, after locking the contract row. All amounts QAR.
+
+// DUE → PART_PAID → PAID; WAIVED (office, reason — or settled before the system); CANCELLED (the lease ended first).
+// "Overdue" is computed (arrears-rules.ts), never stored.
+enum RentInstallmentStatus {
+  DUE
+  PART_PAID
+  PAID
+  WAIVED
+  CANCELLED
+}
+
+// One rent period of a lease, made once from the frozen terms (rent-schedule.ts) when the lease is activated
+model RentInstallment {
+  id            String                @id @default(uuid())
+  companyId     String
+  contractId    String
+  number        Int // 1, 2, 3… (cheques received before activation point to it)
+  periodStart   DateTime              @db.Date
+  periodEnd     DateTime              @db.Date // last day included
+  dueDate       DateTime              @db.Date // the first day of the period
+  amount        Decimal               @db.Decimal(12, 2)
+  paidAmount    Decimal               @default(0) @db.Decimal(12, 2) // = sum of its allocations
+  waivedAmount  Decimal               @default(0) @db.Decimal(12, 2) // balance = amount − paid − waived (CANCELLED: 0)
+  status        RentInstallmentStatus @default(DUE)
+  settledBefore Boolean               @default(false) // WAIVED because it was settled before the system (onboarding)
+  note          String? // why it was waived / cancelled
+  closedById    String? // who waived / cancelled it (no relation)
+  closedByName  String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  company     Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract    Contract         @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  allocations RentAllocation[]
+  cheques     RentCheque[]
+
+  @@unique([contractId, number]) // also stops a second "Generate schedule"
+  @@index([companyId, status, dueDate]) // arrears, due this month
+}
+
+enum RentPaymentMethod {
+  CASH
+  BANK_TRANSFER
+  CHEQUE // made only when a cheque is CLEARED
+  CARD
+  DEPOSIT // unpaid rent taken from the security deposit (internal, not collected money)
+}
+
+enum RentPaymentStatus {
+  ACTIVE
+  VOIDED // wrong payment, or its cheque bounced: the allocations are reversed
+}
+
+// Rent received. amount − its allocations = tenant credit (can be applied to other installments later)
+model RentPayment {
+  id             String            @id @default(uuid())
+  companyId      String
+  contractId     String
+  receivedOn     DateTime          @db.Date
+  amount         Decimal           @db.Decimal(12, 2)
+  method         RentPaymentMethod
+  reference      String? // transfer / card reference, cheque number
+  notes          String?
+  status         RentPaymentStatus @default(ACTIVE)
+  chequeId       String?           @unique // the cleared cheque (a cheque pays once)
+  settlementId   String?           @unique // the deposit settlement it came from (method DEPOSIT)
+  voidReason     String?
+  voidedById     String? // no relation
+  voidedByName   String?
+  voidedAt       DateTime?
+  recordedById   String? // no relation
+  recordedByName String
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  company     Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract    Contract           @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  cheque      RentCheque?        @relation(fields: [chequeId], references: [id], onDelete: NoAction)
+  settlement  DepositSettlement? @relation(fields: [settlementId], references: [id], onDelete: NoAction)
+  allocations RentAllocation[]
+  receipt     RentReceipt?
+
+  @@index([companyId, receivedOn])
+  @@index([contractId, receivedOn])
+}
+
+// How much of a payment went to an installment. Never edited: a reversal is a new row with a negative amount
+model RentAllocation {
+  id            String   @id @default(uuid())
+  companyId     String
+  paymentId     String
+  installmentId String
+  amount        Decimal  @db.Decimal(12, 2) // negative = reversed (void, bounce, installment cancelled)
+  note          String? // why it was reversed
+  actorId       String? // no relation
+  actorName     String
+  at            DateTime @default(now())
+
+  company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  payment     RentPayment     @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  installment RentInstallment @relation(fields: [installmentId], references: [id], onDelete: NoAction)
+
+  @@index([paymentId])
+  @@index([installmentId])
+}
+
+// RECEIVED → DEPOSITED → CLEARED / BOUNCED; CLEARED → BOUNCED (late return); BOUNCED → REPLACED;
+// RECEIVED → RETURNED_TO_TENANT / CANCELLED. Flow: cheque-status.ts
+enum RentChequeStatus {
+  RECEIVED
+  DEPOSITED
+  CLEARED
+  BOUNCED
+  REPLACED
+  RETURNED_TO_TENANT
+  CANCELLED
+}
+
+// A post-dated cheque. May be received while the lease is only SIGNED: installmentNumber is set at once, installmentId
+// when the schedule is made (activation). Can't be deposited before that.
+model RentCheque {
+  id                String           @id @default(uuid())
+  companyId         String
+  contractId        String
+  installmentNumber Int // the (first) installment it pays; more than its balance → the next oldest
+  installmentId     String?
+  chequeNumber      String
+  bankName          String
+  drawerName        String // whose account (tenant, company, guarantor)
+  amount            Decimal          @db.Decimal(12, 2)
+  chequeDate        DateTime         @db.Date
+  status            RentChequeStatus @default(RECEIVED)
+  receivedOn        DateTime         @db.Date
+  depositedOn       DateTime?        @db.Date
+  clearedOn         DateTime?        @db.Date
+  bouncedOn         DateTime?        @db.Date
+  bounceReason      String?
+  bankCharge        Decimal?         @db.Decimal(12, 2) // recorded only — not added to what the tenant owes
+  closedOn          DateTime?        @db.Date // returned to the tenant / cancelled on
+  closeNote         String?
+  notes             String?
+  replacesId        String?          @unique // the bounced cheque this one replaces
+  recordedById      String? // no relation
+  recordedByName    String
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  company     Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract    Contract         @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  installment RentInstallment? @relation(fields: [installmentId], references: [id], onDelete: NoAction)
+  replaces    RentCheque?      @relation("RentChequeReplacement", fields: [replacesId], references: [id], onDelete: NoAction)
+  replacedBy  RentCheque?      @relation("RentChequeReplacement")
+  payment     RentPayment? // made when it cleared
+
+  @@index([companyId, status, chequeDate]) // to deposit, bounced, in hand
+  @@index([contractId])
+  @@index([installmentId])
+}
+
+enum DepositKind {
+  BOOKING // on an accepted offer
+  SECURITY // on a contract
+}
+
+enum DepositStatus {
+  HELD
+  MOVED // booking → the contract's security deposit, or old lease → its renewal
+  SETTLED // refunded and / or deducted: nothing held any more
+  FORFEITED // booking deposit kept (the prospect withdrew)
+}
+
+// Money held for a prospect (offer) or a tenant (contract): exactly one of offerId / contractId is set.
+// "Top-up due" on a lease = Contract.depositAmount − heldAmount (computed); more than agreed stays held until settlement.
+model Deposit {
+  id         String        @id @default(uuid())
+  companyId  String
+  kind       DepositKind
+  offerId    String?       @unique
+  contractId String?       @unique
+  heldAmount Decimal       @default(0) @db.Decimal(12, 2) // = sum of its entries, never below 0
+  status     DepositStatus @default(HELD)
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  company     Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  offer       LeaseOffer?         @relation(fields: [offerId], references: [id], onDelete: NoAction)
+  contract    Contract?           @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  entries     DepositEntry[]
+  settlements DepositSettlement[]
+
+  @@index([companyId, status])
+}
+
+enum DepositEntryType {
+  RECEIVED
+  MOVED_IN
+  MOVED_OUT
+  DEDUCTED
+  REFUNDED
+  FORFEITED
+  REVERSED // a wrong receipt voided (rent.approve)
+}
+
+// The deposit ledger: one row per change, never edited
+model DepositEntry {
+  id          String             @id @default(uuid())
+  companyId   String
+  depositId   String
+  type        DepositEntryType
+  amount      Decimal            @db.Decimal(12, 2) // + in, − out
+  onDate      DateTime           @db.Date
+  method      RentPaymentMethod? // received / refunded
+  reference   String?
+  relatedCode String? // moved from / to: OFR-000001, LSE-000001
+  note        String? // reason
+  reversesId  String?            @unique // the RECEIVED entry this one reverses
+  actorId     String? // no relation
+  actorName   String
+  at          DateTime           @default(now())
+
+  company    Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  deposit    Deposit       @relation(fields: [depositId], references: [id], onDelete: Cascade)
+  reverses   DepositEntry? @relation("DepositEntryReversal", fields: [reversesId], references: [id], onDelete: NoAction)
+  reversedBy DepositEntry? @relation("DepositEntryReversal")
+  receipt    RentReceipt?
+
+  @@index([depositId, at])
+}
+
+// REQUESTED → APPROVED (rent.approve, four-eyes setting) / REJECTED → REFUNDED (paid out; the ledger is written here)
+enum DepositSettlementStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+  REFUNDED
+}
+
+// The end of a security deposit: deductions + refund = what is held
+model DepositSettlement {
+  id              String                  @id @default(uuid())
+  companyId       String
+  depositId       String
+  status          DepositSettlementStatus @default(REQUESTED)
+  heldAmount      Decimal                 @db.Decimal(12, 2) // copy when requested
+  deductionTotal  Decimal                 @db.Decimal(12, 2)
+  refundAmount    Decimal                 @db.Decimal(12, 2) // held − deductions
+  notes           String?
+  requestedById   String? // no relation — four-eyes: may not approve it
+  requestedByName String
+  decidedById     String? // no relation
+  decidedByName   String?
+  decidedAt       DateTime?
+  decisionNote    String?
+  refundedOn      DateTime?               @db.Date
+  method          RentPaymentMethod? // null when there is nothing to pay out
+  reference       String?
+  refundedById    String? // no relation
+  refundedByName  String?
+  closedAt        DateTime? // null = open (REQUESTED / APPROVED)
+  createdAt       DateTime                @default(now())
+  updatedAt       DateTime                @updatedAt
+
+  company    Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  deposit    Deposit            @relation(fields: [depositId], references: [id], onDelete: Cascade)
+  deductions DepositDeduction[]
+  payment    RentPayment? // unpaid rent taken from the deposit (method DEPOSIT)
+
+  @@unique([depositId], map: "DepositSettlement_one_open_per_deposit", where: { closedAt: null })
+  @@index([companyId, status])
+}
+
+enum DepositDeductionKind {
+  UNPAID_RENT // also pays the oldest installments
+  DAMAGE
+  CLEANING
+  UTILITIES
+  OTHER
+}
+
+model DepositDeduction {
+  id            String               @id @default(uuid())
+  companyId     String
+  settlementId  String
+  kind          DepositDeductionKind
+  amount        Decimal              @db.Decimal(12, 2)
+  reason        String
+  workOrderCode String? // typed text (WO-000123) — modules never read each other's tables
+
+  company    Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  settlement DepositSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+
+  @@index([settlementId])
+}
+
+// A printable receipt (RCPT-000001): ONE sequence for rent payments and deposits received (exactly one of the two ids).
+// Kept after a void: the page prints it with a VOID stamp.
+model RentReceipt {
+  id             String   @id @default(uuid())
+  companyId      String
+  code           String // RCPT-000001
+  paymentId      String?  @unique
+  depositEntryId String?  @unique
+  payerName      String // copy: tenant / prospect
+  createdAt      DateTime @default(now())
+
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  payment      RentPayment?  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  depositEntry DepositEntry? @relation(fields: [depositEntryId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, code])
 }

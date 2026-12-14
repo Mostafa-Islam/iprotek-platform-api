@@ -11,6 +11,8 @@
  *            unit; moved out / moved to another unit / no resident → only the contract closes ("no longer lives in this unit")
  *          - "Existing tenant": a typed-in lease naming a current Master Tenant makes its tenant party from the resident
  *          - terminate answers { movedOut, message } so the page can say when only the contract closed
+ *          - rent hooks (Step 39): activation generates the schedule after the lock and a renewal takes over the old deposit;
+ *            the end cancels later installments (all in the same transaction)
  *          Run: npm test
  */
 import { BadRequestException, ConflictException } from "@nestjs/common";
@@ -21,7 +23,9 @@ import type { PrismaService } from "../../prisma/prisma.service.js";
 import type { ResidentsService } from "../../residents/residents.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
 import type { OffersService } from "../offers/offers.service.js";
+import type { DepositsService } from "../deposits/deposits.service.js";
 import type { PartiesService } from "../parties/parties.service.js";
+import type { RentLedgerService } from "../rent/rent-ledger.service.js";
 import { createContractSchema } from "./contract.schema.js";
 import { ContractsService } from "./contracts.service.js";
 import type { HoldingsService } from "./holdings.service.js";
@@ -114,6 +118,7 @@ function setup(
             findUnique: track("resident.findUnique", opts.resident ?? null),
         },
         leasingEvent: { create: track("event", null) },
+        $queryRaw: track("lock", []), // lockContract (Step 39)
         $transaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) => work(prisma)),
     };
     const residents = {
@@ -125,6 +130,11 @@ function setup(
         assertUnitFree: vi.fn(async () => void calls.push("holdings.unit")),
         assertManagementFree: vi.fn(async () => void calls.push("holdings.building")),
     };
+    const rent = {
+        generate: vi.fn(async () => (calls.push("rent.generate"), { count: 12, settled: 0 })),
+        closeWithContract: vi.fn(async () => (calls.push("rent.close"), { cancelled: 0, credit: 0, chequesToReturn: 0 })),
+    };
+    const deposits = { moveFromOffer: vi.fn(async () => 0), moveFromRenewed: vi.fn(async () => (calls.push("deposit.move"), 9000)) };
     const audit = { log: vi.fn(async () => undefined) };
     const scopes = { actor: vi.fn(async () => ({ userId: "u-admin", name: "Admin", staffId: null, permissions: ["*"], scope: { kind: "all" } })) };
     const settings = {
@@ -141,8 +151,10 @@ function setup(
         { assertParty: vi.fn(async (_c: string, id: string) => ({ id, code: "PTY-0001", name: "Owner LLC", status: "ACTIVE" })) } as unknown as PartiesService,
         {} as OffersService,
         holdings as unknown as HoldingsService,
+        rent as unknown as RentLedgerService,
+        deposits as unknown as DepositsService,
     );
-    return { service, prisma, residents, holdings, audit, calls };
+    return { service, prisma, residents, holdings, audit, calls, rent, deposits };
 }
 
 // A typed-in lease body ("Existing tenant": no tenant party, the current Master Tenant instead)
@@ -352,5 +364,38 @@ describe("terminate answers what happened", () => {
         const { service } = setup(active(), { resident: { status: "INACTIVE", name: "Ahmed", unitId: UNIT } });
         const result = await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
         expect(result).toEqual({ ok: true, movedOut: false, message: "Terminated on 2026-12-12 — the tenant no longer lives in this unit" });
+    });
+});
+
+describe("rent hooks (Step 39)", () => {
+    it("activation locks the lease, then generates the schedule", async () => {
+        const { service, prisma, rent, deposits, calls } = setup();
+        await service.activate("TNT-0001", "u-admin", "k1", { moveInDate: "2026-12-05" });
+        expect(rent.generate).toHaveBeenCalledWith(prisma, expect.objectContaining({ id: "k1" }), expect.objectContaining({ userId: "u-admin" }));
+        expect(calls.indexOf("lock")).toBeLessThan(calls.indexOf("rent.generate"));
+        expect(deposits.moveFromRenewed).not.toHaveBeenCalled();
+    });
+
+    it("an activated renewal takes over the deposit of the old lease", async () => {
+        const { service, prisma, deposits } = setup(lease({ renewalOfId: "k0" }), {
+            renewed: { id: "k0", code: "LSE-000003", status: "ACTIVE", residentId: "r-1", updatedAt: new Date() },
+            resident: { type: "master_tenant", status: "ACTIVE", unitId: UNIT, name: "Ahmed" },
+        });
+        await service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(deposits.moveFromRenewed).toHaveBeenCalledWith(prisma, expect.objectContaining({ code: "LSE-000003" }), expect.objectContaining({ id: "k1" }), TODAY, expect.anything());
+    });
+
+    it("the end cancels later installments and says so", async () => {
+        const { service, prisma, rent } = setup(lease({ status: "ACTIVE", residentId: null, activatedOn: d("2026-12-01") }));
+        rent.closeWithContract.mockResolvedValueOnce({ cancelled: 11, credit: 0, chequesToReturn: 3 });
+        const result = await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(rent.closeWithContract).toHaveBeenCalledWith(prisma, "k1", "2026-12-12", expect.anything());
+        expect(result.message).toContain("11 later rent installment(s) cancelled, 3 cheque(s) to return to the tenant");
+    });
+
+    it("a management agreement has no rent schedule", async () => {
+        const { service, rent } = setup(lease({ kind: "MANAGEMENT" }));
+        await service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(rent.generate).not.toHaveBeenCalled();
     });
 });

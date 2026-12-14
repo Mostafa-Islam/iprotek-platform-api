@@ -155,6 +155,8 @@ describe("Leasing & Contracts (e2e)", () => {
                 const residentIds = residents.map((r) => r.id);
                 const ids = [...temp.contractIds, ...temp.offerIds, ...temp.enquiryIds, ...temp.partyIds, ...residentIds, place.unitId];
                 await prisma.auditLog.deleteMany({ where: { companyId: imsId, entityId: { in: ids } } });
+                // Step 39: activation made a rent schedule (NoAction → before the contracts)
+                await prisma.rentInstallment.deleteMany({ where: { contractId: { in: temp.contractIds } } });
                 await prisma.contract.deleteMany({ where: { id: { in: temp.contractIds } } });
                 await prisma.leaseOffer.deleteMany({ where: { id: { in: temp.offerIds } } });
                 await prisma.leaseEnquiry.deleteMany({ where: { id: { in: temp.enquiryIds } } });

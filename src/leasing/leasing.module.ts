@@ -8,7 +8,10 @@
  *          Imports only CORE modules — never another module (CLAUDE.md §3.1): Residents (the Master Tenant, stays, lease
  *          dates — ONE copy of the rules), Settings (time zone, the "leasing" key), Auth (data scope), Storage (documents),
  *          History (this module registers its source there).
- *          Every controller has @RequireModule("leasing"). Payments (rent schedule, cheques, deposits) = Step 39.
+ *          Step 39 (requirements #12 cheques, #10 deposits): rent schedule + payments + receipts (rent/), post-dated cheques
+ *          (cheques/), booking and security deposits (deposits/), their dashboard sections and reports (permissions rent.*).
+ *          RentLedgerService is the only place that changes rent money; owner invoices = Step 40.
+ *          Every controller has @RequireModule("leasing").
  */
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
@@ -23,6 +26,16 @@ import { ContractDocumentsController } from "./documents/contract-documents.cont
 import { ContractDocumentsService } from "./documents/contract-documents.service.js";
 import { LeasingDashboardController } from "./dashboard/leasing-dashboard.controller.js";
 import { LeasingDashboardService } from "./dashboard/leasing-dashboard.service.js";
+import { RentDashboardService } from "./dashboard/rent-dashboard.service.js";
+import { ChequesController } from "./cheques/cheques.controller.js";
+import { ChequesService } from "./cheques/cheques.service.js";
+import { DepositsController } from "./deposits/deposits.controller.js";
+import { DepositsService } from "./deposits/deposits.service.js";
+import { RentLedgerService } from "./rent/rent-ledger.service.js";
+import { RentController } from "./rent/rent.controller.js";
+import { RentService } from "./rent/rent.service.js";
+import { RentReportsController } from "./rent/reports/rent-reports.controller.js";
+import { RentReportsService } from "./rent/reports/rent-reports.service.js";
 import { LeasingHistorySource } from "./history/leasing-history.source.js";
 import { LeasingReportsController } from "./reports/leasing-reports.controller.js";
 import { LeasingReportsService } from "./reports/leasing-reports.service.js";
@@ -37,7 +50,20 @@ import { LeasingController } from "./units/leasing.controller.js";
 
 @Module({
     imports: [ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule],
-    controllers: [LeasingController, PartiesController, EnquiriesController, OffersController, ContractsController, ContractDocumentsController, LeasingDashboardController, LeasingReportsController],
+    controllers: [
+        LeasingController,
+        PartiesController,
+        EnquiriesController,
+        OffersController,
+        ContractsController,
+        ContractDocumentsController,
+        RentController, // Step 39
+        ChequesController,
+        DepositsController,
+        LeasingDashboardController,
+        LeasingReportsController,
+        RentReportsController,
+    ],
     providers: [
         LeasableUnitsService,
         PartiesService,
@@ -46,6 +72,12 @@ import { LeasingController } from "./units/leasing.controller.js";
         HoldingsService, // THE overlap check (offers + contracts)
         ContractsService,
         ContractDocumentsService,
+        RentLedgerService, // THE rent money writes (Step 39)
+        RentService,
+        ChequesService,
+        DepositsService,
+        RentDashboardService,
+        RentReportsService,
         LeasingDashboardService, // home dashboard widgets (Step 38c)
         LeasingReportsService, // occupancy, lease expiry, pipeline (Step 38c)
         LeasingHistorySource, // unit / building history (registers itself in the core HistoryRegistry)

@@ -13,13 +13,15 @@
  *          - submit / approve / accept lock the unit and re-check overlaps (HoldingsService → 409)
  *          - status changes are conditional (status + updatedAt → 409 when changed meanwhile)
  *          - every change: a LeasingEvent + ONE audit row, place = the building + the unit
+ *          - booking deposit (Step 39, deposits.service.ts): taken on an ACCEPTED offer; withdrawing the offer leaves it "to
+ *            refund" (refund / forfeit); an offer with a deposit can't be deleted; money lines need rent.view
  */
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import type { LeaseOfferStatus, Prisma } from "../../generated/prisma/client.js";
 import { diffChanges } from "../../audit/audit-redact.js";
 import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
-import { DataScopeService, type Actor } from "../../auth/data-scope.js";
+import { actorCan, DataScopeService, type Actor } from "../../auth/data-scope.js";
 import { withCodeRetry } from "../../common/codes.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
@@ -68,7 +70,7 @@ export class OffersService {
         const actor = await this.scopes.actor(userId);
         const today = await this.today(companyCode);
         const offer = await this.findVisible(companyCode, actor, id);
-        const events = await this.prisma.leasingEvent.findMany({ where: { offerId: id }, orderBy: { at: "desc" }, take: 200 });
+        const events = await this.prisma.leasingEvent.findMany({ where: { offerId: id, ...(actorCan(actor, "rent.view") ? {} : { type: { not: "RENT" as const } }) }, orderBy: { at: "desc" }, take: 200 });
         return { ...toRow(offer, today, actor), events: events.map((e) => ({ id: e.id, type: e.type, message: e.message, actorName: e.actorName, at: e.at })) };
     }
 
@@ -216,6 +218,7 @@ export class OffersService {
         if (offer.contract || !["DRAFT", "WITHDRAWN", "REJECTED", "EXPIRED"].includes(offer.status)) {
             throw new ConflictException(`${offer.code} is ${OFFER_STATUS_LABEL[offer.status].toLowerCase()} — it is kept as history (withdraw it instead)`);
         }
+        if (await this.prisma.deposit.count({ where: { offerId: id } })) throw new ConflictException(`${offer.code} had a booking deposit — it is kept as history`);
         await this.prisma.$transaction(async (tx) => {
             await tx.leaseOffer.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.leaseOffer, entityId: id, entityCode: offer.code, summary: `Deleted offer ${offer.code} (${offer.unit.number})`, places: [{ buildingId: offer.buildingId, unitId: offer.unitId }] });

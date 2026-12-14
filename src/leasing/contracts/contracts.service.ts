@@ -32,6 +32,10 @@
  *          - status changes are conditional (status + updatedAt → 409 when changed meanwhile)
  *          - data scope: assigned = my buildings; own = contracts I created (outside → 404)
  *          - every change: a LeasingEvent + ONE audit row, places = the building + the unit(s)
+ *          - rent (Step 39), in the SAME transaction: create from an offer → its booking deposit becomes the security deposit;
+ *            activate → the rent schedule is generated (cheques received before are linked) and a renewal takes over the
+ *            deposit of the old lease; terminate / close as expired → later installments are cancelled. Money lines of the
+ *            timeline (type RENT) are sent only with rent.view. A contract with money on it can't be deleted (409)
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { Contract, ContractStatus, Prisma } from "../../generated/prisma/client.js";
@@ -48,8 +52,12 @@ import { ResidentsService } from "../../residents/residents.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { addEvent, contractListWhere, contractScopeFilter, nextLeasingCode, plain, toDateCol, toNum, type Tx } from "../leasing-scope.js";
 import { CONTRACT_STATUS_LABEL, contractMoveProblem } from "../leasing-status.js";
+import { DepositsService } from "../deposits/deposits.service.js";
 import { OffersService } from "../offers/offers.service.js";
 import { PartiesService } from "../parties/parties.service.js";
+import { qar } from "../rent/money.js";
+import { RentLedgerService } from "../rent/rent-ledger.service.js";
+import { lockContract } from "../rent/rent-scope.js";
 import type {
     ActivateContractDto,
     ContractFilterDto,
@@ -99,6 +107,8 @@ export class ContractsService {
         private readonly parties: PartiesService,
         private readonly offers: OffersService,
         private readonly holdings: HoldingsService,
+        private readonly rent: RentLedgerService, // Step 39: the schedule (activate / end)
+        private readonly deposits: DepositsService, // Step 39: booking → security deposit, old lease → renewal
     ) { }
 
     // ---------- Reads ----------
@@ -119,7 +129,8 @@ export class ContractsService {
         const actor = await this.scopes.actor(userId);
         const today = await this.today(companyCode);
         const contract = await this.findVisible(companyCode, actor, id);
-        const events = await this.prisma.leasingEvent.findMany({ where: { contractId: id }, orderBy: { at: "desc" }, take: 300 });
+        // Money lines only with rent.view (the timeline itself needs only leasing.view)
+        const events = await this.prisma.leasingEvent.findMany({ where: { contractId: id, ...(actorCan(actor, "rent.view") ? {} : { type: { not: "RENT" as const } }) }, orderBy: { at: "desc" }, take: 300 });
         const documents = actorCan(actor, "contract-documents.view")
             ? await this.prisma.contractDocument.findMany({
                   where: { contractId: id },
@@ -190,6 +201,8 @@ export class ContractsService {
             createdByName: actor.name,
         };
 
+        const today = await this.today(companyCode);
+
         return withCodeRetry(() =>
             this.prisma.$transaction(async (tx) => {
                 await this.holdings.assertUnitFree(tx, { unitId: unit.id, unitNumber: unit.number, startDate, endDate }, { offerId: offer?.id });
@@ -197,6 +210,9 @@ export class ContractsService {
                 const code = await nextLeasingCode((a) => tx.contract.findFirst(a), unit.companyId, "LSE-", 6);
                 const contract = await tx.contract.create({ data: { ...data, tenantPartyId, code, units: { create: { companyId: unit.companyId, unitId: unit.id } } }, select: { id: true, code: true } });
                 if (offer) await this.offers.markContracted(tx, offer, contract.code, actor);
+                // The booking deposit of the offer becomes this lease's security deposit
+                const moved = offer ? await this.deposits.moveFromOffer(tx, offer, contract, today, actor) : 0;
+                if (moved) await addEvent(tx, unit.companyId, { contractId: contract.id }, "RENT", `Booking deposit ${qar(moved)} of ${offer!.code} moved to the security deposit`, actor);
                 await addEvent(tx, unit.companyId, { contractId: contract.id }, "CREATED", `Lease drafted for ${unit.number}${offer ? ` from offer ${offer.code}` : ""} (${startDate} → ${endDate})`, actor);
                 await this.audit.log(tx, {
                     companyId: unit.companyId,
@@ -415,6 +431,14 @@ export class ContractsService {
                 }
             }
             if (renewed) await this.closeRenewed(tx, c, renewed, actor);
+            if (c.kind === "TENANT_LEASE") {
+                // Rent (Step 39): the schedule from the frozen terms, and the deposit the old lease holds
+                await lockContract(tx, c.id);
+                const schedule = await this.rent.generate(tx, c, actor);
+                how += ` — rent schedule: ${schedule.count} installment(s)`;
+                const moved = renewed ? await this.deposits.moveFromRenewed(tx, renewed, c, today, actor) : 0;
+                if (moved) await addEvent(tx, c.companyId, { contractId: c.id }, "RENT", `Security deposit ${qar(moved)} taken over from ${renewed!.code}`, actor);
+            }
             return { data: { activatedOn: toDateCol(moveIn), residentId }, message: `Activated (${c.kind === "TENANT_LEASE" ? "moved in" : "started"} ${moveIn})${how}` };
         });
         return { ok: true, residentId, warnings };
@@ -542,6 +566,9 @@ export class ContractsService {
         if (!["DRAFT", "CANCELLED"].includes(c.status)) throw new ConflictException(`${c.code} is ${CONTRACT_STATUS_LABEL[c.status].toLowerCase()} — it is kept as history`);
         if (c.offerId) throw new ConflictException(`${c.code} was made from offer ${c.offer?.code} — cancel it instead`);
         if (c.renewal) throw new ConflictException(`${c.code} has a renewal (${c.renewal.code}) — delete that first`);
+        // Money on it (a deposit or cheques taken before it was cancelled) is kept as history
+        const money = (await this.prisma.deposit.count({ where: { contractId: id } })) + (await this.prisma.rentCheque.count({ where: { contractId: id } }));
+        if (money) throw new ConflictException(`${c.code} has a deposit or cheques — it is kept as history`);
         const files = await this.prisma.contractDocument.findMany({ where: { contractId: id }, select: { storedName: true } });
         await this.prisma.$transaction(async (tx) => {
             await tx.contract.delete({ where: { id } });
@@ -588,6 +615,12 @@ export class ContractsService {
                 } else {
                     how = " — the tenant no longer lives in this unit";
                 }
+                // Rent (Step 39): what is due after the end day is cancelled (the running period stays due)
+                await lockContract(tx, c.id);
+                const rent = await this.rent.closeWithContract(tx, c.id, endedOn, actor);
+                if (rent.cancelled) how += ` — ${rent.cancelled} later rent installment(s) cancelled`;
+                if (rent.chequesToReturn) how += `, ${rent.chequesToReturn} cheque(s) to return to the tenant`;
+                if (rent.credit) await addEvent(tx, c.companyId, { contractId: c.id }, "RENT", `${qar(rent.credit)} paid for the cancelled installments is kept as tenant credit`, actor);
             }
             const label = to === "TERMINATED" ? "Terminated" : "Closed as expired";
             message = `${label} on ${endedOn}${how}`;

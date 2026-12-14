@@ -55,6 +55,9 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
     leasing: {
         leasing: ALL,
         "contract-documents": ["view", "edit"],
+        // Rent schedule, payments, cheques, deposits (Step 39). create = receive money / cheques · edit = cheque steps, ask for a
+        // refund, pay it out · approve = void, waive, forfeit, approve refunds
+        rent: ["view", "create", "edit", "approve", "export"],
     },
     reports: { reports: ["view", "export"] },
     audit: { "audit-log": ["view", "export"] },

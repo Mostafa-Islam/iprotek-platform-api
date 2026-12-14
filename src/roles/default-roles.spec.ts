@@ -88,6 +88,10 @@ describe("default roles", () => {
         expect(role("Auditor")).toEqual(expect.arrayContaining(["leasing.view", "leasing.export"]));
         expect(role("Auditor")).not.toContain("leasing.approve");
         expect(role("Auditor").some((p) => p.startsWith("contract-documents."))).toBe(false);
+        // Rent, cheques and deposits (Step 39): the same split
+        for (const p of ["rent.view", "rent.create", "rent.edit", "rent.approve", "rent.export"]) expect(role("Partial Access Admin")).toContain(p);
+        expect(role("Auditor").filter((p) => p.startsWith("rent."))).toEqual(["rent.view", "rent.export"]);
+        for (const name of ["Technician", "Requester"]) expect(role(name).some((p) => p.startsWith("rent."))).toBe(false);
         for (const name of ["Technician", "Requester"]) expect(role(name).some((p) => p.startsWith("leasing.") || p.startsWith("contract-documents."))).toBe(false);
         expect(DEFAULT_ROLES.flatMap((r) => r.permissions).some((p) => p.startsWith("leases.") || p.startsWith("tenant-requests."))).toBe(false);
     });

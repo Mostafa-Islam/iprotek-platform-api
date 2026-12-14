@@ -41,6 +41,13 @@
  *          offer starting in 10 days, 1 draft) and 2 management agreements (MGT-0001 Pearl Tower whole building 8 %, MGT-0002
  *          Lusail levels 01–02 fixed QAR). The terminated lease never uses the resident login's unit or a unit with
  *          appointments / facility bookings.
+ *          Rent, cheques, deposits (Step 39, seedRent — made with the app's own RentLedgerService): schedules on the 4 active
+ *          leases + the renewed and the terminated one; LSE-000001 = 12 cheques (cleared, 1 deposited, 1 bounced + replaced, the
+ *          rest in hand); LSE-000002 = bank transfers (2 late), 1 part-paid, 1 bounced cheque not settled, 1 unpaid → overdue in
+ *          three age groups; LSE-000003 paid; LSE-000005 (renewal) took over the old deposit → QAR 400 top-up due, its first
+ *          rent is late; LSE-000006 (terminated) = deposit settled (unpaid rent + cleaning deducted, the rest refunded);
+ *          LSE-000007 (signed) = its booking deposit moved to the security deposit + 12 cheques waiting for the activation; the
+ *          accepted offer holds a booking deposit of QAR 2,000.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -62,6 +69,10 @@ import { addDays, indexOnOrAfter, isoDate, occurrence, type FrequencyUnit } from
 import { applyMove, UNIT_LABEL, type StockLevels, type StockMove } from "../src/maintenance/parts/stock-math.js";
 import { zonedMidnight } from "../src/common/time-zone.js";
 import { dayText } from "../src/maintenance/dlp-periods/dlp-rules.js";
+import { allocateOldestFirst } from "../src/leasing/rent/allocation.js";
+import { LEASE_SELECT, RentLedgerService, termsOfLease } from "../src/leasing/rent/rent-ledger.service.js";
+import { rentSchedule } from "../src/leasing/rent/rent-schedule.js";
+import type { PrismaService } from "../src/prisma/prisma.service.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -118,6 +129,197 @@ function buildLevels(b: BuildingSeed) {
     return levels;
 }
 
+// ---------- Rent, cheques, deposits (Step 39) ----------
+// The leases of seedLeasing by code. Schedules, payments and receipts go through the app's own RentLedgerService, so the paid
+// amounts, statuses and allocations are exactly what the app would write. Dates are relative to today in Doha.
+
+async function seedRent(companyId: string) {
+    const today = dohaToday();
+    const day = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
+    const notAfterToday = (iso: string) => (iso > today ? today : iso);
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const tech = await prisma.user.findFirstOrThrow({ where: { companyId, email: "rajesh.kumar@ims.qa" }, select: { id: true, name: true } });
+    const who = { userId: admin.id, name: admin.name };
+    const ledger = new RentLedgerService(prisma as unknown as PrismaService);
+
+    const lease = (no: number) => prisma.contract.findFirstOrThrow({ where: { companyId, code: `LSE-${String(no).padStart(6, "0")}` }, select: LEASE_SELECT });
+    type Lease = Awaited<ReturnType<typeof lease>>;
+    const line = (contractId: string, message: string, at: string) => prisma.leasingEvent.create({ data: { companyId, contractId, type: "RENT", message, at: new Date(`${notAfterToday(at)}T07:00:00.000Z`), actorId: admin.id, actorName: admin.name } });
+
+    // The schedule of a lease; returns its rows with their ids
+    const schedule = async (l: Lease) => {
+        const { count } = await ledger.generate(prisma, l, who);
+        await line(l.id, `Rent schedule generated: ${count} installment(s)`, l.startDate.toISOString().slice(0, 10));
+        const rows = await prisma.rentInstallment.findMany({ where: { contractId: l.id }, orderBy: { number: "asc" } });
+        return rows.map((r) => ({ id: r.id, number: r.number, due: r.dueDate.toISOString().slice(0, 10), amount: Number(r.amount) }));
+    };
+    type Installment = Awaited<ReturnType<typeof schedule>>[number];
+
+    // One installment paid "late" days after its due date
+    const pay = async (l: Lease, i: Installment, late: number, method: "BANK_TRANSFER" | "CASH" | "CARD" | "CHEQUE", over: { amount?: number; reference?: string; chequeId?: string } = {}) => {
+        const amount = over.amount ?? i.amount;
+        const on = notAfterToday(plusDays(i.due, late));
+        const paid = await ledger.pay(
+            prisma,
+            l,
+            { receivedOn: on, amount, method, reference: over.reference ?? (method === "BANK_TRANSFER" ? `TRF-${i.due.replaceAll("-", "")}` : null), chequeId: over.chequeId, payerName: l.tenantParty?.name ?? "Tenant" },
+            [{ installmentId: i.id, amount }],
+            who,
+        );
+        await line(l.id, `QAR ${amount} received for installment ${i.number} — receipt ${paid.receipt!.code}`, on);
+    };
+
+    // One cheque of the register
+    let chequeNo = 410200;
+    const cheque = (l: Lease, i: { id?: string; number: number; due: string; amount: number }, status: "RECEIVED" | "DEPOSITED" | "CLEARED" | "BOUNCED" | "REPLACED", over: Partial<Prisma.RentChequeUncheckedCreateInput> = {}) =>
+        prisma.rentCheque.create({
+            data: {
+                companyId,
+                contractId: l.id,
+                installmentNumber: i.number,
+                installmentId: i.id ?? null,
+                chequeNumber: String(++chequeNo),
+                bankName: "Qatar National Bank",
+                drawerName: l.tenantParty?.name ?? "Tenant",
+                amount: i.amount,
+                chequeDate: day(i.due),
+                status,
+                receivedOn: day(notAfterToday(l.startDate.toISOString().slice(0, 10))),
+                depositedOn: status === "RECEIVED" ? null : day(i.due),
+                clearedOn: status === "CLEARED" ? day(notAfterToday(plusDays(i.due, 2))) : null,
+                bouncedOn: status === "BOUNCED" || status === "REPLACED" ? day(notAfterToday(plusDays(i.due, 3))) : null,
+                bounceReason: status === "BOUNCED" || status === "REPLACED" ? "Insufficient funds" : null,
+                bankCharge: status === "BOUNCED" || status === "REPLACED" ? 150 : null,
+                recordedById: admin.id,
+                recordedByName: admin.name,
+                ...over,
+            },
+            select: { id: true, chequeNumber: true },
+        });
+
+    // ---------- Deposits: one ledger row = one entry + the running total ----------
+    const entry = async (depositId: string, type: "RECEIVED" | "MOVED_IN" | "MOVED_OUT" | "DEDUCTED" | "REFUNDED", amount: number, on: string, over: Partial<Prisma.DepositEntryUncheckedCreateInput> = {}) => {
+        await prisma.deposit.update({ where: { id: depositId }, data: { heldAmount: { increment: amount } } });
+        return prisma.depositEntry.create({ data: { companyId, depositId, type, amount, onDate: day(notAfterToday(on)), actorId: admin.id, actorName: admin.name, at: new Date(`${notAfterToday(on)}T07:00:00.000Z`), ...over }, select: { id: true } });
+    };
+    const received = async (depositId: string, amount: number, on: string, payer: string) => {
+        const e = await entry(depositId, "RECEIVED", amount, on, { method: "BANK_TRANSFER", reference: `DEP-${on.replaceAll("-", "")}` });
+        await ledger.receipt(prisma, companyId, { depositEntryId: e.id }, payer);
+    };
+    const security = async (l: Lease, amount: number, on: string) => {
+        const deposit = await prisma.deposit.create({ data: { companyId, kind: "SECURITY", contractId: l.id }, select: { id: true } });
+        if (amount) await received(deposit.id, amount, on, l.tenantParty?.name ?? "Tenant");
+        return deposit.id;
+    };
+    const startOf = (l: Lease) => l.startDate.toISOString().slice(0, 10);
+
+    // ---------- LSE-000001: 12 cheques in every state ----------
+    const one = await lease(1);
+    await security(one, Number(one.depositAmount), startOf(one));
+    const oneRows = await schedule(one);
+    const dueOne = oneRows.filter((i) => i.due <= today).length; // about 8 by now
+    for (const i of oneRows) {
+        if (i.number < dueOne - 1) {
+            const c = await cheque(one, i, "CLEARED");
+            await pay(one, i, 2, "CHEQUE", { reference: c.chequeNumber, chequeId: c.id });
+        } else if (i.number === dueOne - 1) {
+            // Bounced, replaced by a new cheque to deposit in 3 days → this month's rent is late until it clears
+            const bounced = await cheque(one, i, "REPLACED");
+            await cheque(one, i, "RECEIVED", { replacesId: bounced.id, chequeDate: day(plusDays(today, 3)), receivedOn: day(notAfterToday(plusDays(i.due, 6))) });
+            await line(one.id, `Cheque ${bounced.chequeNumber} bounced: Insufficient funds — replaced`, plusDays(i.due, 6));
+        } else {
+            await cheque(one, i, i.number === dueOne ? "DEPOSITED" : "RECEIVED");
+        }
+    }
+
+    // ---------- LSE-000002: bank transfers, some late; part-paid, a bounced cheque, unpaid ----------
+    const two = await lease(2);
+    await security(two, Number(two.depositAmount), startOf(two));
+    const twoRows = await schedule(two);
+    const dueTwo = twoRows.filter((i) => i.due <= today).length; // about 11 by now
+    for (const i of twoRows.slice(0, dueTwo)) {
+        const left = dueTwo - i.number; // 0 = the latest one
+        if (left > 2) await pay(two, i, i.number === 3 ? 12 : i.number === 6 ? 20 : 1, "BANK_TRANSFER");
+        else if (left === 2) await pay(two, i, 9, "CASH", { amount: 5000 });
+        else if (left === 1) {
+            const c = await cheque(two, i, "BOUNCED", { bankName: "Commercial Bank of Qatar" });
+            await line(two.id, `Cheque ${c.chequeNumber} bounced: Insufficient funds`, plusDays(i.due, 3));
+        }
+    }
+
+    // ---------- LSE-000003: always paid ----------
+    const three = await lease(3);
+    await security(three, Number(three.depositAmount), startOf(three));
+    for (const i of (await schedule(three)).filter((r) => r.due <= today)) await pay(three, i, 0, i.number % 2 ? "CARD" : "BANK_TRANSFER");
+
+    // ---------- LSE-000004 (renewed) → LSE-000005 (its renewal): the deposit moved over, QAR 400 top-up due ----------
+    const old = await lease(4);
+    const oldDeposit = await security(old, Number(old.depositAmount), startOf(old));
+    for (const i of await schedule(old)) await pay(old, i, i.number % 5 === 0 ? 8 : 1, "BANK_TRANSFER");
+    const renewal = await lease(5);
+    await schedule(renewal); // its first rent isn't paid → overdue
+    const moved = Number(old.depositAmount);
+    const renewalDeposit = await security(renewal, 0, startOf(renewal));
+    await entry(oldDeposit, "MOVED_OUT", -moved, startOf(renewal), { relatedCode: renewal.code });
+    await prisma.deposit.update({ where: { id: oldDeposit }, data: { status: "MOVED" } });
+    await entry(renewalDeposit, "MOVED_IN", moved, startOf(renewal), { relatedCode: old.code });
+    await line(renewal.id, `Security deposit QAR ${moved} taken over from ${old.code}`, startOf(renewal));
+
+    // ---------- LSE-000006 (terminated): later rent cancelled, deposit settled ----------
+    const ended = await lease(6);
+    const endedOn = ended.endedOn!.toISOString().slice(0, 10);
+    const held = Number(ended.depositAmount);
+    const endedDeposit = await security(ended, held, startOf(ended));
+    const endedRows = (await schedule(ended)).filter((r) => r.due <= endedOn);
+    for (const i of endedRows) await pay(ended, i, 1, "BANK_TRANSFER", i === endedRows.at(-1) ? { amount: 8000 } : {}); // QAR 800 short at the end
+    await ledger.closeWithContract(prisma, ended.id, endedOn, who);
+    const settledOn = notAfterToday(plusDays(endedOn, 7));
+    const unpaid = (await ledger.openInstallments(prisma, ended.id)).reduce((a, i) => a + i.balance, 0);
+    const deductions = [
+        { kind: "UNPAID_RENT" as const, amount: unpaid, reason: "Rest of the last month" },
+        { kind: "CLEANING" as const, amount: 600, reason: "Deep cleaning after the move-out" },
+    ];
+    const deducted = deductions.reduce((a, x) => a + x.amount, 0);
+    const settlement = await prisma.depositSettlement.create({
+        data: {
+            companyId, depositId: endedDeposit, status: "REFUNDED", heldAmount: held, deductionTotal: deducted, refundAmount: held - deducted,
+            requestedById: tech.id, requestedByName: tech.name, decidedById: admin.id, decidedByName: admin.name, decidedAt: day(settledOn), decisionNote: "Checked with the move-out report",
+            refundedOn: day(settledOn), method: "BANK_TRANSFER", reference: "REF-0006", refundedById: admin.id, refundedByName: admin.name, closedAt: day(settledOn),
+            deductions: { create: deductions.map((x) => ({ companyId, ...x })) },
+        },
+        select: { id: true },
+    });
+    for (const x of deductions) await entry(endedDeposit, "DEDUCTED", -x.amount, settledOn, { note: x.reason });
+    await ledger.pay(prisma, ended, { receivedOn: settledOn, amount: unpaid, method: "DEPOSIT", notes: "Unpaid rent taken from the security deposit", settlementId: settlement.id, payerName: ended.tenantParty?.name ?? "Tenant" }, allocateOldestFirst(unpaid, await ledger.openInstallments(prisma, ended.id)).lines, who);
+    await entry(endedDeposit, "REFUNDED", -(held - deducted), settledOn, { method: "BANK_TRANSFER", reference: "REF-0006" });
+    await prisma.deposit.update({ where: { id: endedDeposit }, data: { status: "SETTLED" } });
+    await line(ended.id, `Deposit settled: QAR ${held - deducted} refunded, QAR ${deducted} deducted`, settledOn);
+
+    // ---------- LSE-000007 (signed): booking deposit moved, cheques waiting for the activation ----------
+    const signed = await lease(7);
+    const contracted = await prisma.leaseOffer.findFirstOrThrow({ where: { companyId, status: "CONTRACTED" }, select: { id: true, code: true, enquiry: { select: { prospectName: true } } } });
+    const booking = await prisma.deposit.create({ data: { companyId, kind: "BOOKING", offerId: contracted.id }, select: { id: true } });
+    await received(booking.id, 2000, plusDays(today, -8), contracted.enquiry.prospectName);
+    const signedDeposit = await security(signed, 0, today);
+    await entry(booking.id, "MOVED_OUT", -2000, plusDays(today, -3), { relatedCode: signed.code });
+    await prisma.deposit.update({ where: { id: booking.id }, data: { status: "MOVED" } });
+    await entry(signedDeposit, "MOVED_IN", 2000, plusDays(today, -3), { relatedCode: contracted.code });
+    await line(signed.id, `Booking deposit QAR 2000 of ${contracted.code} moved to the security deposit`, plusDays(today, -3));
+    for (const r of rentSchedule(termsOfLease(signed))) await cheque(signed, { number: r.number, due: r.dueDate, amount: r.amount }, "RECEIVED", { receivedOn: day(plusDays(today, -2)), bankName: "Doha Bank" });
+
+    // ---------- The accepted offer: a booking deposit held ----------
+    const accepted = await prisma.leaseOffer.findFirstOrThrow({ where: { companyId, status: "ACCEPTED" }, select: { id: true, enquiry: { select: { prospectName: true } } } });
+    const acceptedDeposit = await prisma.deposit.create({ data: { companyId, kind: "BOOKING", offerId: accepted.id }, select: { id: true } });
+    await received(acceptedDeposit.id, 2000, plusDays(today, -5), accepted.enquiry.prospectName);
+
+    return {
+        installments: await prisma.rentInstallment.count({ where: { companyId } }),
+        payments: await prisma.rentPayment.count({ where: { companyId } }),
+        cheques: await prisma.rentCheque.count({ where: { companyId } }),
+        deposits: await prisma.deposit.count({ where: { companyId } }),
+    };
+}
+
 async function main() {
     // Safety check: the permission list lives in two places (front + API) — CLAUDE.md §6.8
     const unknown = unknownDefaultPermissions();
@@ -132,6 +334,11 @@ async function main() {
         const where = { company: { code } };
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
+        // Rent (Step 39): money points to contracts / offers (NoAction) → before them (allocations, entries, receipts cascade)
+        await prisma.rentPayment.deleteMany({ where });
+        await prisma.rentCheque.deleteMany({ where });
+        await prisma.rentInstallment.deleteMany({ where });
+        await prisma.deposit.deleteMany({ where });
         // Leasing (Step 38): contracts → offers → enquiries → parties point to units / buildings / residents (NoAction)
         await prisma.contract.deleteMany({ where });
         await prisma.leaseOffer.deleteMany({ where });
@@ -274,6 +481,7 @@ async function main() {
     const dlp = await seedDlp(company.id, resident);
     const fac = await seedFacilities(company.id, resident);
     const leasing = await seedLeasing(company.id, resident);
+    const rent = await seedRent(company.id);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -290,6 +498,7 @@ async function main() {
             `${leasing.leases} tenant leases (one ending in 45 days, one renewed, one terminated, one signed from an offer, one draft), ` +
             `${leasing.agreements} management agreements, leasing data on ${leasing.units} units`,
     );
+    console.log(`Rent (Step 39): ${rent.installments} installments, ${rent.payments} payments, ${rent.cheques} cheques, ${rent.deposits} deposits (1 top-up due, 1 settled, 1 booking deposit)`);
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------

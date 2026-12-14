@@ -10,6 +10,7 @@
  *                            joint inspection required before "rectified".
  *          - "leasing"     → Leasing & Contracts (Step 38): offer approval mode, four-eyes, default term / notice /
  *                            deposit / cheques, registration required to activate, offer validity.
+ *          - "rent"        → Rent, cheques and deposits (Step 39, module "leasing"): grace days, bounced cheque fee, refund four-eyes.
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -151,6 +152,16 @@ const LEASING_DEFAULTS: z.infer<typeof leasingSchema> = {
     offerValidDays: 7,
 };
 
+// ---------- "rent" (Step 39, module "leasing") ----------
+
+const rentSchema = z.object({
+    graceDays: z.int("Whole days").min(0, "0 or more").max(30, "At most 30 days"), // late only after due date + N days
+    bouncedChequeFee: z.number("Enter an amount").min(0, "0 or more").max(100_000, "Too large").multipleOf(0.01, "At most 2 decimals"), // default bank charge, recorded only
+    refundFourEyes: z.boolean(), // who asks for a deposit refund can't approve it
+});
+
+const RENT_DEFAULTS: z.infer<typeof rentSchema> = { graceDays: 5, bouncedChequeFee: 0, refundFourEyes: true };
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
@@ -159,6 +170,7 @@ export const SETTINGS = {
     "work-orders": { schema: workOrdersSchema, defaults: WORK_ORDER_DEFAULTS, module: "maintenance" },
     defects: { schema: defectsSchema, defaults: DEFECT_DEFAULTS, module: "maintenance" },
     leasing: { schema: leasingSchema, defaults: LEASING_DEFAULTS, module: "leasing" },
+    rent: { schema: rentSchema, defaults: RENT_DEFAULTS, module: "leasing" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

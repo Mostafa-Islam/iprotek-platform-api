@@ -65,6 +65,9 @@ export const AUDIT_ENTITY = {
     leaseEnquiry: "lease-enquiry",
     leaseOffer: "lease-offer",
     contract: "contract", // tenant leases + owner management agreements
+    rentPayment: "rent-payment", // Step 39 (entityCode = the receipt)
+    rentCheque: "rent-cheque", // entityCode = the cheque number
+    leaseDeposit: "lease-deposit", // booking / security deposits (entityCode = the offer / lease)
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)
