@@ -61,7 +61,7 @@ export function partyScopeFilter(actor: Actor): Prisma.LeasePartyWhereInput {
 // ---------- Contracts list / dashboard / reports ----------
 
 // Contracts whose (planned) end date is in a range — the planned end (notice) wins when there is one
-const effectiveEndIn = (range: Prisma.DateTimeFilter): Prisma.ContractWhereInput => ({
+export const effectiveEndIn = (range: Prisma.DateTimeFilter): Prisma.ContractWhereInput => ({
     OR: [{ plannedEndDate: null, endDate: range }, { plannedEndDate: range }],
 });
 

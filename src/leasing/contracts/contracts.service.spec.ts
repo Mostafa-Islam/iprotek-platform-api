@@ -9,6 +9,8 @@
  *          - renewal: the resident must still be the unit's current Master Tenant (a new one moved in → 400, no resident → 400)
  *          - terminate → the core setStatus(INACTIVE, the end day, tx) ONLY for a current resident living in the contract's
  *            unit; moved out / moved to another unit / no resident → only the contract closes ("no longer lives in this unit")
+ *          - "Existing tenant": a typed-in lease naming a current Master Tenant makes its tenant party from the resident
+ *          - terminate answers { movedOut, message } so the page can say when only the contract closed
  *          Run: npm test
  */
 import { BadRequestException, ConflictException } from "@nestjs/common";
@@ -20,6 +22,7 @@ import type { ResidentsService } from "../../residents/residents.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
 import type { OffersService } from "../offers/offers.service.js";
 import type { PartiesService } from "../parties/parties.service.js";
+import { createContractSchema } from "./contract.schema.js";
 import { ContractsService } from "./contracts.service.js";
 import type { HoldingsService } from "./holdings.service.js";
 
@@ -86,7 +89,10 @@ const person = {
 };
 
 // Fake Prisma + services; every call is written in `calls` (order checks); $transaction runs on the same fake
-function setup(row = lease(), opts: { party?: Record<string, unknown>; resident?: Record<string, unknown> | null; renewed?: Record<string, unknown> | null; setting?: Record<string, unknown> } = {}) {
+function setup(
+    row = lease(),
+    opts: { party?: Record<string, unknown>; resident?: Record<string, unknown> | null; renewed?: Record<string, unknown> | null; setting?: Record<string, unknown>; sameParty?: { id: string } | null } = {},
+) {
     const calls: string[] = [];
     const track = <T>(name: string, value: T) => vi.fn(async (..._args: unknown[]): Promise<unknown> => (calls.push(name), value));
     const prisma = {
@@ -94,8 +100,15 @@ function setup(row = lease(), opts: { party?: Record<string, unknown>; resident?
             findFirst: track("contract.findFirst", row),
             findUnique: track("contract.findUnique", opts.renewed ?? null),
             updateMany: track("contract.updateMany", { count: 1 }),
+            create: track("contract.create", { id: "k-new", code: "LSE-000008" }),
         },
-        leaseParty: { findUniqueOrThrow: track("party", opts.party ?? person) },
+        leaseParty: {
+            findUniqueOrThrow: track("party", opts.party ?? person),
+            // Two different reads: the same person's party (where.idNumber) or the highest code
+            findFirst: vi.fn(async (args: { where: { idNumber?: string } }) => (args.where.idNumber ? (calls.push("party.same"), opts.sameParty ?? null) : (calls.push("party.lastCode"), { code: "PTY-0007" }))),
+            create: track("party.create", { id: "p-made", code: "PTY-0008" }),
+        },
+        unit: { findFirst: track("unit.findFirst", { id: UNIT, number: "U-0301", category: "UNIT", buildingId: "b1", companyId: "c1" }) },
         resident: {
             findFirst: track("resident.findFirst", opts.resident ?? null),
             findUnique: track("resident.findUnique", opts.resident ?? null),
@@ -125,11 +138,27 @@ function setup(row = lease(), opts: { party?: Record<string, unknown>; resident?
         settings as unknown as SettingsService,
         residents as unknown as ResidentsService,
         { removeQuietly: vi.fn() } as unknown as StorageService,
-        {} as PartiesService,
+        { assertParty: vi.fn(async (_c: string, id: string) => ({ id, code: "PTY-0001", name: "Owner LLC", status: "ACTIVE" })) } as unknown as PartiesService,
         {} as OffersService,
         holdings as unknown as HoldingsService,
     );
     return { service, prisma, residents, holdings, audit, calls };
+}
+
+// A typed-in lease body ("Existing tenant": no tenant party, the current Master Tenant instead)
+function typedLease(over: Record<string, unknown> = {}) {
+    return createContractSchema.parse({
+        kind: "TENANT_LEASE",
+        ownerPartyId: "33333333-3333-4333-8333-333333333333",
+        residentId: "44444444-4444-4444-8444-444444444444",
+        unitId: UNIT,
+        monthlyRent: 9000,
+        paymentFrequency: "MONTHLY",
+        chequeCount: 12,
+        startDate: "2026-06-01",
+        endDate: "2027-05-31",
+        ...over,
+    });
 }
 
 describe("activate a lease (hand-off to the core residents)", () => {
@@ -274,5 +303,54 @@ describe("terminate a lease (move-out through the core residents)", () => {
         await expect(service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-20", reason: "Tenant left Qatar early" })).rejects.toBeInstanceOf(BadRequestException);
         await expect(service.closeExpired("TNT-0001", "u-admin", "k1", {})).rejects.toThrow("This contract runs until 2027-11-30 — terminate it instead");
         expect(residents.setStatus).not.toHaveBeenCalled();
+    });
+});
+
+describe("existing tenant on a typed-in lease (IMS onboarding)", () => {
+    const masterTenant = { type: "master_tenant", status: "ACTIVE", unitId: UNIT, name: "Old Tenant", phone: "+974 55001122", email: null, idType: "QID", idNumber: "28763400001" };
+
+    it("makes the tenant party from the resident, in the same transaction, after the overlap check", async () => {
+        const { service, prisma, audit, calls } = setup(lease(), { resident: masterTenant });
+        await service.create("TNT-0001", "u-admin", typedLease());
+        expect(prisma.leaseParty.create).toHaveBeenCalledWith(
+            expect.objectContaining({ data: expect.objectContaining({ type: "INDIVIDUAL", name: "Old Tenant", phone: "+974 55001122", idType: "QID", idNumber: "28763400001", code: "PTY-0008" }) }),
+        );
+        expect(prisma.contract.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ tenantPartyId: "p-made", residentId: "44444444-4444-4444-8444-444444444444" }) }));
+        expect(calls.indexOf("holdings.unit")).toBeLessThan(calls.indexOf("party.create"));
+        expect(audit.log).toHaveBeenCalledWith(prisma, expect.objectContaining({ entityType: "lease-party", action: "CREATE" }));
+    });
+
+    it("reuses the resident's existing party (same ID type + number) instead of a new PTY", async () => {
+        const { service, prisma } = setup(lease(), { resident: masterTenant, sameParty: { id: "p-existing" } });
+        await service.create("TNT-0001", "u-admin", typedLease());
+        expect(prisma.leaseParty.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ idType: "QID", idNumber: "28763400001", status: "ACTIVE" }) }));
+        expect(prisma.leaseParty.create).not.toHaveBeenCalled();
+        expect(prisma.contract.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ tenantPartyId: "p-existing" }) }));
+    });
+
+    it("refuses a resident who isn't the unit's current Master Tenant (400), nothing written", async () => {
+        const { service, prisma } = setup(lease(), { resident: { ...masterTenant, status: "INACTIVE" } });
+        await expect(service.create("TNT-0001", "u-admin", typedLease())).rejects.toThrow("Choose a current Master Tenant of this unit");
+        expect(prisma.leaseParty.create).not.toHaveBeenCalled();
+    });
+
+    it("needs a tenant party or a Master Tenant (schema)", () => {
+        expect(() => typedLease({ residentId: undefined })).toThrow("Select the tenant or an existing Master Tenant");
+    });
+});
+
+describe("terminate answers what happened", () => {
+    const active = () => lease({ status: "ACTIVE", residentId: "r-1", activatedOn: d("2026-12-01") });
+
+    it("movedOut true with the resident's move-out", async () => {
+        const { service } = setup(active(), { resident: { status: "ACTIVE", name: "Ahmed", unitId: UNIT } });
+        const result = await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(result).toEqual({ ok: true, movedOut: true, message: "Terminated on 2026-12-12 — Ahmed moved out on 2026-12-12" });
+    });
+
+    it("movedOut false when only the contract closed", async () => {
+        const { service } = setup(active(), { resident: { status: "INACTIVE", name: "Ahmed", unitId: UNIT } });
+        const result = await service.terminate("TNT-0001", "u-admin", "k1", { endedOn: "2026-12-12", reason: "Tenant left Qatar early" });
+        expect(result).toEqual({ ok: true, movedOut: false, message: "Terminated on 2026-12-12 — the tenant no longer lives in this unit" });
     });
 });

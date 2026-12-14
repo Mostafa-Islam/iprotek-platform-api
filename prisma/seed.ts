@@ -33,6 +33,14 @@
  *          10 places —, Swimming Pool — shared, free times —, BBQ Area — exclusive, approval, deposit; Lusail Residence: Function
  *          Hall — exclusive, approval, fee + deposit —, Tennis Court), a Pool closure in 5 days that flags one booking, one blocked
  *          unit in Lusail and 17 bookings in every state (5 of the resident login), relative to today in Doha time.
+ *          Leasing & Contracts (Step 38): the "leasing" module for IMS, leasing data on 15 units (2 off the market), 2 owners
+ *          (a company for Pearl Tower, a person for Lusail) + 4 tenants + the 5 Master Tenants as parties, 11 enquiries in
+ *          every stage (viewings; offers draft / waiting — submitted by the technician so the admin can approve — / approved /
+ *          accepted / rejected / contracted; 2 lost), 8 tenant leases on EXISTING Master Tenants (2 running, 1 ending in 45
+ *          days, 1 renewed + its active renewal, 1 terminated 20 days ago — the tenant moved out —, 1 signed from the accepted
+ *          offer starting in 10 days, 1 draft) and 2 management agreements (MGT-0001 Pearl Tower whole building 8 %, MGT-0002
+ *          Lusail levels 01–02 fixed QAR). The terminated lease never uses the resident login's unit or a unit with
+ *          appointments / facility bookings.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -124,6 +132,11 @@ async function main() {
         const where = { company: { code } };
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
+        // Leasing (Step 38): contracts → offers → enquiries → parties point to units / buildings / residents (NoAction)
+        await prisma.contract.deleteMany({ where });
+        await prisma.leaseOffer.deleteMany({ where });
+        await prisma.leaseEnquiry.deleteMany({ where });
+        await prisma.leaseParty.deleteMany({ where });
         // Facility Booking (Step 37): bookings point to facilities, units and buildings (NoAction) → before them
         await prisma.facilityBooking.deleteMany({ where });
         await prisma.facility.deleteMany({ where });
@@ -162,6 +175,8 @@ async function main() {
     await prisma.companyModule.create({ data: { companyId: company.id, module: "maintenance", enabled: true, notes: "Seed: full IMS demo" } });
     // Facility Booking (Step 37)
     await prisma.companyModule.create({ data: { companyId: company.id, module: "facilities", enabled: true, notes: "Seed: facility booking demo" } });
+    // Leasing & Contracts (Step 38)
+    await prisma.companyModule.create({ data: { companyId: company.id, module: "leasing", enabled: true, notes: "Seed: leasing & contracts demo" } });
     // The 4 default roles (same function the Super Admin "create company" will use);
     // returns the locked Full Access role
     const fullAccess = await createDefaultRoles(prisma, company.id);
@@ -258,6 +273,7 @@ async function main() {
     const visits = await seedAppointments(company.id, resident);
     const dlp = await seedDlp(company.id, resident);
     const fac = await seedFacilities(company.id, resident);
+    const leasing = await seedLeasing(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -269,6 +285,11 @@ async function main() {
     );
     console.log(`DLP (Step 36): ${dlp.periods} DLP periods (DLP-0001 ending in 50 days, DLP-0002 ended), ${dlp.defects} defects (+${dlp.workOrders} work orders, 1 from the resident's request)`);
     console.log(`Facility Booking (Step 37): ${fac.facilities} facilities, ${fac.bookings} bookings (${fac.mine} of the resident login), 1 closure, 1 blocked unit`);
+    console.log(
+        `Leasing (Step 38): ${leasing.parties} parties, ${leasing.enquiries} enquiries, ${leasing.offers} offers (${leasing.accepted} accepted), ` +
+            `${leasing.leases} tenant leases (one ending in 45 days, one renewed, one terminated, one signed from an offer, one draft), ` +
+            `${leasing.agreements} management agreements, leasing data on ${leasing.units} units`,
+    );
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------
@@ -2348,4 +2369,326 @@ async function seedFacilities(companyId: string, resident: ResidentLogin) {
     }
 
     return { facilities: specs.length, bookings: BOOKINGS.length, mine: BOOKINGS.filter((b) => b.who === "me").length };
+}
+
+// ---------- Leasing & Contracts (Step 38, module "leasing") ----------
+// Running leases are recorded on EXISTING seeded Master Tenants (the IMS onboarding case: the API's "Existing tenant"),
+// so no resident is invented. The terminated lease never uses the resident login's unit or a unit with appointments /
+// facility bookings / tenant members. Dates are relative to today in Doha (like the facility seed).
+
+async function seedLeasing(companyId: string, resident: ResidentLogin) {
+    const today = dohaToday();
+    const day = (n: number) => new Date(`${plusDays(today, n)}T00:00:00.000Z`); // a @db.Date n days from today
+    const ago = (n: number) => new Date(Date.now() - n * 86_400_000); // a timestamp n days ago
+    const yearEnd = (start: number, months = 12) => {
+        // last day of a term of N months starting n days from today (start + N months − 1 day)
+        const s = new Date(`${plusDays(today, start)}T00:00:00.000Z`);
+        const e = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() + months, s.getUTCDate()));
+        e.setUTCDate(e.getUTCDate() - 1);
+        return e;
+    };
+
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const tech = await prisma.user.findFirstOrThrow({ where: { companyId, email: "rajesh.kumar@ims.qa" }, select: { id: true, name: true } });
+    const pearl = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-001" }, select: { id: true, name: true } });
+    const lusail = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-003" }, select: { id: true, name: true } });
+    const who = { actorId: admin.id, actorName: admin.name };
+    const event = (target: { enquiryId?: string; offerId?: string; contractId?: string }, type: "CREATED" | "STATUS_CHANGED" | "VIEWING" | "NOTE", message: string, at: Date, actor = who) =>
+        prisma.leasingEvent.create({ data: { companyId, ...target, type, message, at, ...actor } });
+
+    // ---------- Units that must stay out of the terminated lease (and of the vacant picks) ----------
+    const busy = new Set<string>([resident.unitId]);
+    for (const a of await prisma.appointment.findMany({ where: { companyId }, select: { unitId: true } })) busy.add(a.unitId);
+    for (const b of await prisma.facilityBooking.findMany({ where: { companyId }, select: { unitId: true } })) busy.add(b.unitId);
+
+    // Current Master Tenants (open stay) without tenant members, in Pearl Tower and Lusail Residence
+    const masterTenants = await prisma.resident.findMany({
+        where: { companyId, buildingId: { in: [pearl.id, lusail.id] }, type: "master_tenant", status: "ACTIVE", stays: { some: { movedOutOn: null } }, unitId: { notIn: [...busy] } },
+        orderBy: [{ buildingId: "asc" }, { name: "asc" }],
+        select: { id: true, name: true, phone: true, email: true, idType: true, idNumber: true, unitId: true, buildingId: true, unit: { select: { number: true } }, stays: { where: { movedOutOn: null }, select: { id: true, movedInOn: true } } },
+    });
+    const withoutMembers = [];
+    for (const r of masterTenants) {
+        const members = await prisma.resident.count({ where: { unitId: r.unitId, type: "tenant_member", status: { in: ["ACTIVE", "PENDING"] } } });
+        if (!members) withoutMembers.push(r);
+    }
+    if (withoutMembers.length < 5) throw new Error(`Leasing seed: needs 5 current Master Tenants without members (found ${withoutMembers.length})`);
+    const [mt1, mt2, mt3, mt4, mt5] = withoutMembers;
+
+    // Vacant real units (nobody lives there) for offers / new leases / the vacancy report
+    const vacant = await prisma.unit.findMany({
+        where: { companyId, buildingId: { in: [pearl.id, lusail.id] }, category: "UNIT", occupied: false, id: { notIn: [...busy] }, residents: { none: { status: { in: ["ACTIVE", "PENDING"] } } } },
+        orderBy: [{ buildingId: "asc" }, { number: "asc" }],
+        take: 10,
+        select: { id: true, number: true, buildingId: true, type: true },
+    });
+    if (vacant.length < 10) throw new Error(`Leasing seed: needs 10 vacant units in Pearl Tower / Lusail Residence (found ${vacant.length})`);
+    const [v1, v2, v3, v4, v5, v6, v7, v8, off1, off2] = vacant;
+
+    // ---------- Leasing data of the units (asking rent, furnishing, parking) ----------
+    const asking = (u: { type: string }) => (u.type.includes("3") ? 14500 : u.type.includes("2") ? 11000 : u.type.includes("1") ? 8000 : 9500);
+    const leasable = [...[v1, v2, v3, v4, v5, v6, v7, v8].map((u, i) => ({ u, leasable: true, i })), { u: off1, leasable: false, i: 8 }, { u: off2, leasable: false, i: 9 }];
+    for (const { u, leasable: on, i } of leasable) {
+        await prisma.leasableUnit.create({
+            data: { companyId, unitId: u.id, leasable: on, askingRent: on ? asking(u) : null, furnishing: i % 3 === 0 ? "FURNISHED" : i % 3 === 1 ? "SEMI_FURNISHED" : "UNFURNISHED", parkingSpaces: i % 2 ? 2 : 1, notes: on ? null : "Owner-occupied / reserved — not for rent", updatedById: admin.id, updatedByName: admin.name },
+        });
+    }
+    for (const r of [mt1, mt2, mt3, mt4, mt5]) {
+        await prisma.leasableUnit.create({ data: { companyId, unitId: r.unitId, leasable: true, askingRent: 10500, furnishing: "SEMI_FURNISHED", parkingSpaces: 1, updatedById: admin.id, updatedByName: admin.name } });
+    }
+
+    // ---------- Parties (PTY-0001…) ----------
+    let partyNo = 0;
+    const party = (data: Omit<Prisma.LeasePartyUncheckedCreateInput, "companyId" | "code" | "createdByName">) =>
+        prisma.leaseParty.create({ data: { ...data, companyId, code: `PTY-${String(++partyNo).padStart(4, "0")}`, createdById: admin.id, createdByName: admin.name }, select: { id: true, code: true, name: true } });
+    const ownerCo = await party({ type: "COMPANY", name: "Al Mana Real Estate WLL", nameAr: "المانع للعقارات", crNumber: "54321", phone: "+974 44556677", email: "leasing@almana-re.qa", city: "Doha", zone: "63", street: "860", buildingNo: "12", contactName: "Hamad Al Mana", contactPhone: "+974 55667788", contactIdType: "QID", contactIdNumber: "27863400011" });
+    const ownerPerson = await party({ type: "INDIVIDUAL", name: "Khalid Al-Thani", nameAr: "خالد آل ثاني", idType: "QID", idNumber: "26863400022", phone: "+974 66112233", email: "khalid.althani@example.qa" });
+    const t1 = await party({ type: "INDIVIDUAL", name: "Omar Haddad", idType: "QID", idNumber: "28863400033", phone: "+974 55123987", email: "omar.haddad@example.qa" });
+    const t2 = await party({ type: "INDIVIDUAL", name: "Priya Nair", idType: "Passport", idNumber: "N4455667", phone: "+974 33221144", email: "priya.nair@example.com" });
+    const t3 = await party({ type: "INDIVIDUAL", name: "Youssef Benali", idType: "QID", idNumber: "29063400044", phone: "+974 77001122" });
+    const tCo = await party({ type: "COMPANY", name: "Gulf Trading WLL", crNumber: "98765", phone: "+974 44009988", email: "admin@gulftrading.qa", contactName: "Sara Haddad", contactPhone: "+974 66123456", contactIdType: "Passport", contactIdNumber: "P7788990" });
+    // The existing Master Tenants as parties (the API's "Existing tenant" makes / reuses the same)
+    const mtParty = new Map<string, { id: string }>();
+    for (const r of [mt1, mt2, mt3, mt4, mt5]) {
+        mtParty.set(r.id, await party({ type: "INDIVIDUAL", name: r.name, phone: r.phone, email: r.email, idType: r.idType, idNumber: r.idNumber }));
+    }
+    const landlordOf = (buildingId: string) => (buildingId === pearl.id ? ownerCo : ownerPerson);
+
+    // ---------- Enquiries (ENQ-000001…) with viewings and offers (OFR-000001…) ----------
+    type OfferSeed = { unit: typeof v1; status: "DRAFT" | "PENDING_APPROVAL" | "APPROVED" | "ACCEPTED" | "REJECTED" | "CONTRACTED"; rent: number; start: number; valid: number; free?: number; note?: string };
+    type EnquirySeed = {
+        name: string;
+        phone: string;
+        building: typeof pearl;
+        units: (typeof v1)[];
+        source: "WALK_IN" | "PHONE" | "WEBSITE" | "AGENT" | "REFERRAL";
+        agent?: string;
+        status: "NEW" | "VIEWING" | "OFFERED" | "WON" | "LOST";
+        daysAgo: number;
+        budget?: number;
+        party?: { id: string };
+        viewing?: { unit: typeof v1; day: number; outcome?: "INTERESTED" | "NOT_INTERESTED" | "THINKING" };
+        offer?: OfferSeed;
+        lost?: string;
+    };
+    const ENQUIRIES: EnquirySeed[] = [
+        { name: "Faisal Rahman", phone: "+974 55001001", building: pearl, units: [v7], source: "WALK_IN", status: "NEW", daysAgo: 1, budget: 9000 },
+        { name: "Lina Saeed", phone: "+974 55001002", building: lusail, units: [], source: "WEBSITE", status: "NEW", daysAgo: 3, budget: 8000 },
+        { name: "Daniel Okafor", phone: "+974 55001003", building: pearl, units: [v8], source: "AGENT", agent: "Doha Homes Brokers", status: "VIEWING", daysAgo: 6, viewing: { unit: v8, day: 1 } },
+        { name: "Mariam Al-Sulaiti", phone: "+974 55001004", building: lusail, units: [v6], source: "REFERRAL", status: "VIEWING", daysAgo: 10, viewing: { unit: v6, day: -2, outcome: "THINKING" } },
+        { name: "Ahmed Nasser", phone: "+974 55001005", building: pearl, units: [v3], source: "PHONE", status: "OFFERED", daysAgo: 12, viewing: { unit: v3, day: -8, outcome: "INTERESTED" }, offer: { unit: v3, status: "DRAFT", rent: 9500, start: 20, valid: 7 } },
+        { name: "Youssef Benali", phone: "+974 77001122", building: v4.buildingId === pearl.id ? pearl : lusail, units: [v4], source: "WALK_IN", status: "OFFERED", daysAgo: 15, party: t3, viewing: { unit: v4, day: -10, outcome: "INTERESTED" }, offer: { unit: v4, status: "PENDING_APPROVAL", rent: asking(v4) - 500, start: 15, valid: 5, note: "Below the asking rent" } },
+        { name: "Priya Nair", phone: "+974 33221144", building: v5.buildingId === pearl.id ? pearl : lusail, units: [v5], source: "WEBSITE", status: "OFFERED", daysAgo: 20, party: t2, viewing: { unit: v5, day: -16, outcome: "INTERESTED" }, offer: { unit: v5, status: "APPROVED", rent: asking(v5), start: 25, valid: 4 } },
+        { name: "Gulf Trading WLL", phone: "+974 44009988", building: v6.buildingId === pearl.id ? pearl : lusail, units: [v2], source: "AGENT", agent: "Qatar Corporate Lettings", status: "OFFERED", daysAgo: 25, party: tCo, viewing: { unit: v2, day: -20, outcome: "INTERESTED" }, offer: { unit: v2, status: "ACCEPTED", rent: asking(v2), start: 30, valid: 10, free: 1 } },
+        { name: "Omar Haddad", phone: "+974 55123987", building: v1.buildingId === pearl.id ? pearl : lusail, units: [v1], source: "REFERRAL", status: "WON", daysAgo: 35, party: t1, viewing: { unit: v1, day: -30, outcome: "INTERESTED" }, offer: { unit: v1, status: "CONTRACTED", rent: asking(v1), start: 10, valid: 7 } },
+        { name: "Hassan Karimi", phone: "+974 55001010", building: pearl, units: [v7], source: "WALK_IN", status: "LOST", daysAgo: 40, viewing: { unit: v7, day: -36, outcome: "NOT_INTERESTED" }, lost: "Took a unit in another building" },
+        { name: "Elena Petrova", phone: "+974 55001011", building: lusail, units: [v8], source: "WEBSITE", status: "LOST", daysAgo: 50, offer: { unit: v8, status: "REJECTED", rent: 7000, start: 5, valid: 3, note: "Far below the asking rent" }, lost: "Budget too low" },
+    ];
+    // An enquiry and its units must be in one building (the units above were picked per building)
+    for (const e of ENQUIRIES) e.building = e.units[0] ? (e.units[0].buildingId === pearl.id ? pearl : lusail) : e.offer ? (e.offer.unit.buildingId === pearl.id ? pearl : lusail) : e.building;
+
+    let enquiryNo = 0;
+    let offerNo = 0;
+    let contractedOffer: { id: string; code: string; unit: typeof v1; start: number; rent: number; partyId: string; enquiryCode: string } | null = null;
+    let acceptedOffers = 0;
+    for (const e of ENQUIRIES) {
+        const createdAt = ago(e.daysAgo);
+        const closed = e.status === "WON" || e.status === "LOST";
+        const enquiry = await prisma.leaseEnquiry.create({
+            data: {
+                companyId,
+                code: `ENQ-${String(++enquiryNo).padStart(6, "0")}`,
+                buildingId: e.building.id,
+                partyId: e.party?.id ?? null,
+                prospectName: e.name,
+                prospectPhone: e.phone,
+                budgetMonthly: e.budget ?? null,
+                source: e.source,
+                agentName: e.agent ?? null,
+                assignedToId: admin.id,
+                assignedToName: admin.name,
+                status: e.status,
+                lostReason: e.lost ?? null,
+                closedAt: closed ? ago(Math.max(1, e.daysAgo - 8)) : null,
+                createdById: admin.id,
+                createdByName: admin.name,
+                createdAt,
+                units: { connect: e.units.map((u) => ({ id: u.id })) },
+            },
+            select: { id: true, code: true },
+        });
+        await event({ enquiryId: enquiry.id }, "CREATED", `Enquiry from ${e.name}`, createdAt);
+        if (e.viewing) {
+            const at = atDoha(e.viewing.day, "17:00");
+            await prisma.leaseViewing.create({ data: { companyId, enquiryId: enquiry.id, unitId: e.viewing.unit.id, at, outcome: e.viewing.outcome ?? null, createdById: admin.id, createdByName: admin.name } });
+            await event({ enquiryId: enquiry.id }, "VIEWING", `Viewing of ${e.viewing.unit.number}${e.viewing.outcome ? "" : " planned"}`, e.viewing.day < 0 ? at : createdAt);
+        }
+        if (e.lost) await event({ enquiryId: enquiry.id }, "STATUS_CHANGED", `Lost: ${e.lost}`, ago(Math.max(1, e.daysAgo - 8)));
+        if (!e.offer) continue;
+
+        // The offer (12 months from its start)
+        const o = e.offer;
+        const submitted = o.status !== "DRAFT";
+        const decided = ["APPROVED", "ACCEPTED", "REJECTED", "CONTRACTED"].includes(o.status);
+        const offer = await prisma.leaseOffer.create({
+            data: {
+                companyId,
+                code: `OFR-${String(++offerNo).padStart(6, "0")}`,
+                enquiryId: enquiry.id,
+                buildingId: o.unit.buildingId,
+                unitId: o.unit.id,
+                monthlyRent: o.rent,
+                askingRent: submitted ? asking(o.unit) : null,
+                paymentFrequency: "MONTHLY",
+                chequeCount: 12,
+                depositAmount: o.rent,
+                freeMonths: o.free ?? 0,
+                startDate: day(o.start),
+                termMonths: 12,
+                endDate: yearEnd(o.start),
+                validUntil: day(o.valid),
+                status: o.status,
+                // Waiting offers were submitted by another user, so the admin can approve them (four-eyes)
+                submittedById: submitted ? tech.id : null,
+                submittedAt: submitted ? ago(Math.max(1, e.daysAgo - 4)) : null,
+                decidedById: decided ? admin.id : null,
+                decidedByName: decided ? admin.name : null,
+                decidedAt: decided ? ago(Math.max(1, e.daysAgo - 5)) : null,
+                decisionNote: o.status === "REJECTED" ? (o.note ?? "Rejected") : null,
+                closedAt: ["REJECTED", "CONTRACTED"].includes(o.status) ? ago(Math.max(1, e.daysAgo - 6)) : null,
+                createdById: admin.id,
+                createdByName: admin.name,
+                createdAt: ago(Math.max(1, e.daysAgo - 3)),
+            },
+            select: { id: true, code: true },
+        });
+        await event({ offerId: offer.id }, "CREATED", `Offer for ${o.unit.number}: QAR ${o.rent}/month, 12 months`, ago(Math.max(1, e.daysAgo - 3)));
+        if (submitted) await event({ offerId: offer.id }, "STATUS_CHANGED", "Sent for approval", ago(Math.max(1, e.daysAgo - 4)), { actorId: tech.id, actorName: tech.name });
+        if (decided) await event({ offerId: offer.id }, "STATUS_CHANGED", o.status === "REJECTED" ? `Rejected: ${o.note}` : "Approved", ago(Math.max(1, e.daysAgo - 5)));
+        if (o.status === "ACCEPTED" || o.status === "CONTRACTED") {
+            await event({ offerId: offer.id }, "STATUS_CHANGED", "Accepted by the prospect", ago(Math.max(1, e.daysAgo - 6)));
+            acceptedOffers++;
+        }
+        if (o.status === "CONTRACTED") contractedOffer = { id: offer.id, code: offer.code, unit: o.unit, start: o.start, rent: o.rent, partyId: e.party!.id, enquiryCode: enquiry.code };
+    }
+
+    // ---------- Contracts: 8 tenant leases (LSE-000001…) + 2 management agreements (MGT-0001…) ----------
+    let leaseNo = 0;
+    type LeaseSeed = {
+        unitId: string;
+        buildingId: string;
+        tenantPartyId: string;
+        residentId?: string;
+        status: "DRAFT" | "SIGNED" | "ACTIVE" | "RENEWED" | "TERMINATED";
+        start: number; // days from today
+        months?: number;
+        rent: number;
+        offerId?: string;
+        renewalOfId?: string;
+        endedOn?: number;
+        endReason?: string;
+        registered?: boolean;
+    };
+    const lease = async (l: LeaseSeed) => {
+        const startDate = day(l.start);
+        const endDate = yearEnd(l.start, l.months ?? 12);
+        const active = l.status !== "DRAFT" && l.status !== "SIGNED";
+        const c = await prisma.contract.create({
+            data: {
+                companyId,
+                code: `LSE-${String(++leaseNo).padStart(6, "0")}`,
+                kind: "TENANT_LEASE",
+                status: l.status,
+                offerId: l.offerId ?? null,
+                buildingId: l.buildingId,
+                ownerPartyId: landlordOf(l.buildingId).id,
+                tenantPartyId: l.tenantPartyId,
+                residentId: l.residentId ?? null,
+                startDate,
+                endDate,
+                monthlyRent: l.rent,
+                paymentFrequency: "MONTHLY",
+                chequeCount: 12,
+                depositAmount: l.rent,
+                noticeMonths: 2,
+                renewalTerms: "Renews for 12 months unless either side gives 2 months' notice",
+                registrationNumber: l.registered === false ? null : `LR-${2026000 + leaseNo}`,
+                registrationDate: l.registered === false ? null : startDate,
+                signedOn: l.status === "DRAFT" ? null : day(Math.min(l.start, 0) - 5),
+                activatedOn: active ? startDate : null,
+                renewalOfId: l.renewalOfId ?? null,
+                endedOn: l.endedOn !== undefined ? day(l.endedOn) : l.status === "RENEWED" ? endDate : null,
+                endReason: l.endReason ?? null,
+                createdById: admin.id,
+                createdByName: admin.name,
+                createdAt: ago(Math.max(1, -Math.min(l.start, 0) + 10)),
+                units: { create: { companyId, unitId: l.unitId } },
+            },
+            select: { id: true, code: true },
+        });
+        // Timeline: drafted → signed → activated (+ the end)
+        await event({ contractId: c.id }, "CREATED", "Lease drafted", ago(Math.max(1, -Math.min(l.start, 0) + 10)));
+        if (l.status !== "DRAFT") await event({ contractId: c.id }, "STATUS_CHANGED", `Signed on ${plusDays(today, Math.min(l.start, 0) - 5)}`, ago(Math.max(1, -Math.min(l.start, 0) + 5)));
+        if (active) await event({ contractId: c.id }, "STATUS_CHANGED", `Activated (moved in ${plusDays(today, l.start)})`, l.start <= 0 ? ago(Math.max(0, -l.start)) : ago(0));
+        if (l.status === "TERMINATED") await event({ contractId: c.id }, "STATUS_CHANGED", `Terminated on ${plusDays(today, l.endedOn!)}: ${l.endReason} — moved out`, ago(-l.endedOn!));
+        return c;
+    };
+
+    // Running leases on the existing Master Tenants: the resident's lease dates follow the contract (what activation does)
+    const running = async (r: typeof mt1, start: number, months: number, rent: number) => {
+        const c = await lease({ unitId: r.unitId, buildingId: r.buildingId, tenantPartyId: mtParty.get(r.id)!.id, residentId: r.id, status: "ACTIVE", start, months, rent });
+        await prisma.resident.update({ where: { id: r.id }, data: { leaseStart: day(start), leaseEnd: yearEnd(start, months) } });
+        return c;
+    };
+    await running(mt1, -240, 12, 10500);
+    // Ends in 45 days (dashboard "≤ 60 days")
+    await running(mt2, 45 - 364, 12, 9800);
+    await running(mt3, -100, 24, 12000);
+
+    // A renewal: the old lease RENEWED (ended 30 days ago), the renewal ACTIVE from the day after — the same tenant / stay
+    const old = await lease({ unitId: mt4.unitId, buildingId: mt4.buildingId, tenantPartyId: mtParty.get(mt4.id)!.id, residentId: mt4.id, status: "RENEWED", start: -394, rent: 9500 });
+    await event({ contractId: old.id }, "STATUS_CHANGED", "Renewed by the next lease", ago(29));
+    await lease({ unitId: mt4.unitId, buildingId: mt4.buildingId, tenantPartyId: mtParty.get(mt4.id)!.id, residentId: mt4.id, status: "ACTIVE", start: -29, rent: 9900, renewalOfId: old.id });
+    await prisma.resident.update({ where: { id: mt4.id }, data: { leaseStart: day(-29), leaseEnd: yearEnd(-29) } });
+
+    // TERMINATED 20 days ago: the Master Tenant moved out (INACTIVE, stay closed), the unit is free again
+    await lease({ unitId: mt5.unitId, buildingId: mt5.buildingId, tenantPartyId: mtParty.get(mt5.id)!.id, residentId: mt5.id, status: "TERMINATED", start: -200, rent: 8800, endedOn: -20, endReason: "Tenant relocated abroad (early termination, 2 months' notice given)" });
+    await prisma.resident.update({ where: { id: mt5.id }, data: { status: "INACTIVE", leaseStart: day(-200), leaseEnd: yearEnd(-200) } });
+    await prisma.residentStay.update({ where: { id: mt5.stays[0].id }, data: { movedOutOn: day(-20) } });
+    const stillLiving = await prisma.resident.count({ where: { unitId: mt5.unitId, status: "ACTIVE" } });
+    await prisma.unit.update({ where: { id: mt5.unitId }, data: { occupied: stillLiving > 0 } });
+
+    // SIGNED from the accepted-offer chain (offer CONTRACTED, enquiry WON): starts in 10 days → "Starts in 10 days"
+    const signed = await lease({ unitId: contractedOffer!.unit.id, buildingId: contractedOffer!.unit.buildingId, tenantPartyId: contractedOffer!.partyId, status: "SIGNED", start: contractedOffer!.start, rent: contractedOffer!.rent, offerId: contractedOffer!.id, registered: false });
+    await event({ offerId: contractedOffer!.id }, "STATUS_CHANGED", `Contract ${signed.code} drafted`, ago(3));
+    // A DRAFT typed in for a company tenant on another vacant unit
+    await lease({ unitId: v7.id, buildingId: v7.buildingId, tenantPartyId: tCo.id, status: "DRAFT", start: 40, rent: asking(v7), registered: false });
+
+    // ---------- Management agreements ----------
+    const lusailUnits = await prisma.unit.findMany({ where: { buildingId: lusail.id, category: "UNIT", level: { code: { in: ["01", "02"] } } }, select: { id: true } });
+    const mgt1 = await prisma.contract.create({
+        data: {
+            companyId, code: "MGT-0001", kind: "MANAGEMENT", status: "ACTIVE", buildingId: pearl.id, ownerPartyId: ownerCo.id,
+            startDate: day(-300), endDate: yearEnd(-300, 36), feeType: "PERCENT", feeValue: 8, paymentFrequency: "MONTHLY",
+            services: ["LEASING", "RENT_COLLECTION", "MAINTENANCE", "SECURITY", "CLEANING"], noticeMonths: 3, renewalTerms: "Renews for 3 years unless 3 months' notice",
+            registrationNumber: null, signedOn: day(-310), activatedOn: day(-300), createdById: admin.id, createdByName: admin.name, createdAt: ago(320),
+        },
+        select: { id: true },
+    });
+    await event({ contractId: mgt1.id }, "CREATED", "Management agreement drafted for the whole building", ago(320));
+    await event({ contractId: mgt1.id }, "STATUS_CHANGED", `Activated (started ${plusDays(today, -300)})`, ago(300));
+    const mgt2 = await prisma.contract.create({
+        data: {
+            companyId, code: "MGT-0002", kind: "MANAGEMENT", status: "ACTIVE", buildingId: lusail.id, ownerPartyId: ownerPerson.id,
+            startDate: day(-150), endDate: yearEnd(-150, 24), feeType: "FIXED", feeValue: 2500, paymentFrequency: "QUARTERLY",
+            services: ["LEASING", "RENT_COLLECTION", "TENANT_RELATIONS"], noticeMonths: 2, signedOn: day(-160), activatedOn: day(-150),
+            createdById: admin.id, createdByName: admin.name, createdAt: ago(170),
+            units: { create: lusailUnits.map((u) => ({ companyId, unitId: u.id })) },
+        },
+        select: { id: true },
+    });
+    await event({ contractId: mgt2.id }, "CREATED", `Management agreement drafted for ${lusailUnits.length} unit(s) on levels 01–02`, ago(170));
+    await event({ contractId: mgt2.id }, "STATUS_CHANGED", `Activated (started ${plusDays(today, -150)})`, ago(150));
+
+    return { parties: partyNo, enquiries: enquiryNo, offers: offerNo, accepted: acceptedOffers, leases: leaseNo, agreements: 2, units: leasable.length + 5 };
 }

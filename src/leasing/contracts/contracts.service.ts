@@ -5,7 +5,10 @@
  *          rules in lease-rules.ts (overlap, expiry, activation, notice, end dates).
  *          Rules:
  *          - create: a lease from an ACCEPTED offer (its unit + terms; the offer → CONTRACTED and the enquiry → WON in the
- *            same transaction, a second contract → 409) or typed in; a management agreement for a building (+ units)
+ *            same transaction, a second contract → 409) or typed in; a management agreement for a building (+ units).
+ *            "Existing tenant" (IMS onboarding): a typed-in lease may name a current Master Tenant of the unit instead of
+ *            a party — the tenant party is the resident's existing ACTIVE party with the same ID type + number, else one is
+ *            made from the resident (name, phone, email, ID) in the same transaction
  *          - no overlap: create / edit / sign / activate / renew lock the unit (lease) or building (agreement) row and
  *            re-check the other holders (HoldingsService → 409)
  *          - edit: DRAFT = every term; SIGNED / ACTIVE = registration, renewal terms, notes only (409 otherwise) — the
@@ -154,11 +157,14 @@ export class ContractsService {
         this.assertTerms(startDate, endDate, freeMonths);
 
         const owner = await this.parties.assertParty(unit.companyId, dto.ownerPartyId, "Owner / landlord");
-        const tenantPartyId = dto.tenantPartyId ?? offer?.enquiry.partyId ?? null;
-        if (!tenantPartyId) throw new BadRequestException("Select the tenant (the enquiry has no party yet)");
-        const tenant = await this.parties.assertParty(unit.companyId, tenantPartyId, "Tenant");
-        if (tenant.id === owner.id) throw new BadRequestException("The tenant and the landlord must be different parties");
         if (dto.residentId) await this.assertCurrentMasterTenant(unit.companyId, dto.residentId, unit.id);
+        // The tenant: the chosen party (an offer: its enquiry's party), else the existing Master Tenant (party made below)
+        const tenantPartyId = dto.tenantPartyId ?? offer?.enquiry.partyId ?? null;
+        const tenant = tenantPartyId ? await this.parties.assertParty(unit.companyId, tenantPartyId, "Tenant") : null;
+        const fromResident = !tenant && dto.residentId ? await this.residentAsParty(unit.companyId, dto.residentId) : null;
+        if (!tenant && !fromResident) throw new BadRequestException("Select the tenant (the enquiry has no party yet)");
+        if (tenant && tenant.id === owner.id) throw new BadRequestException("The tenant and the landlord must be different parties");
+        const tenantName = tenant?.name ?? fromResident!.name;
 
         const data = {
             kind: "TENANT_LEASE" as const,
@@ -166,7 +172,6 @@ export class ContractsService {
             buildingId: unit.buildingId,
             offerId: offer?.id ?? null,
             ownerPartyId: owner.id,
-            tenantPartyId: tenant.id,
             residentId: dto.residentId ?? null,
             startDate: toDateCol(startDate)!,
             endDate: toDateCol(endDate)!,
@@ -188,8 +193,9 @@ export class ContractsService {
         return withCodeRetry(() =>
             this.prisma.$transaction(async (tx) => {
                 await this.holdings.assertUnitFree(tx, { unitId: unit.id, unitNumber: unit.number, startDate, endDate }, { offerId: offer?.id });
+                const tenantPartyId = tenant?.id ?? (await this.partyForResident(tx, unit.companyId, fromResident!, actor));
                 const code = await nextLeasingCode((a) => tx.contract.findFirst(a), unit.companyId, "LSE-", 6);
-                const contract = await tx.contract.create({ data: { ...data, code, units: { create: { companyId: unit.companyId, unitId: unit.id } } }, select: { id: true, code: true } });
+                const contract = await tx.contract.create({ data: { ...data, tenantPartyId, code, units: { create: { companyId: unit.companyId, unitId: unit.id } } }, select: { id: true, code: true } });
                 if (offer) await this.offers.markContracted(tx, offer, contract.code, actor);
                 await addEvent(tx, unit.companyId, { contractId: contract.id }, "CREATED", `Lease drafted for ${unit.number}${offer ? ` from offer ${offer.code}` : ""} (${startDate} → ${endDate})`, actor);
                 await this.audit.log(tx, {
@@ -198,7 +204,7 @@ export class ContractsService {
                     entityType: AUDIT_ENTITY.contract,
                     entityId: contract.id,
                     entityCode: contract.code,
-                    summary: `Lease ${contract.code} for ${unit.number}: ${tenant.name}, QAR ${monthlyRent}/month, ${startDate} → ${endDate}${offer ? ` (from ${offer.code})` : ""}`,
+                    summary: `Lease ${contract.code} for ${unit.number}: ${tenantName}, QAR ${monthlyRent}/month, ${startDate} → ${endDate}${offer ? ` (from ${offer.code})` : ""}${fromResident ? " (existing Master Tenant)" : ""}`,
                     places: [{ buildingId: unit.buildingId, unitId: unit.id }],
                 });
                 return contract;
@@ -567,6 +573,8 @@ export class ContractsService {
         const problem = endDateProblem(endedOn, today, plain(c.activatedOn), to === "EXPIRED" ? "expire" : "terminate", effectiveEnd);
         if (problem) throw new BadRequestException(problem);
 
+        let movedOut = false;
+        let message = "";
         await this.move(c, to, actor, async (tx) => {
             let how = "";
             if (c.kind === "TENANT_LEASE") {
@@ -575,15 +583,18 @@ export class ContractsService {
                 const resident = c.residentId ? await tx.resident.findUnique({ where: { id: c.residentId }, select: { status: true, name: true, unitId: true } }) : null;
                 if (c.residentId && resident && CURRENT_RESIDENT.includes(resident.status) && unitIdsOf(c).includes(resident.unitId)) {
                     await this.residents.setStatus(companyCode, c.residentId, "INACTIVE", endedOn, tx);
+                    movedOut = true;
                     how = ` — ${resident.name} moved out on ${endedOn}`;
                 } else {
                     how = " — the tenant no longer lives in this unit";
                 }
             }
             const label = to === "TERMINATED" ? "Terminated" : "Closed as expired";
+            message = `${label} on ${endedOn}${how}`;
             return { data: { endedOn: toDateCol(endedOn), endReason: reason ?? c.endReason }, message: `${label} on ${endedOn}${reason ? `: ${reason}` : ""}${how}` };
         });
-        return { ok: true };
+        // movedOut false = only the contract closed (the page shows the message)
+        return { ok: true, movedOut, message };
     }
 
     // The move itself: flow check → work (locks, checks, hand-off) → conditional update + event + ONE audit row
@@ -672,6 +683,36 @@ export class ContractsService {
         if (!r || r.type !== "master_tenant" || r.status === "INACTIVE" || r.unitId !== unitId) {
             throw new BadRequestException("Choose a current Master Tenant of this unit (or leave it empty to add the tenant on move-in)");
         }
+    }
+
+    // The resident's details a tenant party is made from ("Existing tenant")
+    private async residentAsParty(companyId: string, residentId: string) {
+        const r = await this.prisma.resident.findFirst({ where: { id: residentId, companyId }, select: { name: true, phone: true, email: true, idType: true, idNumber: true } });
+        if (!r) throw new BadRequestException("Choose a current Master Tenant of this unit");
+        return r;
+    }
+
+    // The tenant party of an existing Master Tenant: their ACTIVE party with the same ID type + number (no second PTY for
+    // the same person), else a new one made from the resident (same transaction; its own audit row)
+    private async partyForResident(tx: Tx, companyId: string, r: { name: string; phone: string; email: string | null; idType: string | null; idNumber: string | null }, actor: Who) {
+        if (r.idType && r.idNumber) {
+            const same = await tx.leaseParty.findFirst({ where: { companyId, type: "INDIVIDUAL", status: "ACTIVE", idType: r.idType, idNumber: r.idNumber }, select: { id: true } });
+            if (same) return same.id;
+        }
+        const code = await nextLeasingCode((a) => tx.leaseParty.findFirst(a), companyId, "PTY-", 4);
+        const party = await tx.leaseParty.create({
+            data: { companyId, code, type: "INDIVIDUAL", name: r.name, phone: r.phone, email: r.email, idType: r.idType, idNumber: r.idNumber, createdById: actor.userId, createdByName: actor.name },
+            select: { id: true, code: true },
+        });
+        await this.audit.log(tx, {
+            companyId,
+            action: "CREATE",
+            entityType: AUDIT_ENTITY.leaseParty,
+            entityId: party.id,
+            entityCode: party.code,
+            summary: `Added person ${party.code} ${r.name} (from the existing Master Tenant)`,
+        });
+        return party.id;
     }
 
     // Term dates + free months → 400

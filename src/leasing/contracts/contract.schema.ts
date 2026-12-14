@@ -52,8 +52,9 @@ const leaseSchema = z
     })
     .superRefine((d, ctx) => {
         if (d.offerId) return; // the terms come from the offer
+        // The tenant: a party, or an existing current Master Tenant of the unit (its party is made from the resident)
+        if (!d.tenantPartyId && !d.residentId) ctx.addIssue({ code: "custom", path: ["tenantPartyId"], message: "Select the tenant or an existing Master Tenant" });
         const need: [keyof typeof d, string][] = [
-            ["tenantPartyId", "Select the tenant"],
             ["unitId", "Select the unit"],
             ["monthlyRent", "Enter the monthly rent"],
             ["paymentFrequency", "Select how often rent is paid"],
