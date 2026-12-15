@@ -28,6 +28,7 @@ import { addEvent, plain, toNum } from "../leasing-scope.js";
 import type { ReasonDto } from "../leasing.schema.js";
 import { allocateOldestFirst, splitProblem, type AllocationLine, type OpenInstallment } from "./allocation.js";
 import { amountInWords } from "./amount-in-words.js";
+import { ArrearsRestrictionService, blockChanges, blockText } from "./arrears-restriction.service.js";
 import { arrearsInfo, balanceOf, OPEN_INSTALLMENT_STATUSES } from "./arrears-rules.js";
 import { fromCents, qar, sumCents, sumMoney, toCents } from "./money.js";
 import { LEASE_SELECT, placesOfLease, RentLedgerService, termsOfLease, unitOf } from "./rent-ledger.service.js";
@@ -52,6 +53,7 @@ export class RentService {
         private readonly settings: SettingsService,
         private readonly ledger: RentLedgerService,
         private readonly deposits: DepositsService,
+        private readonly restriction: ArrearsRestrictionService, // Step 40: facility block for overdue rent
     ) { }
 
     // ---------- Reads ----------
@@ -169,7 +171,8 @@ export class RentService {
             const result = await this.ledger.generate(tx, lease, actor, dto.settledUpTo);
             const text = `Rent schedule generated: ${result.count} installment(s)${result.settled ? `, ${result.settled} settled before the system (up to ${dto.settledUpTo})` : ""}`;
             await addEvent(tx, lease.companyId, { contractId }, "RENT", text, actor);
-            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.contract, entityId: lease.id, entityCode: lease.code, summary: `${lease.code}: ${text}`, places: placesOfLease(lease) });
+            const block = await this.restriction.sync(tx, lease.id);
+            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.contract, entityId: lease.id, entityCode: lease.code, summary: `${lease.code}: ${text}${blockText(block)}`, changes: blockChanges(block), places: placesOfLease(lease) });
             return result;
         });
         return { ok: true, ...made };
@@ -191,12 +194,14 @@ export class RentService {
                 const payment = await this.ledger.pay(tx, lease, { ...dto, payerName: lease.tenantParty?.name ?? "Tenant" }, lines, actor);
                 const text = `${qar(dto.amount)} received (${METHOD_LABEL[dto.method].toLowerCase()}) — receipt ${payment.receipt!.code}`;
                 await addEvent(tx, lease.companyId, { contractId }, "RENT", text, actor);
+                const block = await this.restriction.sync(tx, lease.id);
                 await this.audit.log(tx, {
                     action: "CREATE",
                     entityType: AUDIT_ENTITY.rentPayment,
                     entityId: payment.id,
                     entityCode: payment.receipt!.code,
-                    summary: `${lease.code}: ${text}, installment(s) ${this.numbers(lines, open)}`,
+                    summary: `${lease.code}: ${text}, installment(s) ${this.numbers(lines, open)}${blockText(block)}`,
+                    changes: blockChanges(block),
                     places: placesOfLease(lease),
                 });
                 return { ok: true, id: payment.id, receiptId: payment.receipt!.id, receiptCode: payment.receipt!.code };
@@ -222,7 +227,8 @@ export class RentService {
             await this.ledger.allocate(tx, { id: paymentId, companyId: p.companyId }, lines, actor);
             const text = `Credit of ${qar(sumMoney(lines.map((l) => l.amount)))} applied to installment(s) ${this.numbers(lines, open)}`;
             await addEvent(tx, p.companyId, { contractId: p.contractId }, "RENT", text, actor);
-            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.rentPayment, entityId: p.id, entityCode: p.receipt?.code ?? p.contract.code, summary: `${p.contract.code}: ${text}`, places: placesOfLease(p.contract) });
+            const block = await this.restriction.sync(tx, p.contractId);
+            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.rentPayment, entityId: p.id, entityCode: p.receipt?.code ?? p.contract.code, summary: `${p.contract.code}: ${text}${blockText(block)}`, changes: blockChanges(block), places: placesOfLease(p.contract) });
         });
         return { ok: true };
     }
@@ -238,13 +244,14 @@ export class RentService {
             await this.ledger.voidPayment(tx, paymentId, dto.reason, actor);
             const text = `Payment of ${qar(p.amount)} (${p.receipt?.code}) voided: ${dto.reason}`;
             await addEvent(tx, p.companyId, { contractId: p.contractId }, "RENT", text, actor);
+            const block = await this.restriction.sync(tx, p.contractId);
             await this.audit.log(tx, {
                 action: "STATUS_CHANGE",
                 entityType: AUDIT_ENTITY.rentPayment,
                 entityId: p.id,
                 entityCode: p.receipt?.code,
-                summary: `${p.contract.code}: ${text}`,
-                changes: { status: { from: "ACTIVE", to: "VOIDED" } },
+                summary: `${p.contract.code}: ${text}${blockText(block)}`,
+                changes: { status: { from: "ACTIVE", to: "VOIDED" }, ...blockChanges(block) },
                 places: placesOfLease(p.contract),
             });
         });
@@ -261,7 +268,8 @@ export class RentService {
             const waived = await this.ledger.waive(tx, installmentId, dto.reason, actor);
             const text = `${qar(waived)} of installment ${i.number} waived: ${dto.reason}`;
             await addEvent(tx, i.companyId, { contractId: i.contractId }, "RENT", text, actor);
-            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.contract, entityId: i.contractId, entityCode: i.contract.code, summary: `${i.contract.code}: ${text}`, places: placesOfLease(i.contract) });
+            const block = await this.restriction.sync(tx, i.contractId);
+            await this.audit.log(tx, { action: "UPDATE", entityType: AUDIT_ENTITY.contract, entityId: i.contractId, entityCode: i.contract.code, summary: `${i.contract.code}: ${text}${blockText(block)}`, changes: blockChanges(block), places: placesOfLease(i.contract) });
         });
         return { ok: true };
     }
@@ -375,7 +383,7 @@ export class RentService {
     }
 
     // The header of printed pages: names, CR number, address, phone
-    private async companyHeader(companyCode: string) {
+    async companyHeader(companyCode: string) {
         const c = await this.prisma.company.findUniqueOrThrow({ where: { code: companyCode }, select: { name: true, nameAr: true, crNumber: true, phone: true, city: true, zone: true, street: true, buildingNo: true } });
         const { companyDisplayName } = await this.settings.getSetting(companyCode, "general");
         const address = [c.buildingNo && `Building ${c.buildingNo}`, c.street && `Street ${c.street}`, c.zone && `Zone ${c.zone}`, c.city].filter(Boolean).join(", ");

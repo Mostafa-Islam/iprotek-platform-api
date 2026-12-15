@@ -32,6 +32,7 @@ const ENQUIRY_INCLUDE = {
     building: { select: { id: true, code: true, name: true } },
     units: { select: { id: true, number: true }, orderBy: { number: "asc" } },
     party: { select: { id: true, code: true, name: true, type: true } },
+    agentParty: { select: { id: true, code: true, name: true } },
     _count: { select: { viewings: true, offers: true } },
 } satisfies Prisma.LeaseEnquiryInclude;
 type EnquiryRow = Prisma.LeaseEnquiryGetPayload<{ include: typeof ENQUIRY_INCLUDE }>;
@@ -128,7 +129,7 @@ export class EnquiriesService {
                     },
                     select: { id: true, code: true },
                 });
-                await addEvent(tx, checked.companyId, { enquiryId: enquiry.id }, "CREATED", `Enquiry from ${dto.prospectName} (${sourceText(dto)})`, actor);
+                await addEvent(tx, checked.companyId, { enquiryId: enquiry.id }, "CREATED", `Enquiry from ${dto.prospectName} (${sourceText(dto, checked.agentLabel)})`, actor);
                 await this.audit.log(tx, {
                     companyId: checked.companyId,
                     action: "CREATE",
@@ -148,7 +149,7 @@ export class EnquiriesService {
         const current = await this.findVisible(companyCode, actor, id);
         if (!OPEN_ENQUIRY_STATUSES.includes(current.status)) throw new ConflictException(`${current.code} is ${ENQUIRY_STATUS_LABEL[current.status].toLowerCase()} — it can't be edited`);
         if (dto.buildingId !== current.buildingId && current._count.offers > 0) throw new ConflictException(`${current.code} has offers — its building can't change`);
-        const checked = await this.checkBody(companyCode, actor, dto);
+        const checked = await this.checkBody(companyCode, actor, dto, current);
 
         const data = toData(dto, checked.assignedToName);
         const before = { ...pick(current), budgetMonthly: toNum(current.budgetMonthly), wantedFrom: plain(current.wantedFrom) };
@@ -156,6 +157,7 @@ export class EnquiriesService {
         const unitsBefore = current.units.map((u) => u.number).sort().join(", ");
         const unitsAfter = checked.unitNumbers.sort().join(", ");
         if (unitsBefore !== unitsAfter) changes.units = { from: unitsBefore || null, to: unitsAfter || null };
+        if ((dto.agentPartyId ?? null) !== current.agentPartyId) changes.agent = { from: current.agentParty?.name ?? null, to: checked.agentLabel };
         if (dto.buildingId !== current.buildingId) changes.building = { from: current.building.code, to: checked.buildingCode };
         if (!Object.keys(changes).length && dto.partyId === current.partyId) return { ok: true };
 
@@ -299,19 +301,21 @@ export class EnquiriesService {
     }
 
     // Building (company + scope), units of it, party, leasing officer → 400 when wrong
-    private async checkBody(companyCode: string, actor: Actor, dto: EnquiryDto) {
+    private async checkBody(companyCode: string, actor: Actor, dto: EnquiryDto, current?: EnquiryRow) {
         const building = await this.prisma.building.findFirst({ where: { id: dto.buildingId, company: { code: companyCode } }, select: { id: true, code: true, companyId: true } });
         if (!building || !allowsBuilding(actor.scope, building.id)) throw new BadRequestException("Building not found in your company");
         const units = await this.prisma.unit.findMany({ where: { id: { in: dto.unitIds }, buildingId: building.id, category: "UNIT" }, select: { number: true } });
         if (units.length !== new Set(dto.unitIds).size) throw new BadRequestException("Pick units (not common areas) of the chosen building");
         if (dto.partyId) await this.parties.assertParty(building.companyId, dto.partyId, "Party");
+        // Checked when it is chosen; an agent already on the enquiry may have been deactivated since
+        const agent = !dto.agentPartyId ? null : dto.agentPartyId === current?.agentParty?.id ? current.agentParty : await this.parties.assertAgent(building.companyId, dto.agentPartyId);
         let assignedToName: string | null = null;
         if (dto.assignedToId) {
             const officer = await this.prisma.user.findFirst({ where: { id: dto.assignedToId, companyId: building.companyId, status: "ACTIVE" }, select: { name: true } });
             if (!officer) throw new BadRequestException("Leasing officer not found in your company");
             assignedToName = officer.name;
         }
-        return { companyId: building.companyId, buildingCode: building.code, unitNumbers: units.map((u) => u.number), assignedToName };
+        return { companyId: building.companyId, buildingCode: building.code, unitNumbers: units.map((u) => u.number), assignedToName, agentLabel: agent?.name ?? null };
     }
 }
 
@@ -327,6 +331,7 @@ function toData(dto: EnquiryDto, assignedToName: string | null) {
         unitType: dto.unitType || null,
         source: dto.source,
         agentName: dto.agentName || null,
+        agentPartyId: dto.agentPartyId ?? null,
         assignedToId: dto.assignedToId ?? null,
         assignedToName,
         notes: dto.notes || null,
@@ -338,7 +343,7 @@ function pick(e: Record<string, unknown>) {
     return Object.fromEntries(AUDITED.map((k) => [k, e[k] ?? null]));
 }
 
-const sourceText = (dto: EnquiryDto) => (dto.source === "AGENT" && dto.agentName ? `agent ${dto.agentName}` : dto.source.toLowerCase().replace("_", " "));
+const sourceText = (dto: EnquiryDto, agent: string | null) => (dto.source === "AGENT" && (agent ?? dto.agentName) ? `agent ${agent ?? dto.agentName}` : dto.source.toLowerCase().replace("_", " "));
 
 // Flat row for the front end
 function toRow({ building, units, party, _count, createdById: _c, ...e }: EnquiryRow) {

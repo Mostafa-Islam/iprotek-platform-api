@@ -10,7 +10,8 @@
  *                            joint inspection required before "rectified".
  *          - "leasing"     → Leasing & Contracts (Step 38): offer approval mode, four-eyes, default term / notice /
  *                            deposit / cheques, registration required to activate, offer validity.
- *          - "rent"        → Rent, cheques and deposits (Step 39, module "leasing"): grace days, bounced cheque fee, refund four-eyes.
+ *          - "rent"        → Rent, cheques and deposits (Step 39, module "leasing"): grace days, bounced cheque fee, refund four-eyes,
+ *                            facility block for overdue rent (Step 40).
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -128,6 +129,10 @@ const DEFECT_DEFAULTS: z.infer<typeof defectsSchema> = {
 // months), or none (the offer goes straight to APPROVED when submitted)
 export const OFFER_APPROVAL_MODES = ["ALWAYS", "BELOW_ASKING", "NEVER"] as const;
 
+// The same values as the CommissionBasis / CommissionPayer enums of the database
+export const COMMISSION_BASES = ["PERCENT_OF_ANNUAL_RENT", "MONTHS_OF_RENT"] as const;
+export const COMMISSION_PAYERS = ["OWNER", "TENANT", "COMPANY"] as const;
+
 const leasingSchema = z.object({
     offerApproval: z.enum(OFFER_APPROVAL_MODES),
     fourEyes: z.boolean(), // the person who submitted an offer can't approve it
@@ -136,6 +141,12 @@ const leasingSchema = z.object({
     defaultDepositMonths: z.number().min(0, "0 or more").max(12, "At most 12 months"), // deposit = N × monthly rent (recorded only)
     defaultChequeCount: z.int("Whole number").min(1, "At least 1").max(60, "At most 60"),
     requireRegistrationToActivate: z.boolean(), // activation needs the lease registration number + date
+    // Agents' commission (Step 40, #13): the defaults of a contract that names an agent
+    commissionBasis: z.enum(COMMISSION_BASES),
+    commissionValue: z.number("Enter a value").min(0, "0 or more").max(100, "At most 100").multipleOf(0.01, "At most 2 decimals"), // % of the annual rent, or months
+    commissionPayer: z.enum(COMMISSION_PAYERS),
+    commissionOnRenewal: z.boolean(), // a renewal makes a commission too
+    commissionFourEyes: z.boolean(), // who activated the lease can't approve its commission
     offerValidDays: z.int("Whole days").min(1, "At least 1 day").max(90, "At most 90 days"), // default "valid until" = today + N
 });
 
@@ -149,6 +160,11 @@ const LEASING_DEFAULTS: z.infer<typeof leasingSchema> = {
     defaultDepositMonths: 1,
     defaultChequeCount: 12,
     requireRegistrationToActivate: false,
+    commissionBasis: "MONTHS_OF_RENT",
+    commissionValue: 0.5, // half a month
+    commissionPayer: "TENANT",
+    commissionOnRenewal: false,
+    commissionFourEyes: true,
     offerValidDays: 7,
 };
 
@@ -158,9 +174,20 @@ const rentSchema = z.object({
     graceDays: z.int("Whole days").min(0, "0 or more").max(30, "At most 30 days"), // late only after due date + N days
     bouncedChequeFee: z.number("Enter an amount").min(0, "0 or more").max(100_000, "Too large").multipleOf(0.01, "At most 2 decimals"), // default bank charge, recorded only
     refundFourEyes: z.boolean(), // who asks for a deposit refund can't approve it
+    // Defaulters (Step 40, #11): a unit whose rent is overdue can't book facilities (leasing/rent/arrears-restriction.ts)
+    restrictOnArrears: z.boolean(),
+    restrictAfterDays: z.int("Whole days").min(0, "0 or more").max(365, "At most 365 days"), // more than N days after the due date
+    restrictMinAmount: z.number("Enter an amount").min(0, "0 or more").max(1_000_000, "Too large").multipleOf(0.01, "At most 2 decimals"), // QAR
 });
 
-const RENT_DEFAULTS: z.infer<typeof rentSchema> = { graceDays: 5, bouncedChequeFee: 0, refundFourEyes: true };
+const RENT_DEFAULTS: z.infer<typeof rentSchema> = {
+    graceDays: 5,
+    bouncedChequeFee: 0,
+    refundFourEyes: true,
+    restrictOnArrears: true,
+    restrictAfterDays: 30,
+    restrictMinAmount: 1,
+};
 
 // ---------- Registry ----------
 

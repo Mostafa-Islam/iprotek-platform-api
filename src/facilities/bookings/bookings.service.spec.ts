@@ -13,6 +13,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { AuditService } from "../../audit/audit.service.js";
 import type { Actor, DataScope, DataScopeService } from "../../auth/data-scope.js";
+import type { UnitRestrictionsService } from "../../locations/restrictions/unit-restrictions.service.js";
 import type { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
 import type { FacilitiesService } from "../facilities/facilities.service.js";
@@ -75,7 +76,6 @@ function fakePrisma() {
         calls,
         resident: { findFirst: track("resident.findFirst", residentRow) },
         facility: { findFirst: track("facility.findFirst", facility()) },
-        facilityUnitBlock: { findUnique: track("block", null) },
         facilityBooking: {
             findMany: track("bookings.findMany", []),
             findFirst: track("bookings.findFirst", null),
@@ -104,13 +104,15 @@ function setup(scope: DataScope = { kind: "all" }, permissions = ["*"]) {
         findVisible: vi.fn(async () => facility()),
         clock: vi.fn(() => facilityClock(settings, "TNT-0001")),
     };
+    const restrictions = { reasonFor: vi.fn(async (): Promise<string | null> => null) }; // core: not blocked
     const service = new BookingsService(
         prisma as unknown as PrismaService,
         facilities as unknown as FacilitiesService,
         { actor: vi.fn(async () => actor) } as unknown as DataScopeService,
         audit as unknown as AuditService,
+        restrictions as unknown as UnitRestrictionsService,
     );
-    return { service, prisma, audit, facilities };
+    return { service, prisma, audit, facilities, restrictions };
 }
 
 const myBooking = (over: Record<string, unknown> = {}) => ({ facilityId: "f1", date: inDays(3), start: "18:00", end: "19:00", guests: 0, notes: null, ...over });
@@ -186,8 +188,8 @@ describe("closures, limits and the office override", () => {
     });
 
     it("refuses a blocked unit even for the office", async () => {
-        const { service, prisma } = setup();
-        prisma.facilityUnitBlock.findUnique.mockResolvedValueOnce({ reason: "Service charges unpaid" });
+        const { service, restrictions } = setup();
+        restrictions.reasonFor.mockResolvedValueOnce("Service charges unpaid");
         await expect(service.createForResident("TNT-0001", "u-office", officeBooking({ overrideReason: "Management approved it" }))).rejects.toThrow("Bookings are blocked for this unit: Service charges unpaid");
     });
 });

@@ -23,6 +23,8 @@ import type { PrismaService } from "../../prisma/prisma.service.js";
 import type { ResidentsService } from "../../residents/residents.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
 import type { OffersService } from "../offers/offers.service.js";
+import type { CommissionsService } from "../commissions/commissions.service.js";
+import type { ArrearsRestrictionService } from "../rent/arrears-restriction.service.js";
 import type { DepositsService } from "../deposits/deposits.service.js";
 import type { PartiesService } from "../parties/parties.service.js";
 import type { RentLedgerService } from "../rent/rent-ledger.service.js";
@@ -43,6 +45,11 @@ const LEASING_DEFAULTS = {
     defaultChequeCount: 12,
     requireRegistrationToActivate: false,
     offerValidDays: 7,
+    commissionBasis: "MONTHS_OF_RENT",
+    commissionValue: 0.5,
+    commissionPayer: "TENANT",
+    commissionOnRenewal: false,
+    commissionFourEyes: true,
 };
 
 // A signed lease of U-0301 from 1 Dec 2026 (the row as findVisible reads it)
@@ -135,7 +142,10 @@ function setup(
         closeWithContract: vi.fn(async () => (calls.push("rent.close"), { cancelled: 0, credit: 0, chequesToReturn: 0 })),
     };
     const deposits = { moveFromOffer: vi.fn(async () => 0), moveFromRenewed: vi.fn(async () => (calls.push("deposit.move"), 9000)) };
-    const audit = { log: vi.fn(async () => undefined) };
+    // Step 40: the agent's commission, the facility block for overdue rent
+    const commissions = { createForActivation: vi.fn(async (): Promise<string | null> => (calls.push("commission"), null)) };
+    const restriction = { sync: vi.fn(async (): Promise<string | null> => (calls.push("restriction"), null)) };
+    const audit = { log: vi.fn(async (..._args: unknown[]) => undefined) };
     const scopes = { actor: vi.fn(async () => ({ userId: "u-admin", name: "Admin", staffId: null, permissions: ["*"], scope: { kind: "all" } })) };
     const settings = {
         companyToday: vi.fn(async () => d(TODAY)),
@@ -148,13 +158,15 @@ function setup(
         settings as unknown as SettingsService,
         residents as unknown as ResidentsService,
         { removeQuietly: vi.fn() } as unknown as StorageService,
-        { assertParty: vi.fn(async (_c: string, id: string) => ({ id, code: "PTY-0001", name: "Owner LLC", status: "ACTIVE" })) } as unknown as PartiesService,
+        { assertAgent: vi.fn(async () => ({})), assertParty: vi.fn(async (_c: string, id: string) => ({ id, code: "PTY-0001", name: "Owner LLC", status: "ACTIVE" })) } as unknown as PartiesService,
         {} as OffersService,
         holdings as unknown as HoldingsService,
         rent as unknown as RentLedgerService,
         deposits as unknown as DepositsService,
+        commissions as unknown as CommissionsService,
+        restriction as unknown as ArrearsRestrictionService,
     );
-    return { service, prisma, residents, holdings, audit, calls, rent, deposits };
+    return { service, prisma, residents, holdings, audit, calls, rent, deposits, commissions, restriction };
 }
 
 // A typed-in lease body ("Existing tenant": no tenant party, the current Master Tenant instead)
@@ -397,5 +409,45 @@ describe("rent hooks (Step 39)", () => {
         const { service, rent } = setup(lease({ kind: "MANAGEMENT" }));
         await service.activate("TNT-0001", "u-admin", "k1", {});
         expect(rent.generate).not.toHaveBeenCalled();
+    });
+});
+
+describe("agent commission and facility block (Step 40)", () => {
+    const agentTerms = { agentPartyId: "p-agent", commissionBasis: "MONTHS_OF_RENT", commissionValue: 0.5, commissionPayer: "OWNER" };
+
+    it("activation makes the commission in its transaction, then reads the arrears after the new status", async () => {
+        const { service, commissions, restriction, prisma, calls, audit } = setup(lease(agentTerms));
+        commissions.createForActivation.mockResolvedValueOnce("commission COM-000001 due");
+        restriction.sync.mockResolvedValueOnce("blocked");
+        await service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(commissions.createForActivation).toHaveBeenCalledWith(prisma, expect.objectContaining({ id: "k1", agentPartyId: "p-agent" }), false, expect.anything());
+        expect(restriction.sync).toHaveBeenCalledWith(prisma, "k1");
+        expect(calls.indexOf("contract.updateMany")).toBeGreaterThan(-1);
+        expect(prisma.contract.updateMany.mock.invocationCallOrder[0]).toBeLessThan(restriction.sync.mock.invocationCallOrder[0]);
+        expect(audit.log).toHaveBeenCalledTimes(1);
+        expect((audit.log.mock.calls[0][1] as { summary: string }).summary).toMatch(/commission COM-000001 due — facility bookings blocked/);
+        // The timeline line is for everybody with leasing.view → no commission in it
+        expect(JSON.stringify(prisma.leasingEvent.create.mock.calls)).not.toContain("COM-000001");
+    });
+
+    it("the end of a lease reads the arrears too; an agreement never does", async () => {
+        const active = setup(lease({ status: "ACTIVE", activatedOn: d("2026-12-01") }));
+        await active.service.terminate("TNT-0001", "u-admin", "k1", { endedOn: TODAY, reason: "Left the country early" });
+        expect(active.restriction.sync).toHaveBeenCalledTimes(1);
+        const agreement = setup(lease({ kind: "MANAGEMENT", code: "MGT-0001" }));
+        await agreement.service.activate("TNT-0001", "u-admin", "k1", {});
+        expect(agreement.restriction.sync).not.toHaveBeenCalled();
+        expect(agreement.commissions.createForActivation).not.toHaveBeenCalled();
+    });
+
+    it("the commission can change while SIGNED, not once ACTIVE; terms come from the setting", async () => {
+        const signed = setup(lease({ ...agentTerms, services: [] }));
+        await signed.service.update("TNT-0001", "u-admin", "k1", { commissionPayer: "TENANT" });
+        expect(signed.prisma.contract.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ agentPartyId: "p-agent", commissionValue: 0.5, commissionPayer: "TENANT" }) }));
+        const active = setup(lease({ ...agentTerms, status: "ACTIVE", services: [] }));
+        await expect(active.service.update("TNT-0001", "u-admin", "k1", { commissionPayer: "TENANT" })).rejects.toThrow("only the registration");
+        const cleared = setup(lease({ ...agentTerms, services: [] }));
+        await cleared.service.update("TNT-0001", "u-admin", "k1", { agentPartyId: null });
+        expect(cleared.prisma.contract.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ agentPartyId: null, commissionBasis: null, commissionValue: null }) }));
     });
 });

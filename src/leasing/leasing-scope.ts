@@ -54,6 +54,9 @@ export function partyScopeFilter(actor: Actor): Prisma.LeasePartyWhereInput {
             { ownerContracts: { some: contracts } },
             { tenantContracts: { some: contracts } },
             { enquiries: { some: enquiries } },
+            // Agents of what I may see (Step 40)
+            { agentContracts: { some: contracts } },
+            { agentEnquiries: { some: enquiries } },
         ],
     };
 }

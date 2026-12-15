@@ -31,6 +31,7 @@ import { EnquiriesService } from "../enquiries/enquiries.service.js";
 import { addEvent, isOfferExpired, nextLeasingCode, offerListWhere, offerScopeFilter, plain, toDateCol, toNum, type Tx } from "../leasing-scope.js";
 import { OFFER_STATUS_LABEL, offerMoveProblem, OPEN_ENQUIRY_STATUSES, OPEN_OFFER_STATUSES } from "../leasing-status.js";
 import type { ReasonDto } from "../leasing.schema.js";
+import { PartiesService } from "../parties/parties.service.js";
 import type { ApproveOfferDto, OfferDto, OfferFilterDto } from "./offer.schema.js";
 
 const OFFER_INCLUDE = {
@@ -38,11 +39,12 @@ const OFFER_INCLUDE = {
     unit: { select: { id: true, number: true, type: true, areaSqm: true } },
     enquiry: { select: { id: true, code: true, status: true, prospectName: true, prospectPhone: true, partyId: true, assignedToName: true } },
     contract: { select: { id: true, code: true, status: true } },
+    agentParty: { select: { id: true, code: true, name: true } },
 } satisfies Prisma.LeaseOfferInclude;
 type OfferRow = Prisma.LeaseOfferGetPayload<{ include: typeof OFFER_INCLUDE }>;
 
 // The terms an edit compares (audit "changes")
-const TERMS = ["monthlyRent", "paymentFrequency", "chequeCount", "depositAmount", "freeMonths", "startDate", "termMonths", "endDate", "terms", "validUntil", "unit"] as const;
+const TERMS = ["monthlyRent", "paymentFrequency", "chequeCount", "depositAmount", "freeMonths", "startDate", "termMonths", "endDate", "terms", "validUntil", "unit", "agent"] as const;
 
 @Injectable()
 export class OffersService {
@@ -53,6 +55,7 @@ export class OffersService {
         private readonly settings: SettingsService,
         private readonly enquiries: EnquiriesService,
         private readonly holdings: HoldingsService,
+        private readonly parties: PartiesService, // the agent (Step 40)
     ) { }
 
     async findAll(companyCode: string, userId: string, filter: OfferFilterDto) {
@@ -80,12 +83,15 @@ export class OffersService {
         if (!OPEN_ENQUIRY_STATUSES.includes(enquiry.status)) throw new ConflictException(`${enquiry.code} is closed — no new offers`);
         const unit = await this.checkUnit(enquiry.buildingId, dto.unitId);
         const values = await this.values(companyCode, dto);
+        // The agent: the chosen one, else the enquiry's (Step 40)
+        const agentPartyId = dto.agentPartyId === undefined ? enquiry.agentPartyId : dto.agentPartyId;
+        if (agentPartyId && agentPartyId !== enquiry.agentPartyId) await this.parties.assertAgent(enquiry.companyId, agentPartyId);
 
         return withCodeRetry(() =>
             this.prisma.$transaction(async (tx) => {
                 const code = await nextLeasingCode((a) => tx.leaseOffer.findFirst(a), enquiry.companyId, "OFR-", 6);
                 const offer = await tx.leaseOffer.create({
-                    data: { ...values, companyId: enquiry.companyId, code, enquiryId: enquiry.id, buildingId: enquiry.buildingId, unitId: unit.id, createdById: actor.userId, createdByName: actor.name },
+                    data: { ...values, companyId: enquiry.companyId, code, enquiryId: enquiry.id, buildingId: enquiry.buildingId, unitId: unit.id, agentPartyId, createdById: actor.userId, createdByName: actor.name },
                     select: { id: true, code: true },
                 });
                 await addEvent(tx, enquiry.companyId, { offerId: offer.id }, "CREATED", `Offer for ${unit.number}: QAR ${dto.monthlyRent}/month, ${dto.termMonths} months from ${dto.startDate}`, actor);
@@ -113,11 +119,13 @@ export class OffersService {
         if (dto.enquiryId !== current.enquiryId) throw new BadRequestException("An offer stays with its enquiry");
         const unit = await this.checkUnit(current.buildingId, dto.unitId);
         const values = await this.values(companyCode, dto, plain(current.validUntil));
+        const agentPartyId = dto.agentPartyId === undefined ? current.agentPartyId : dto.agentPartyId;
+        const agent = !agentPartyId ? null : agentPartyId === current.agentPartyId ? current.agentParty : await this.parties.assertAgent(current.companyId, agentPartyId);
 
-        const changes = diffChanges(termsOf({ ...current, unit: current.unit.number }), termsOf({ ...values, unit: unit.number }));
+        const changes = diffChanges(termsOf({ ...current, unit: current.unit.number, agent: current.agentParty?.name }), termsOf({ ...values, unit: unit.number, agent: agent?.name }));
         if (!Object.keys(changes).length) return { ok: true };
         await this.prisma.$transaction(async (tx) => {
-            const saved = await tx.leaseOffer.updateMany({ where: { id, status: "DRAFT", updatedAt: current.updatedAt }, data: { ...values, unitId: unit.id } });
+            const saved = await tx.leaseOffer.updateMany({ where: { id, status: "DRAFT", updatedAt: current.updatedAt }, data: { ...values, unitId: unit.id, agentPartyId } });
             if (saved.count === 0) throw new ConflictException("This offer was just changed by someone else — reload and try again");
             await addEvent(tx, current.companyId, { offerId: id }, "UPDATED", "Terms edited", actor);
             await this.audit.log(tx, {

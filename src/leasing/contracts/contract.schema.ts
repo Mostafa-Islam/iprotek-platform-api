@@ -4,11 +4,13 @@
  *          - create: TENANT_LEASE from an ACCEPTED offer (terms come from the offer) or entered directly (one unit; an
  *            existing current Master Tenant may be chosen as the resident — onboarding leases that already run), or
  *            MANAGEMENT (owner ↔ the FM company: building, units (none = whole building), fee % or fixed, services)
- *          - update: DRAFT = every term; SIGNED / ACTIVE = registration, renewal terms and notes only (the service decides)
+ *          - update: DRAFT = every term; SIGNED / ACTIVE = registration, renewal terms and notes only (the service
+ *            decides); the agent and commission also while SIGNED (Step 40)
  *          - sign, activate (move-in date), notice, terminate, close as expired, renew, cancel
  *          - list filters (?expiring=90|60|30|ended — the same rule as expiryInfo, through contractListWhere)
  */
 import { z } from "zod";
+import { COMMISSION_BASES, COMMISSION_PAYERS } from "../../settings/settings.registry.js";
 import { money, note, plainDate, reason, statusList } from "../leasing.schema.js";
 import { PAYMENT_FREQUENCIES } from "../offers/offer.schema.js";
 
@@ -49,6 +51,10 @@ const leaseSchema = z
         freeMonths: z.int().min(0).max(12).nullish(),
         startDate: plainDate.nullish(),
         endDate: plainDate.nullish(),
+        agentPartyId: z.uuid().nullish(), // an agent / broker (party with isAgent) → a commission on activation (Step 40)
+        commissionBasis: z.enum(COMMISSION_BASES).nullish(), // none = the "leasing" setting
+        commissionValue: z.number("Enter the commission").min(0, "0 or more").max(100, "At most 100").multipleOf(0.01, "At most 2 decimals").nullish(),
+        commissionPayer: z.enum(COMMISSION_PAYERS).nullish(),
     })
     .superRefine((d, ctx) => {
         if (d.offerId) return; // the terms come from the offer
@@ -98,6 +104,10 @@ export const updateContractSchema = z
         feeType: z.enum(FEE_TYPES).nullish(),
         feeValue: money.nullish(),
         services: z.array(z.enum(MANAGEMENT_SERVICES)).optional(),
+        agentPartyId: z.uuid().nullish(), // an agent / broker (party with isAgent) → a commission on activation (Step 40)
+        commissionBasis: z.enum(COMMISSION_BASES).nullish(), // none = the "leasing" setting
+        commissionValue: z.number("Enter the commission").min(0, "0 or more").max(100, "At most 100").multipleOf(0.01, "At most 2 decimals").nullish(),
+        commissionPayer: z.enum(COMMISSION_PAYERS).nullish(),
         startDate: plainDate.optional(),
         endDate: plainDate.optional(),
         renewalTerms: common.renewalTerms,

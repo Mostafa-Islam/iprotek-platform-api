@@ -48,6 +48,10 @@
  *          rent is late; LSE-000006 (terminated) = deposit settled (unpaid rent + cleaning deducted, the rest refunded);
  *          LSE-000007 (signed) = its booking deposit moved to the security deposit + 12 cheques waiting for the activation; the
  *          accepted offer holds a booking deposit of QAR 2,000.
+ *          Owner billing (Step 40, seedOwnerBilling — made with the app's own services): the agent Doha Homes Brokerage with 2
+ *          commissions (COM-000001 owner-paid, paid to the agent, on the first invoice; COM-000002 tenant-paid, due), MGT-0001
+ *          invoiced for the last 2 months (the older one settled by the remittance to the owner, the newer one unpaid), MGT-0002 a
+ *          draft for its last finished quarter; the units with old arrears can't book facilities (LSE-000001 and LSE-000002).
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -72,6 +76,19 @@ import { dayText } from "../src/maintenance/dlp-periods/dlp-rules.js";
 import { allocateOldestFirst } from "../src/leasing/rent/allocation.js";
 import { LEASE_SELECT, RentLedgerService, termsOfLease } from "../src/leasing/rent/rent-ledger.service.js";
 import { rentSchedule } from "../src/leasing/rent/rent-schedule.js";
+import type { AuditService } from "../src/audit/audit.service.js";
+import type { DataScopeService } from "../src/auth/data-scope.js";
+import { CommissionsService } from "../src/leasing/commissions/commissions.service.js";
+import { lastFinishedPeriod } from "../src/leasing/owner-billing/billing-period.js";
+import { AGREEMENT_SELECT, datesOf, OwnerFiguresService } from "../src/leasing/owner-billing/owner-figures.service.js";
+import { OwnerInvoicesService } from "../src/leasing/owner-billing/owner-invoices.service.js";
+import { OwnerStatementsService } from "../src/leasing/owner-billing/owner-statements.service.js";
+import { ArrearsRestrictionService } from "../src/leasing/rent/arrears-restriction.service.js";
+import type { RentService } from "../src/leasing/rent/rent.service.js";
+import { UnitRestrictionsService } from "../src/locations/restrictions/unit-restrictions.service.js";
+import { SETTINGS, type SettingKey } from "../src/settings/settings.registry.js";
+import type { SettingsService } from "../src/settings/settings.service.js";
+import type { SubscriptionsService } from "../src/subscriptions/subscriptions.service.js";
 import type { PrismaService } from "../src/prisma/prisma.service.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
@@ -320,6 +337,83 @@ async function seedRent(companyId: string) {
     };
 }
 
+// ---------- Owner invoices, commissions, facility block for overdue rent (Step 40) ----------
+// Through the app's own services (as the admin, default settings), so every figure is what the app would write.
+// No audit rows: there is no request — the Audit Log has its own samples.
+
+async function seedOwnerBilling(companyId: string) {
+    const code = "TNT-0001";
+    const today = dohaToday();
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const tech = await prisma.user.findFirstOrThrow({ where: { companyId, email: "rajesh.kumar@ims.qa" }, select: { id: true, name: true } });
+
+    const db = prisma as unknown as PrismaService;
+    const audit = { log: async () => undefined } as unknown as AuditService;
+    const scopes = { actor: async () => ({ userId: admin.id, name: admin.name, staffId: null, permissions: ["*"], scope: { kind: "all" } }) } as unknown as DataScopeService;
+    const settings = { companyToday: async () => new Date(`${today}T00:00:00.000Z`), getSetting: async (_code: string, key: SettingKey) => SETTINGS[key].defaults } as unknown as SettingsService;
+    const figures = new OwnerFiguresService();
+    const invoices = new OwnerInvoicesService(db, audit, scopes, settings, figures, new RentLedgerService(db), {} as RentService);
+    const statements = new OwnerStatementsService(db, scopes, settings, invoices, figures, {} as RentService);
+    const commissions = new CommissionsService(db, audit, scopes, settings);
+
+    const agreement = (no: string) => prisma.contract.findFirstOrThrow({ where: { companyId, code: no }, select: AGREEMENT_SELECT });
+    const [pearl, lusail] = [await agreement("MGT-0001"), await agreement("MGT-0002")];
+
+    // ---------- The agent and 2 commissions (the technician "activated" the leases, so the admin may approve) ----------
+    const parties = await prisma.leaseParty.count({ where: { companyId } });
+    const agent = await prisma.leaseParty.create({
+        data: {
+            companyId, code: `PTY-${String(parties + 1).padStart(4, "0")}`, type: "COMPANY", name: "Doha Homes Brokerage WLL", nameAr: "دوحة هومز للوساطة العقارية", crNumber: "77881", phone: "+974 44112233", email: "deals@dohahomes.qa",
+            contactName: "Nadia Rahman", contactPhone: "+974 55440011", contactIdType: "QID", contactIdNumber: "28463400055", isAgent: true, createdById: admin.id, createdByName: admin.name,
+        },
+        select: { id: true },
+    });
+    const leases = await prisma.contract.findMany({ where: { companyId, kind: "TENANT_LEASE", status: "ACTIVE", renewalOfId: null }, orderBy: { code: "asc" }, select: { id: true, buildingId: true } });
+    const ownerPaid = leases.find((l) => l.buildingId === pearl.buildingId); // its owner gets the invoices below
+    const tenantPaid = leases.find((l) => l.id !== ownerPaid?.id);
+    const commission = async (leaseId: string, payer: "OWNER" | "TENANT") => {
+        const lease = await prisma.contract.update({ where: { id: leaseId }, data: { agentPartyId: agent.id, commissionBasis: "MONTHS_OF_RENT", commissionValue: 0.5, commissionPayer: payer } });
+        await commissions.createForActivation(prisma, lease, false, { userId: tech.id, name: tech.name });
+        return prisma.commission.findUniqueOrThrow({ where: { contractId: leaseId }, select: { id: true } });
+    };
+    if (ownerPaid) {
+        const first = await commission(ownerPaid.id, "OWNER");
+        await commissions.approve(code, admin.id, first.id);
+        await commissions.pay(code, admin.id, first.id, { paidOn: plusDays(today, -20), method: "BANK_TRANSFER", reference: "TRF-AGENT-01" });
+    }
+    if (tenantPaid) await commission(tenantPaid.id, "TENANT");
+
+    // ---------- Invoices ----------
+    const make = async (agreementId: string, month: string) => (await invoices.generate(code, admin.id, { month, agreementIds: [agreementId] })).created[0]?.id;
+    const month = (back: number) => {
+        const [y, m] = today.split("-").map(Number);
+        return new Date(Date.UTC(y, m - 1 - back, 1)).toISOString().slice(0, 7);
+    };
+    // Two months ago: issued, then settled from the rent paid over to the owner
+    const older = await make(pearl.id, month(2));
+    if (older) {
+        await invoices.issue(code, admin.id, older);
+        const read = () => prisma.ownerInvoice.findUniqueOrThrow({ where: { id: older }, select: { rentCollected: true, total: true, paidAmount: true } });
+        if (Number((await read()).rentCollected) > 0) await statements.remit(code, admin.id, older, { paidOn: plusDays(today, -5), deductInvoice: true, method: "BANK_TRANSFER", reference: "TRF-OWNER-01" });
+        // What that month's rent didn't cover: the owner transferred it, so this invoice is always PAID
+        const i = await read();
+        const left = (Math.round(Number(i.total) * 100) - Math.round(Number(i.paidAmount) * 100)) / 100;
+        if (left > 0) await invoices.pay(code, admin.id, older, { paidOn: plusDays(today, -4), amount: left, method: "BANK_TRANSFER", reference: "TRF-OWNER-02" });
+    }
+    // Last month: issued, not paid
+    const newer = await make(pearl.id, month(1));
+    if (newer) await invoices.issue(code, admin.id, newer);
+    // Lusail (quarterly, fixed fee): a draft with extra works
+    const quarter = lastFinishedPeriod(datesOf(lusail), today);
+    const draft = quarter ? await make(lusail.id, quarter.end.slice(0, 7)) : undefined;
+    if (draft) await invoices.update(code, admin.id, draft, { extraWorks: [{ description: "Repainting of the level 01 corridor", amount: 1850, reference: "WO-000004" }], notes: "Photos sent to the owner" });
+
+    // ---------- Facility block: the same run as the hourly job ----------
+    const restrictions = new ArrearsRestrictionService(db, audit, settings, { hasModule: async () => true } as unknown as SubscriptionsService, new UnitRestrictionsService(db));
+    const { blocked } = await restrictions.runCompany({ id: companyId, code });
+    return { invoices: await prisma.ownerInvoice.count({ where: { companyId } }), commissions: await prisma.commission.count({ where: { companyId } }), remittances: await prisma.ownerRemittance.count({ where: { companyId } }), blocked };
+}
+
 async function main() {
     // Safety check: the permission list lives in two places (front + API) — CLAUDE.md §6.8
     const unknown = unknownDefaultPermissions();
@@ -334,6 +428,12 @@ async function main() {
         const where = { company: { code } };
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
+        // Owner billing (Step 40): payments / remittances / commissions point to invoices, all of them to contracts (NoAction)
+        await prisma.ownerInvoicePayment.deleteMany({ where });
+        await prisma.ownerRemittance.deleteMany({ where });
+        await prisma.ownerInvoiceLine.deleteMany({ where });
+        await prisma.commission.deleteMany({ where });
+        await prisma.ownerInvoice.deleteMany({ where });
         // Rent (Step 39): money points to contracts / offers (NoAction) → before them (allocations, entries, receipts cascade)
         await prisma.rentPayment.deleteMany({ where });
         await prisma.rentCheque.deleteMany({ where });
@@ -482,6 +582,7 @@ async function main() {
     const fac = await seedFacilities(company.id, resident);
     const leasing = await seedLeasing(company.id, resident);
     const rent = await seedRent(company.id);
+    const owner = await seedOwnerBilling(company.id);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -499,6 +600,7 @@ async function main() {
             `${leasing.agreements} management agreements, leasing data on ${leasing.units} units`,
     );
     console.log(`Rent (Step 39): ${rent.installments} installments, ${rent.payments} payments, ${rent.cheques} cheques, ${rent.deposits} deposits (1 top-up due, 1 settled, 1 booking deposit)`);
+    console.log(`Owner billing (Step 40): ${owner.invoices} owner invoices, ${owner.remittances} remittance, ${owner.commissions} commissions, ${owner.blocked} unit(s) blocked for overdue rent`);
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------
@@ -2574,7 +2676,7 @@ async function seedFacilities(companyId: string, resident: ResidentLogin) {
 
     // ---------- Blocked unit (defaulters hook): a third Lusail householder ----------
     if (l3) {
-        await prisma.facilityUnitBlock.create({ data: { companyId, unitId: l3.stays[0].unitId, reason: "Service charges unpaid (Q3) — please contact the management office", blockedById: admin.id, blockedByName: admin.name } });
+        await prisma.unitRestriction.create({ data: { companyId, unitId: l3.stays[0].unitId, kind: "FACILITY_BOOKING", source: "MANUAL", reason: "Service charges unpaid (Q3) — please contact the management office", createdById: admin.id, createdByName: admin.name } });
     }
 
     return { facilities: specs.length, bookings: BOOKINGS.length, mine: BOOKINGS.filter((b) => b.who === "me").length };
@@ -2613,7 +2715,7 @@ async function seedLeasing(companyId: string, resident: ResidentLogin) {
     // Current Master Tenants (open stay) without tenant members, in Pearl Tower and Lusail Residence
     const masterTenants = await prisma.resident.findMany({
         where: { companyId, buildingId: { in: [pearl.id, lusail.id] }, type: "master_tenant", status: "ACTIVE", stays: { some: { movedOutOn: null } }, unitId: { notIn: [...busy] } },
-        orderBy: [{ buildingId: "asc" }, { name: "asc" }],
+        orderBy: [{ building: { code: "asc" } }, { name: "asc" }], // Pearl Tower first: its owner's invoices (Step 40) need its rent
         select: { id: true, name: true, phone: true, email: true, idType: true, idNumber: true, unitId: true, buildingId: true, unit: { select: { number: true } }, stays: { where: { movedOutOn: null }, select: { id: true, movedInOn: true } } },
     });
     const withoutMembers = [];

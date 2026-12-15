@@ -24,6 +24,7 @@ import type { ReasonDto } from "../leasing.schema.js";
 import { allocateOldestFirst } from "../rent/allocation.js";
 import { OPEN_INSTALLMENT_STATUSES } from "../rent/arrears-rules.js";
 import { qar, sumMoney } from "../rent/money.js";
+import { ArrearsRestrictionService, blockChanges, blockText } from "../rent/arrears-restriction.service.js";
 import { LEASE_SELECT, placesOfLease, RentLedgerService, termsOfLease, unitOf, type LeaseRow } from "../rent/rent-ledger.service.js";
 import { rentSchedule } from "../rent/rent-schedule.js";
 import { chequeListWhere, chequeScope, lockContract } from "../rent/rent-scope.js";
@@ -47,6 +48,7 @@ export class ChequesService {
         private readonly scopes: DataScopeService,
         private readonly settings: SettingsService,
         private readonly ledger: RentLedgerService,
+        private readonly restriction: ArrearsRestrictionService, // Step 40: facility block for overdue rent
     ) { }
 
     // ---------- Reads ----------
@@ -220,13 +222,15 @@ export class ChequesService {
             if (moved.count === 0) throw new ConflictException("This cheque was just changed by someone else — reload and try again");
             const text = `Cheque ${cheque.chequeNumber} (${qar(cheque.amount)}) ${message}`;
             await addEvent(tx, cheque.companyId, { contractId: lease.id }, "RENT", text, actor);
+            // Cleared = rent paid, bounced = due again → the facility block follows (Step 40)
+            const block = to === "CLEARED" || to === "BOUNCED" ? await this.restriction.sync(tx, lease.id) : null;
             await this.audit.log(tx, {
                 action: "STATUS_CHANGE",
                 entityType: AUDIT_ENTITY.rentCheque,
                 entityId: cheque.id,
                 entityCode: cheque.chequeNumber,
-                summary: `${lease.code}: ${text}`,
-                changes: { status: { from: CHEQUE_STATUS_LABEL[cheque.status], to: CHEQUE_STATUS_LABEL[to] } },
+                summary: `${lease.code}: ${text}${blockText(block)}`,
+                changes: { status: { from: CHEQUE_STATUS_LABEL[cheque.status], to: CHEQUE_STATUS_LABEL[to] }, ...blockChanges(block) },
                 places: placesOfLease(lease),
             });
         });

@@ -10,12 +10,17 @@
  *          History (this module registers its source there).
  *          Step 39 (requirements #12 cheques, #10 deposits): rent schedule + payments + receipts (rent/), post-dated cheques
  *          (cheques/), booking and security deposits (deposits/), their dashboard sections and reports (permissions rent.*).
- *          RentLedgerService is the only place that changes rent money; owner invoices = Step 40.
+ *          RentLedgerService is the only place that changes rent money.
+ *          Step 40 (#11, #15, #13): the facility block for overdue rent (rent/arrears-restriction.*, through the CORE unit
+ *          restrictions of LocationsModule), owner invoices / statements / remittances (owner-billing/), agents' commissions
+ *          (commissions/) and their dashboard sections and reports (permissions owner-billing.*).
  *          Every controller has @RequireModule("leasing").
  */
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { StorageModule } from "../common/storage/storage.module.js";
+import { LocationsModule } from "../locations/locations.module.js";
+import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
 import { ResidentsModule } from "../residents/residents.module.js";
 import { HistoryModule } from "../history/history.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
@@ -31,6 +36,18 @@ import { ChequesController } from "./cheques/cheques.controller.js";
 import { ChequesService } from "./cheques/cheques.service.js";
 import { DepositsController } from "./deposits/deposits.controller.js";
 import { DepositsService } from "./deposits/deposits.service.js";
+import { CommissionsController } from "./commissions/commissions.controller.js";
+import { CommissionsService } from "./commissions/commissions.service.js";
+import { OwnerBillingDashboardService } from "./dashboard/owner-billing-dashboard.service.js";
+import { OwnerFiguresService } from "./owner-billing/owner-figures.service.js";
+import { OwnerInvoicesController } from "./owner-billing/owner-invoices.controller.js";
+import { OwnerInvoicesService } from "./owner-billing/owner-invoices.service.js";
+import { OwnerStatementsController } from "./owner-billing/owner-statements.controller.js";
+import { OwnerStatementsService } from "./owner-billing/owner-statements.service.js";
+import { OwnerReportsController } from "./owner-billing/reports/owner-reports.controller.js";
+import { OwnerReportsService } from "./owner-billing/reports/owner-reports.service.js";
+import { ArrearsRestrictionJob } from "./rent/arrears-restriction.job.js";
+import { ArrearsRestrictionService } from "./rent/arrears-restriction.service.js";
 import { RentLedgerService } from "./rent/rent-ledger.service.js";
 import { RentController } from "./rent/rent.controller.js";
 import { RentService } from "./rent/rent.service.js";
@@ -49,7 +66,7 @@ import { LeasableUnitsService } from "./units/leasable-units.service.js";
 import { LeasingController } from "./units/leasing.controller.js";
 
 @Module({
-    imports: [ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule],
+    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule],
     controllers: [
         LeasingController,
         PartiesController,
@@ -63,6 +80,10 @@ import { LeasingController } from "./units/leasing.controller.js";
         LeasingDashboardController,
         LeasingReportsController,
         RentReportsController,
+        OwnerInvoicesController, // Step 40
+        OwnerStatementsController,
+        CommissionsController,
+        OwnerReportsController,
     ],
     providers: [
         LeasableUnitsService,
@@ -78,6 +99,14 @@ import { LeasingController } from "./units/leasing.controller.js";
         DepositsService,
         RentDashboardService,
         RentReportsService,
+        ArrearsRestrictionService, // facility block for overdue rent (Step 40)
+        ArrearsRestrictionJob, // … every hour
+        OwnerFiguresService, // what an owner invoice is made of
+        OwnerInvoicesService,
+        OwnerStatementsService, // statements + remittances
+        CommissionsService,
+        OwnerBillingDashboardService,
+        OwnerReportsService,
         LeasingDashboardService, // home dashboard widgets (Step 38c)
         LeasingReportsService, // occupancy, lease expiry, pipeline (Step 38c)
         LeasingHistorySource, // unit / building history (registers itself in the core HistoryRegistry)

@@ -1,7 +1,7 @@
 /**
  * File: src/leasing/units/leasable-units.service.ts
  * Purpose: Leasing data of the company's units (Step 38) — a module table (LeasableUnit), core Unit holds no module
- *          data (like FacilityUnitBlock) — and the leasing state of each unit, plus the form lists of the module.
+ *          data — and the leasing state of each unit, plus the form lists of the module.
  *          Rules:
  *          - only real units (category UNIT) of this company; buildings in scope ("assigned" outside → 404)
  *          - state: LEASED (an ACTIVE lease) > UNDER_OFFER (a submitted offer, or a draft / signed lease) > VACANT (marked
@@ -124,7 +124,7 @@ export class LeasableUnitsService {
         });
         const parties = await this.prisma.leaseParty.findMany({
             where: { company: { code: companyCode }, status: "ACTIVE" },
-            select: { id: true, code: true, name: true, type: true, phone: true, email: true },
+            select: { id: true, code: true, name: true, type: true, phone: true, email: true, isAgent: true },
             orderBy: { name: "asc" },
         });
         // Leasing officers: active users whose role can see leasing (or everything)

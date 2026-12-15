@@ -36,9 +36,12 @@
  *            activate → the rent schedule is generated (cheques received before are linked) and a renewal takes over the
  *            deposit of the old lease; terminate / close as expired → later installments are cancelled. Money lines of the
  *            timeline (type RENT) are sent only with rent.view. A contract with money on it can't be deleted (409)
+ *          - Step 40: a lease may name an agent with commission terms (default: the "leasing" setting; editable while DRAFT /
+ *            SIGNED) → the activation makes the commission (OWNER_BILLING lines: owner-billing.view); after activate / end the
+ *            facility block for overdue rent follows (ArrearsRestrictionService)
  */
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
-import type { Contract, ContractStatus, Prisma } from "../../generated/prisma/client.js";
+import type { Contract, ContractStatus, LeasingEventType, Prisma } from "../../generated/prisma/client.js";
 import { diffChanges } from "../../audit/audit-redact.js";
 import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
@@ -52,9 +55,12 @@ import { ResidentsService } from "../../residents/residents.service.js";
 import { SettingsService } from "../../settings/settings.service.js";
 import { addEvent, contractListWhere, contractScopeFilter, nextLeasingCode, plain, toDateCol, toNum, type Tx } from "../leasing-scope.js";
 import { CONTRACT_STATUS_LABEL, contractMoveProblem } from "../leasing-status.js";
+import { commissionTermsProblem } from "../commissions/commission-rules.js";
+import { CommissionsService } from "../commissions/commissions.service.js";
 import { DepositsService } from "../deposits/deposits.service.js";
 import { OffersService } from "../offers/offers.service.js";
 import { PartiesService } from "../parties/parties.service.js";
+import { ArrearsRestrictionService, blockChanges, blockText } from "../rent/arrears-restriction.service.js";
 import { qar } from "../rent/money.js";
 import { RentLedgerService } from "../rent/rent-ledger.service.js";
 import { lockContract } from "../rent/rent-scope.js";
@@ -84,16 +90,20 @@ const CONTRACT_INCLUDE = {
     renewal: { select: { id: true, code: true, status: true } },
     renewalOf: { select: { id: true, code: true, status: true } },
     offer: { select: { id: true, code: true } },
+    agentParty: { select: { id: true, code: true, name: true } },
 } satisfies Prisma.ContractInclude;
 type ContractRow = Prisma.ContractGetPayload<{ include: typeof CONTRACT_INCLUDE }>;
 
 // Fields that may change after signing (everything else is frozen from SIGNED on)
 const AFTER_SIGNING = ["registrationNumber", "registrationDate", "renewalTerms", "notes"] as const;
+// …and while it is only SIGNED: the agent and the commission (made by the activation, Step 40)
+const COMMISSION_FIELDS = ["agentPartyId", "commissionBasis", "commissionValue", "commissionPayer"] as const;
 
 // Labels used in summaries
 const KIND_LABEL = { TENANT_LEASE: "lease", MANAGEMENT: "management agreement" } as const;
 
 type Who = { userId: string | null; name: string };
+type CommissionInput = Partial<Pick<LeaseContractDto, "agentPartyId" | "commissionBasis" | "commissionValue" | "commissionPayer">>;
 
 @Injectable()
 export class ContractsService {
@@ -109,6 +119,8 @@ export class ContractsService {
         private readonly holdings: HoldingsService,
         private readonly rent: RentLedgerService, // Step 39: the schedule (activate / end)
         private readonly deposits: DepositsService, // Step 39: booking → security deposit, old lease → renewal
+        private readonly commissions: CommissionsService, // Step 40: the agent's commission (activate)
+        private readonly restriction: ArrearsRestrictionService, // Step 40: facility block for overdue rent
     ) { }
 
     // ---------- Reads ----------
@@ -129,8 +141,9 @@ export class ContractsService {
         const actor = await this.scopes.actor(userId);
         const today = await this.today(companyCode);
         const contract = await this.findVisible(companyCode, actor, id);
-        // Money lines only with rent.view (the timeline itself needs only leasing.view)
-        const events = await this.prisma.leasingEvent.findMany({ where: { contractId: id, ...(actorCan(actor, "rent.view") ? {} : { type: { not: "RENT" as const } }) }, orderBy: { at: "desc" }, take: 300 });
+        // Money lines only with rent.view / owner-billing.view (the timeline itself needs only leasing.view)
+        const hidden: LeasingEventType[] = [...(actorCan(actor, "rent.view") ? [] : ["RENT" as const]), ...(actorCan(actor, "owner-billing.view") ? [] : ["OWNER_BILLING" as const])];
+        const events = await this.prisma.leasingEvent.findMany({ where: { contractId: id, type: { notIn: hidden } }, orderBy: { at: "desc" }, take: 300 });
         const documents = actorCan(actor, "contract-documents.view")
             ? await this.prisma.contractDocument.findMany({
                   where: { contractId: id },
@@ -176,6 +189,7 @@ export class ContractsService {
         if (!tenant && !fromResident) throw new BadRequestException("Select the tenant (the enquiry has no party yet)");
         if (tenant && tenant.id === owner.id) throw new BadRequestException("The tenant and the landlord must be different parties");
         const tenantName = tenant?.name ?? fromResident!.name;
+        const agent = await this.commissionTerms(companyCode, unit.companyId, { ...dto, agentPartyId: dto.agentPartyId === undefined ? offer?.agentPartyId : dto.agentPartyId });
 
         const data = {
             kind: "TENANT_LEASE" as const,
@@ -191,6 +205,7 @@ export class ContractsService {
             chequeCount: offer?.chequeCount ?? dto.chequeCount!,
             depositAmount: offer ? toNum(offer.depositAmount) : (dto.depositAmount ?? round2(monthlyRent * setting.defaultDepositMonths)),
             freeMonths,
+            ...agent,
             renewalTerms: dto.renewalTerms || null,
             noticeMonths: dto.noticeMonths ?? setting.defaultNoticeMonths,
             terms: offer?.terms ?? dto.terms ?? null,
@@ -291,8 +306,15 @@ export class ContractsService {
         const before = editable(current);
         const after: Record<string, unknown> = { ...before };
         for (const [key, value] of Object.entries(dto)) if (value !== undefined) after[key] = value;
+        // The agent and commission (a lease only): what isn't typed comes from the setting; no agent → no terms
+        if (COMMISSION_FIELDS.some((k) => dto[k] !== undefined)) {
+            if (current.kind !== "TENANT_LEASE" && after.agentPartyId) throw new BadRequestException("Only a tenant lease can have an agent");
+            // The party was checked when it was chosen (it may have been deactivated since)
+            Object.assign(after, await this.commissionTerms(companyCode, current.companyId, after as CommissionInput, after.agentPartyId === before.agentPartyId));
+        }
         if (current.status !== "DRAFT") {
-            const frozen = Object.keys(diffChanges(before, after)).filter((k) => !(AFTER_SIGNING as readonly string[]).includes(k));
+            const allowed: readonly string[] = current.status === "SIGNED" ? [...AFTER_SIGNING, ...COMMISSION_FIELDS] : AFTER_SIGNING;
+            const frozen = Object.keys(diffChanges(before, after)).filter((k) => !allowed.includes(k));
             if (frozen.length) throw new ConflictException(`${current.code} is ${CONTRACT_STATUS_LABEL[current.status].toLowerCase()} — only the registration, renewal terms and notes can change (renew it to change the terms)`);
         }
         if (current.kind === "TENANT_LEASE" && dto.unitIds && (dto.unitIds.length !== 1 || dto.unitIds[0] !== before.unitIds[0])) {
@@ -329,6 +351,10 @@ export class ContractsService {
                     feeType: after.feeType as Contract["feeType"],
                     feeValue: after.feeValue as number | null,
                     services: after.services as string[],
+                    agentPartyId: (after.agentPartyId as string | null) ?? null,
+                    commissionBasis: after.commissionBasis as Contract["commissionBasis"],
+                    commissionValue: after.commissionValue as number | null,
+                    commissionPayer: after.commissionPayer as Contract["commissionPayer"],
                     renewalTerms: (after.renewalTerms as string | null) || null,
                     noticeMonths: Number(after.noticeMonths),
                     terms: (after.terms as string | null) || null,
@@ -400,8 +426,12 @@ export class ContractsService {
         const renewed = c.renewalOfId ? await this.prisma.contract.findUnique({ where: { id: c.renewalOfId }, select: { id: true, code: true, status: true, residentId: true, updatedAt: true } }) : null;
         if (renewed && renewed.status !== "ACTIVE") throw new ConflictException(`${renewed.code} is ${CONTRACT_STATUS_LABEL[renewed.status].toLowerCase()} — this renewal can't start; make a new contract instead`);
 
+        if (c.agentPartyId && renewed && !setting.commissionOnRenewal) warnings.push("No commission was made for the agent — renewals don't make one (Leasing settings)");
+
         let residentId: string | null = c.residentId;
-        await this.move(c, "ACTIVE", actor, async (tx) => {
+        // Retried once when a commission takes the same COM- number at the same moment
+        const work = async (tx: Tx) => {
+            let auditNote = ""; // audit only: the commission's timeline line needs owner-billing.view
             await this.assertFree(tx, c, startDate, endDate, unitIdsOf(c), renewed ? [renewed.id] : []);
             let how = "";
             if (c.kind === "TENANT_LEASE") {
@@ -438,9 +468,13 @@ export class ContractsService {
                 how += ` — rent schedule: ${schedule.count} installment(s)`;
                 const moved = renewed ? await this.deposits.moveFromRenewed(tx, renewed, c, today, actor) : 0;
                 if (moved) await addEvent(tx, c.companyId, { contractId: c.id }, "RENT", `Security deposit ${qar(moved)} taken over from ${renewed!.code}`, actor);
+                const commission = await this.commissions.createForActivation(tx, c, setting.commissionOnRenewal, actor);
+                if (commission) auditNote = ` — ${commission}`;
             }
-            return { data: { activatedOn: toDateCol(moveIn), residentId }, message: `Activated (${c.kind === "TENANT_LEASE" ? "moved in" : "started"} ${moveIn})${how}` };
-        });
+            return { data: { activatedOn: toDateCol(moveIn), residentId }, message: `Activated (${c.kind === "TENANT_LEASE" ? "moved in" : "started"} ${moveIn})${how}`, auditNote };
+        };
+        if (c.agentPartyId) await withCodeRetry(() => this.move(c, "ACTIVE", actor, work));
+        else await this.move(c, "ACTIVE", actor, work);
         return { ok: true, residentId, warnings };
     }
 
@@ -499,6 +533,7 @@ export class ContractsService {
         const endDate = termEndDate(startDate, months);
         const unitIds = unitIdsOf(c);
         const prefix = c.kind === "TENANT_LEASE" ? "LSE-" : "MGT-";
+        const { commissionOnRenewal } = await this.settings.getSetting(companyCode, "leasing");
 
         return withCodeRetry(() =>
             this.prisma.$transaction(async (tx) => {
@@ -521,6 +556,8 @@ export class ContractsService {
                         chequeCount: c.chequeCount,
                         depositAmount: c.depositAmount,
                         freeMonths: 0, // free months are for the first term
+                        // The agent again only when renewals make a commission (setting)
+                        ...(commissionOnRenewal ? { agentPartyId: c.agentPartyId, commissionBasis: c.commissionBasis, commissionValue: c.commissionValue, commissionPayer: c.commissionPayer } : {}),
                         feeType: c.feeType,
                         feeValue: dto.feeValue ?? c.feeValue,
                         services: c.services,
@@ -631,21 +668,23 @@ export class ContractsService {
     }
 
     // The move itself: flow check → work (locks, checks, hand-off) → conditional update + event + ONE audit row
-    private async move(c: ContractRow, to: ContractStatus, actor: Actor, work: (tx: Tx) => Promise<{ data: Prisma.ContractUncheckedUpdateManyInput; message: string }>) {
+    private async move(c: ContractRow, to: ContractStatus, actor: Actor, work: (tx: Tx) => Promise<{ data: Prisma.ContractUncheckedUpdateManyInput; message: string; auditNote?: string }>) {
         const problem = contractMoveProblem(c.status, to);
         if (problem) throw new ConflictException(problem);
         await this.prisma.$transaction(async (tx) => {
-            const { data, message } = await work(tx);
+            const { data, message, auditNote = "" } = await work(tx);
             const moved = await tx.contract.updateMany({ where: { id: c.id, status: c.status, updatedAt: c.updatedAt }, data: { ...data, status: to } });
             if (moved.count === 0) throw new ConflictException("This contract was just changed by someone else — reload and try again");
             await addEvent(tx, c.companyId, { contractId: c.id }, "STATUS_CHANGED", message, actor);
+            // The lease started or ended → the facility block for overdue rent follows (Step 40), read after the new status
+            const block = c.kind === "TENANT_LEASE" && ["ACTIVE", "TERMINATED", "EXPIRED"].includes(to) ? await this.restriction.sync(tx, c.id) : null;
             await this.audit.log(tx, {
                 action: "STATUS_CHANGE",
                 entityType: AUDIT_ENTITY.contract,
                 entityId: c.id,
                 entityCode: c.code,
-                summary: `${KIND_LABEL[c.kind][0].toUpperCase()}${KIND_LABEL[c.kind].slice(1)} ${c.code}: ${CONTRACT_STATUS_LABEL[c.status]} → ${CONTRACT_STATUS_LABEL[to]} — ${message}`,
-                changes: { status: { from: c.status, to } },
+                summary: `${KIND_LABEL[c.kind][0].toUpperCase()}${KIND_LABEL[c.kind].slice(1)} ${c.code}: ${CONTRACT_STATUS_LABEL[c.status]} → ${CONTRACT_STATUS_LABEL[to]} — ${message}${auditNote}${blockText(block)}`,
+                changes: { status: { from: c.status, to }, ...blockChanges(block) },
                 places: placesOf(c.buildingId, unitIdsOf(c)),
             });
         });
@@ -748,6 +787,20 @@ export class ContractsService {
         return party.id;
     }
 
+    // The agent and commission terms of a lease: typed, else the "leasing" setting; no agent → all empty
+    private async commissionTerms(companyCode: string, companyId: string, input: CommissionInput, knownAgent = false) {
+        if (!input.agentPartyId) return { agentPartyId: null, commissionBasis: null, commissionValue: null, commissionPayer: null };
+        if (!knownAgent) await this.parties.assertAgent(companyId, input.agentPartyId);
+        const setting = await this.settings.getSetting(companyCode, "leasing");
+        const basis = input.commissionBasis ?? setting.commissionBasis;
+        // The default value belongs to the default basis (0.5 month is not 0.5 %)
+        const value = input.commissionValue ?? (basis === setting.commissionBasis ? setting.commissionValue : null);
+        if (value === null) throw new BadRequestException("Enter the commission");
+        const problem = commissionTermsProblem(basis, value);
+        if (problem) throw new BadRequestException(problem);
+        return { agentPartyId: input.agentPartyId, commissionBasis: basis, commissionValue: value, commissionPayer: input.commissionPayer ?? setting.commissionPayer };
+    }
+
     // Term dates + free months → 400
     private assertTerms(startDate: string, endDate: string, freeMonths: number) {
         const problem = termProblem(startDate, endDate) ?? freeMonthsProblem(freeMonths, startDate, endDate);
@@ -788,6 +841,10 @@ function editable(c: ContractRow) {
         feeType: c.feeType,
         feeValue: toNum(c.feeValue),
         services: c.services,
+        agentPartyId: c.agentPartyId,
+        commissionBasis: c.commissionBasis,
+        commissionValue: toNum(c.commissionValue),
+        commissionPayer: c.commissionPayer,
         startDate: plain(c.startDate),
         endDate: plain(c.endDate),
         renewalTerms: c.renewalTerms,
@@ -834,6 +891,11 @@ export function toRow(c: ContractRow, today: string) {
         feeType: c.feeType,
         feeValue: toNum(c.feeValue),
         services: c.services,
+        // Agent and commission terms (Step 40)
+        agent: c.agentParty ?? null,
+        commissionBasis: c.commissionBasis,
+        commissionValue: toNum(c.commissionValue),
+        commissionPayer: c.commissionPayer,
         noticeMonths: c.noticeMonths,
         registrationNumber: c.registrationNumber,
         registrationDate: plain(c.registrationDate),

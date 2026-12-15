@@ -102,6 +102,9 @@ model Company {
   residentStays     ResidentStay[] // move-in / move-out history (Step 31)
   residentDocuments ResidentDocument[] // QID / passport / lease copies (Step 34)
 
+  // Core: what a unit may not do (bookings blocked, Step 40)
+  unitRestrictions UnitRestriction[]
+
   // Core: staff (used by Maintenance now, TimeTec TA later)
   staff Staff[]
 
@@ -142,28 +145,33 @@ model Company {
   facilityClosures   FacilityClosure[]
   facilityBookings   FacilityBooking[]
   facilityBookingLog FacilityBookingEvent[]
-  facilityUnitBlocks FacilityUnitBlock[]
 
   // Leasing & Contracts module (Step 38)
-  leasableUnits      LeasableUnit[]
-  leaseParties       LeaseParty[]
-  leaseEnquiries     LeaseEnquiry[]
-  leaseViewings      LeaseViewing[]
-  leaseOffers        LeaseOffer[]
-  contracts          Contract[]
-  contractUnits      ContractUnit[]
-  contractDocuments  ContractDocument[]
-  leasingEvents      LeasingEvent[]
+  leasableUnits        LeasableUnit[]
+  leaseParties         LeaseParty[]
+  leaseEnquiries       LeaseEnquiry[]
+  leaseViewings        LeaseViewing[]
+  leaseOffers          LeaseOffer[]
+  contracts            Contract[]
+  contractUnits        ContractUnit[]
+  contractDocuments    ContractDocument[]
+  leasingEvents        LeasingEvent[]
   // Leasing: rent schedule, cheques, deposits (Step 39)
-  rentInstallments   RentInstallment[]
-  rentPayments       RentPayment[]
-  rentAllocations    RentAllocation[]
-  rentCheques        RentCheque[]
-  deposits           Deposit[]
-  depositEntries     DepositEntry[]
-  depositSettlements DepositSettlement[]
-  depositDeductions  DepositDeduction[]
-  rentReceipts       RentReceipt[]
+  rentInstallments     RentInstallment[]
+  rentPayments         RentPayment[]
+  rentAllocations      RentAllocation[]
+  rentCheques          RentCheque[]
+  deposits             Deposit[]
+  depositEntries       DepositEntry[]
+  depositSettlements   DepositSettlement[]
+  depositDeductions    DepositDeduction[]
+  rentReceipts         RentReceipt[]
+  // Leasing: owner invoices, remittances, commissions (Step 40)
+  ownerInvoices        OwnerInvoice[]
+  ownerInvoiceLines    OwnerInvoiceLine[]
+  ownerInvoicePayments OwnerInvoicePayment[]
+  ownerRemittances     OwnerRemittance[]
+  commissions          Commission[]
 }
 
 // Building owned by one company
@@ -266,13 +274,13 @@ model Unit {
   ppmPlans         PpmPlan[]
   stores           Store[] // a store room is a unit / common area
   appointments     Appointment[] // visits agreed with its residents (Step 35)
-  dlpPeriods       DlpPeriod[]        @relation("DlpPeriodUnits") // DLP periods narrowed to this unit (Step 36)
+  dlpPeriods       DlpPeriod[]       @relation("DlpPeriodUnits") // DLP periods narrowed to this unit (Step 36)
   defects          Defect[]
-  facility         Facility?          @relation("FacilityPlace") // the facility in this common area (Step 37)
-  facilityBookings FacilityBooking[]  @relation("FacilityBookingUnit") // bookings made by this unit's residents
-  facilityBlock    FacilityUnitBlock? // "bookings blocked" (defaulters hook)
+  facility         Facility?         @relation("FacilityPlace") // the facility in this common area (Step 37)
+  facilityBookings FacilityBooking[] @relation("FacilityBookingUnit") // bookings made by this unit's residents
+  restrictions     UnitRestriction[] // core: bookings blocked by hand / for rent arrears (Step 40)
   leasable         LeasableUnit? // leasing data: asking rent, furnishing, parking (Step 38, module table)
-  leaseEnquiries   LeaseEnquiry[]     @relation("LeaseEnquiryUnits") // enquiries interested in this unit
+  leaseEnquiries   LeaseEnquiry[]    @relation("LeaseEnquiryUnits") // enquiries interested in this unit
   leaseViewings    LeaseViewing[]
   leaseOffers      LeaseOffer[]
   contractUnits    ContractUnit[] // leases / management agreements covering this unit
@@ -280,6 +288,35 @@ model Unit {
   @@unique([buildingId, number])
   @@index([companyId])
   @@index([levelId])
+}
+
+// What a unit may not do now. Core, so one module can set it and another can read it (modules never import each other).
+enum UnitRestrictionKind {
+  FACILITY_BOOKING // no new facility bookings
+}
+
+enum UnitRestrictionSource {
+  MANUAL // set and removed by the office
+  ARREARS // set and cleared only by the rent arrears rule (leasing)
+}
+
+// Written only by UnitRestrictionsService. One row per unit, kind and source: clearing the arrears never touches a manual block
+model UnitRestriction {
+  id            String                @id @default(uuid())
+  companyId     String
+  unitId        String
+  kind          UnitRestrictionKind
+  source        UnitRestrictionSource
+  reason        String // shown to the resident — never amounts
+  since         DateTime              @default(now())
+  createdById   String? // no relation; null = System
+  createdByName String
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  unit    Unit    @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@unique([unitId, kind, source])
+  @@index([companyId, kind])
 }
 
 // Login account. companyId = null → iProtek platform admin (Super Admin portal)
@@ -1871,26 +1908,10 @@ model FacilityBookingEvent {
   @@index([bookingId, at])
 }
 
-// "Bookings blocked" for one unit (defaulters hook, requirement #11 — set by hand now). New bookings → 400.
-model FacilityUnitBlock {
-  id            String   @id @default(uuid())
-  companyId     String
-  unitId        String   @unique
-  reason        String
-  blockedById   String? // no relation
-  blockedByName String
-  createdAt     DateTime @default(now())
-
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  unit    Unit    @relation(fields: [unitId], references: [id], onDelete: Cascade)
-
-  @@index([companyId])
-}
-
 // ---------- Module "leasing": Leasing & Contracts (Step 38) ----------
 // Enquiry → viewing → offer → approval → contract → signed → move-in (#9), and two kinds of contract (#14):
 // TENANT_LEASE (owner / landlord ↔ tenant) and MANAGEMENT (owner ↔ the FM company). The rent schedule, cheques and
-// deposits (Step 39, at the end of this file) hang off Contract.id; owner invoices (Step 40) will too.
+// deposits (Step 39, at the end of this file) hang off Contract.id; owner invoices and commissions (Step 40) too.
 // THE rules: src/leasing/contracts/lease-rules.ts (overlap, expiry) and leasing-status.ts (the 3 flows).
 
 enum LeaseFurnishing {
@@ -1899,7 +1920,7 @@ enum LeaseFurnishing {
   FURNISHED
 }
 
-// Leasing data of one unit (module table — core Unit holds no module data, like FacilityUnitBlock).
+// Leasing data of one unit (module table — core Unit holds no module data).
 // Area comes from the core Unit.areaSqm (not copied).
 model LeasableUnit {
   id            String          @id @default(uuid())
@@ -1953,6 +1974,7 @@ model LeaseParty {
   contactIdType   String?
   contactIdNumber String?
 
+  isAgent       Boolean      @default(false) // agent / broker: can be named on enquiries, offers and contracts (Step 40)
   notes         String?
   status        RecordStatus @default(ACTIVE)
   createdById   String? // no relation
@@ -1961,9 +1983,13 @@ model LeaseParty {
   updatedAt     DateTime     @updatedAt
 
   company         Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  enquiries       LeaseEnquiry[]
+  enquiries       LeaseEnquiry[] @relation("EnquiryProspect")
   ownerContracts  Contract[]     @relation("ContractOwner")
   tenantContracts Contract[]     @relation("ContractTenant")
+  agentEnquiries  LeaseEnquiry[] @relation("EnquiryAgent")
+  agentOffers     LeaseOffer[]
+  agentContracts  Contract[]     @relation("ContractAgent")
+  commissions     Commission[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -2001,7 +2027,8 @@ model LeaseEnquiry {
   wantedFrom     DateTime?          @db.Date
   unitType       String? // apartment, office, shop… (as the core unit types)
   source         LeaseEnquirySource
-  agentName      String? // broker / agent who brought the prospect
+  agentName      String? // broker / agent who brought the prospect (typed)
+  agentPartyId   String? // the same as a party with isAgent (Step 40)
   assignedToId   String? // the leasing officer (user, no relation) — scope "own"
   assignedToName String?
   notes          String?
@@ -2013,13 +2040,14 @@ model LeaseEnquiry {
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
 
-  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  building Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
-  party    LeaseParty?    @relation(fields: [partyId], references: [id], onDelete: NoAction)
-  units    Unit[]         @relation("LeaseEnquiryUnits") // units the prospect is interested in
-  viewings LeaseViewing[]
-  offers   LeaseOffer[]
-  events   LeasingEvent[]
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building   Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  agentParty LeaseParty?    @relation("EnquiryAgent", fields: [agentPartyId], references: [id], onDelete: NoAction)
+  party      LeaseParty?    @relation("EnquiryProspect", fields: [partyId], references: [id], onDelete: NoAction)
+  units      Unit[]         @relation("LeaseEnquiryUnits") // units the prospect is interested in
+  viewings   LeaseViewing[]
+  offers     LeaseOffer[]
+  events     LeasingEvent[]
 
   @@unique([companyId, code])
   @@index([companyId, status])
@@ -2083,6 +2111,7 @@ model LeaseOffer {
   enquiryId        String
   buildingId       String // the unit's building (data scope)
   unitId           String
+  agentPartyId     String? // agent / broker (Step 40)
   monthlyRent      Decimal               @db.Decimal(12, 2) // QAR
   askingRent       Decimal?              @db.Decimal(12, 2) // copy of the unit's asking rent when submitted (approval rule)
   paymentFrequency LeasePaymentFrequency @default(MONTHLY)
@@ -2107,13 +2136,14 @@ model LeaseOffer {
   createdAt        DateTime              @default(now())
   updatedAt        DateTime              @updatedAt
 
-  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  enquiry  LeaseEnquiry   @relation(fields: [enquiryId], references: [id], onDelete: NoAction)
-  building Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
-  unit     Unit           @relation(fields: [unitId], references: [id], onDelete: NoAction)
-  contract Contract?
-  deposit  Deposit? // booking deposit taken on the accepted offer (Step 39)
-  events   LeasingEvent[]
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  enquiry    LeaseEnquiry   @relation(fields: [enquiryId], references: [id], onDelete: NoAction)
+  building   Building       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  unit       Unit           @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  agentParty LeaseParty?    @relation(fields: [agentPartyId], references: [id], onDelete: NoAction)
+  contract   Contract?
+  deposit    Deposit? // booking deposit taken on the accepted offer (Step 39)
+  events     LeasingEvent[]
 
   @@unique([companyId, code])
   @@index([companyId, status])
@@ -2168,6 +2198,12 @@ model Contract {
   depositAmount    Decimal?               @db.Decimal(12, 2) // agreed security deposit; what is really held = Deposit (Step 39)
   freeMonths       Int                    @default(0)
 
+  // Agent / broker (Step 40, tenant leases; editable while DRAFT / SIGNED): activation makes the Commission
+  agentPartyId    String?
+  commissionBasis CommissionBasis?
+  commissionValue Decimal?         @db.Decimal(12, 2) // % or number of months
+  commissionPayer CommissionPayer?
+
   // Management agreement terms
   feeType  ManagementFeeType?
   feeValue Decimal?           @db.Decimal(12, 2) // % (PERCENT) or QAR (FIXED)
@@ -2198,6 +2234,7 @@ model Contract {
   building    Building           @relation(fields: [buildingId], references: [id], onDelete: NoAction)
   ownerParty  LeaseParty         @relation("ContractOwner", fields: [ownerPartyId], references: [id], onDelete: NoAction)
   tenantParty LeaseParty?        @relation("ContractTenant", fields: [tenantPartyId], references: [id], onDelete: NoAction)
+  agentParty  LeaseParty?        @relation("ContractAgent", fields: [agentPartyId], references: [id], onDelete: NoAction)
   resident    Resident?          @relation(fields: [residentId], references: [id], onDelete: SetNull)
   renewalOf   Contract?          @relation("ContractRenewal", fields: [renewalOfId], references: [id], onDelete: NoAction)
   renewal     Contract?          @relation("ContractRenewal")
@@ -2210,6 +2247,11 @@ model Contract {
   rentPayments RentPayment[]
   rentCheques  RentCheque[]
   deposit      Deposit? // the security deposit
+  commission   Commission? // the agent's commission (Step 40)
+
+  // Money of a management agreement (Step 40)
+  ownerInvoices    OwnerInvoice[]
+  ownerRemittances OwnerRemittance[]
 
   @@unique([companyId, code])
   @@index([companyId, kind, status])
@@ -2270,6 +2312,7 @@ enum LeasingEventType {
   DOCUMENT
   NOTE
   RENT // money (Step 39): schedule, payments, cheques, deposits — sent only with rent.view, never in the unit history
+  OWNER_BILLING // owner invoices, remittances, commissions (Step 40): sent only with owner-billing.view
 }
 
 // ONE timeline for enquiries, offers and contracts (exactly one of the three ids is set)
@@ -2594,7 +2637,8 @@ model DepositDeduction {
   @@index([settlementId])
 }
 
-// A printable receipt (RCPT-000001): ONE sequence for rent payments and deposits received (exactly one of the two ids).
+// A printable receipt (RCPT-000001): ONE sequence for rent, deposits and owner payments received (exactly one
+// of the three ids).
 // Kept after a void: the page prints it with a VOID stamp.
 model RentReceipt {
   id             String   @id @default(uuid())
@@ -2602,12 +2646,233 @@ model RentReceipt {
   code           String // RCPT-000001
   paymentId      String?  @unique
   depositEntryId String?  @unique
-  payerName      String // copy: tenant / prospect
+  ownerPaymentId String?  @unique // paid by an owner for an owner invoice (Step 40)
+  payerName      String // copy: tenant / prospect / owner
   createdAt      DateTime @default(now())
 
-  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  payment      RentPayment?  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  depositEntry DepositEntry? @relation(fields: [depositEntryId], references: [id], onDelete: Cascade)
+  company      Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  payment      RentPayment?         @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  depositEntry DepositEntry?        @relation(fields: [depositEntryId], references: [id], onDelete: Cascade)
+  ownerPayment OwnerInvoicePayment? @relation(fields: [ownerPaymentId], references: [id], onDelete: Cascade)
 
   @@unique([companyId, code])
+}
+
+// ---------- Leasing: owner invoices, remittances, commissions (Step 40) ----------
+// Money owed BY the owner (management fee, extra works, commissions) and paid TO the owner (rent collected − deductions), per
+// management agreement and calendar period. An issued invoice is frozen: a payment voided, bounced or back-dated later is
+// put right by the correction on the next invoice. Rules: src/leasing/owner-billing/ (owner-invoice-status.ts, billing-period.ts,
+// owner-statement-math.ts) and src/leasing/commissions/ (commission-rules.ts, commission-status.ts).
+
+// DRAFT → ISSUED → PART_PAID / PAID; DRAFT → CANCELLED; ISSUED → VOID (reason). Flow: owner-invoice-status.ts
+enum OwnerInvoiceStatus {
+  DRAFT
+  ISSUED
+  PART_PAID
+  PAID
+  CANCELLED
+  VOID
+}
+
+// One invoice per agreement and period (a cancelled / void one can be made again)
+model OwnerInvoice {
+  id             String             @id @default(uuid())
+  companyId      String
+  code           String // OINV-000001
+  agreementId    String // the management agreement (Contract, kind MANAGEMENT)
+  periodStart    DateTime           @db.Date // calendar period, clipped to the agreement's dates
+  periodEnd      DateTime           @db.Date // last day included
+  status         OwnerInvoiceStatus @default(DRAFT)
+  ownerName      String // copy of the owner party (frozen when issued)
+  ownerNameAr    String?
+  feeType        ManagementFeeType // copy of the agreement's fee
+  feeValue       Decimal            @db.Decimal(12, 2)
+  rentCollected  Decimal            @default(0) @db.Decimal(12, 2) // rent received in the period (frozen when issued)
+  rentCorrection Decimal            @default(0) @db.Decimal(12, 2) // ± late changes of earlier invoiced periods
+  total          Decimal            @default(0) @db.Decimal(12, 2) // = sum of its lines
+  paidAmount     Decimal            @default(0) @db.Decimal(12, 2) // = sum of its payments
+  notes          String?
+  issuedOn       DateTime?          @db.Date
+  issuedById     String? // no relation
+  issuedByName   String?
+  closeReason    String? // why it was cancelled / voided
+  closedById     String? // no relation
+  closedByName   String?
+  closedAt       DateTime? // CANCELLED / VOID only (null = it counts)
+  createdById    String? // no relation
+  createdByName  String
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  company           Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  agreement         Contract              @relation(fields: [agreementId], references: [id], onDelete: NoAction)
+  lines             OwnerInvoiceLine[]
+  payments          OwnerInvoicePayment[]
+  remittances       OwnerRemittance[]
+  billedCommissions Commission[] // owner-paid commissions billed here (released on cancel / void)
+
+  @@unique([companyId, code])
+  @@unique([agreementId, periodStart], map: "OwnerInvoice_one_live_per_period", where: { closedAt: null })
+  @@index([companyId, status])
+  @@index([agreementId, periodStart])
+}
+
+enum OwnerInvoiceLineKind {
+  MANAGEMENT_FEE // automatic
+  FEE_CORRECTION // automatic: the fee on rentCorrection (may be negative)
+  COMMISSION // automatic: an owner-paid commission
+  EXTRA_WORK // typed by the office
+}
+
+// Lines change only while the invoice is a DRAFT
+model OwnerInvoiceLine {
+  id           String               @id @default(uuid())
+  companyId    String
+  invoiceId    String
+  kind         OwnerInvoiceLineKind
+  description  String
+  amount       Decimal              @db.Decimal(12, 2)
+  reference    String? // typed text (WO-000123) — modules never read each other's tables
+  commissionId String? // kind COMMISSION (kept on a void invoice; Commission.invoiceId = the live one)
+  sortOrder    Int                  @default(0)
+  createdAt    DateTime             @default(now())
+
+  company    Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  invoice    OwnerInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  commission Commission?  @relation(fields: [commissionId], references: [id], onDelete: NoAction)
+
+  @@index([invoiceId])
+  @@index([commissionId])
+}
+
+enum OwnerPaymentMethod {
+  CASH
+  BANK_TRANSFER
+  CHEQUE
+  CARD
+  DEDUCTION // taken from the rent paid over to the owner (a remittance): no receipt
+}
+
+// The invoice's payment ledger, never edited: a void is a new row with the negative amount
+model OwnerInvoicePayment {
+  id           String             @id @default(uuid())
+  companyId    String
+  invoiceId    String
+  paidOn       DateTime           @db.Date
+  amount       Decimal            @db.Decimal(12, 2) // negative = reversal
+  method       OwnerPaymentMethod
+  reference    String?
+  note         String? // notes, or why it was reversed
+  remittanceId String? // method DEDUCTION
+  reversesId   String?            @unique // the payment this row reverses
+  actorId      String? // no relation
+  actorName    String
+  at           DateTime           @default(now())
+
+  company    Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  invoice    OwnerInvoice         @relation(fields: [invoiceId], references: [id], onDelete: NoAction)
+  remittance OwnerRemittance?     @relation(fields: [remittanceId], references: [id], onDelete: NoAction)
+  reverses   OwnerInvoicePayment? @relation("OwnerInvoicePaymentReversal", fields: [reversesId], references: [id], onDelete: NoAction)
+  reversedBy OwnerInvoicePayment? @relation("OwnerInvoicePaymentReversal")
+  receipt    RentReceipt?
+
+  @@index([invoiceId, at])
+  @@index([remittanceId])
+  @@index([companyId, paidOn])
+}
+
+// The rent paid over to the owner for one agreement and period: amount = rentCollected + rentCorrection − deductedAmount
+model OwnerRemittance {
+  id             String              @id @default(uuid())
+  companyId      String
+  agreementId    String
+  invoiceId      String // the period's issued invoice (its collected rent is frozen)
+  periodStart    DateTime            @db.Date
+  periodEnd      DateTime            @db.Date
+  rentCollected  Decimal             @db.Decimal(12, 2) // copies of the invoice
+  rentCorrection Decimal             @db.Decimal(12, 2)
+  deductedAmount Decimal             @db.Decimal(12, 2) // the invoice balance settled by deduction
+  amount         Decimal             @db.Decimal(12, 2) // paid to the owner (0 = everything was deducted)
+  paidOn         DateTime            @db.Date
+  method         OwnerPaymentMethod? // null when there is nothing to pay out; never DEDUCTION
+  reference      String?
+  notes          String?
+  voidReason     String?
+  voidedById     String? // no relation
+  voidedByName   String?
+  voidedAt       DateTime? // null = it counts
+  recordedById   String? // no relation
+  recordedByName String
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  company   Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  agreement Contract              @relation(fields: [agreementId], references: [id], onDelete: NoAction)
+  invoice   OwnerInvoice          @relation(fields: [invoiceId], references: [id], onDelete: NoAction)
+  payments  OwnerInvoicePayment[] // its deduction (and the reversal)
+
+  @@unique([agreementId, periodStart], map: "OwnerRemittance_one_live_per_period", where: { voidedAt: null })
+  @@index([companyId, paidOn])
+  @@index([invoiceId])
+}
+
+enum CommissionBasis {
+  PERCENT_OF_ANNUAL_RENT // value = %
+  MONTHS_OF_RENT // value = number of months (0.5 = half a month)
+}
+
+enum CommissionPayer {
+  OWNER // billed on the owner's next invoice
+  TENANT
+  COMPANY
+}
+
+// DUE → APPROVED (four-eyes setting) → PAID; DUE / APPROVED → CANCELLED (reason). Flow: commission-status.ts
+enum CommissionStatus {
+  DUE
+  APPROVED
+  PAID // the agent got the money (an owner-paid one may be billed before or after)
+  CANCELLED
+}
+
+// The agent's commission for one lease, made in the activation transaction when the contract names an agent
+model Commission {
+  id              String              @id @default(uuid())
+  companyId       String
+  code            String // COM-000001
+  contractId      String              @unique
+  agentPartyId    String
+  payer           CommissionPayer
+  basis           CommissionBasis // copies of the contract's terms
+  value           Decimal             @db.Decimal(12, 2)
+  amount          Decimal             @db.Decimal(12, 2) // QAR
+  status          CommissionStatus    @default(DUE)
+  invoiceId       String? // payer OWNER: the live owner invoice it is billed on (null = not billed yet)
+  approvedById    String? // no relation
+  approvedByName  String?
+  approvedAt      DateTime?
+  paidOn          DateTime?           @db.Date
+  method          OwnerPaymentMethod? // never DEDUCTION
+  reference       String?
+  paidById        String? // no relation
+  paidByName      String?
+  cancelReason    String?
+  cancelledById   String? // no relation
+  cancelledByName String?
+  cancelledAt     DateTime?
+  createdById     String? // who activated the lease (no relation) — four-eyes: may not approve it
+  createdByName   String
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  company      Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract     Contract           @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  agentParty   LeaseParty         @relation(fields: [agentPartyId], references: [id], onDelete: NoAction)
+  invoice      OwnerInvoice?      @relation(fields: [invoiceId], references: [id], onDelete: NoAction)
+  invoiceLines OwnerInvoiceLine[]
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@index([agentPartyId])
+  @@index([invoiceId])
 }

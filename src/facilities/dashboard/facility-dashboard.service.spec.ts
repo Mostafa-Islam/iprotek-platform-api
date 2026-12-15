@@ -5,19 +5,20 @@
  *          Run: npm test
  */
 import type { Actor, DataScopeService } from "../../auth/data-scope.js";
+import type { UnitBlocksService } from "../unit-blocks/unit-blocks.service.js";
 import type { BookingsService } from "../bookings/bookings.service.js";
 import { FacilityDashboardService } from "./facility-dashboard.service.js";
 
 const HOUR = 3_600_000;
 const list = { total: 2, rows: [] };
 
-function setup(permissions: string[], mine?: unknown) {
+function setup(permissions: string[], mine?: unknown, arrears = 0) {
     const actor: Actor = { userId: "u1", name: "User", staffId: null, permissions, scope: { kind: "all" } };
     const bookings = {
         dashboardLists: vi.fn(async (_c: string, _s: unknown, _t: number, wants: { toApprove: boolean; today: boolean }) => ({ toApprove: wants.toApprove ? list : undefined, today: wants.today ? list : undefined })),
         mine: vi.fn(async () => mine ?? { resident: false, bookings: [] }),
     };
-    const service = new FacilityDashboardService(bookings as unknown as BookingsService, { actor: vi.fn(async () => actor) } as unknown as DataScopeService);
+    const service = new FacilityDashboardService(bookings as unknown as BookingsService, { countArrears: vi.fn(async () => arrears) } as unknown as UnitBlocksService, { actor: vi.fn(async () => actor) } as unknown as DataScopeService);
     return { service, bookings };
 }
 
@@ -25,6 +26,11 @@ describe("FacilityDashboardService", () => {
     it("gives approvers both office lists and viewers only today's", async () => {
         expect(await setup(["facilities.view", "facilities.approve"]).service.dashboard("TNT-0001", "u1")).toEqual({ toApprove: list, today: list });
         expect(await setup(["facilities.view"]).service.dashboard("TNT-0001", "u1")).toEqual({ today: list });
+    });
+
+    it("counts the units blocked for overdue rent for office viewers only (none → no section)", async () => {
+        expect(await setup(["facilities.view"], undefined, 2).service.dashboard("TNT-0001", "u1")).toEqual({ today: list, arrearsBlocks: { total: 2 } });
+        expect(await setup(["bookings.view"], undefined, 2).service.dashboard("TNT-0001", "u1")).toEqual({});
     });
 
     it("sends nothing to users without a facility permission", async () => {

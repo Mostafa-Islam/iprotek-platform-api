@@ -25,6 +25,7 @@ import type { AuditChanges } from "../../audit/audit-redact.js";
 import { actorCan, DataScopeService, type Actor, type DataScope } from "../../auth/data-scope.js";
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { addDays, zonedMidnight } from "../../common/time-zone.js";
+import { UnitRestrictionsService } from "../../locations/restrictions/unit-restrictions.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { facilityRules, FacilitiesService, type VisibleFacility } from "../facilities/facilities.service.js";
 import type { AvailabilityDto } from "../facilities/facility.schema.js";
@@ -155,6 +156,7 @@ export class BookingsService {
         private readonly facilities: FacilitiesService, // same module
         private readonly scopes: DataScopeService, // core: data scope
         private readonly audit: AuditService, // core audit log
+        private readonly restrictions: UnitRestrictionsService, // core: "bookings blocked" (by hand / rent overdue)
     ) { }
 
     // ---------- Read (office) ----------
@@ -309,20 +311,20 @@ export class BookingsService {
         const me = await this.residentOf(companyCode, userId);
         if (!me) return { resident: false, unitNumber: null, buildingName: null, blockedReason: null, bookings: [] };
         const since = new Date(Date.now() - RESIDENT_PAST_DAYS * 86_400_000);
-        const [rows, block] = await Promise.all([
+        const [rows, blockedReason] = await Promise.all([
             this.prisma.facilityBooking.findMany({
                 where: { companyId: me.companyId, unitId: me.unitId, OR: [{ closedAt: null }, { startsAt: { gte: since } }] },
                 orderBy: [{ startsAt: "desc" }],
                 select: RESIDENT_SELECT,
             }),
-            this.prisma.facilityUnitBlock.findUnique({ where: { unitId: me.unitId }, select: { reason: true } }),
+            this.restrictions.reasonFor(me.unitId, "FACILITY_BOOKING"),
         ]);
         const now = new Date();
         return {
             resident: true,
             unitNumber: me.unitNumber,
             buildingName: me.buildingName,
-            blockedReason: block?.reason ?? null,
+            blockedReason,
             bookings: rows.map(({ facility, fee, deposit, ...b }) => ({
                 ...b,
                 fee: toNum(fee),
@@ -476,7 +478,7 @@ export class BookingsService {
     private async book(input: BookInput) {
         const { facility, resident, window, clock } = input;
         const rules = facilityRules(facility);
-        const block = await this.prisma.facilityUnitBlock.findUnique({ where: { unitId: resident.unitId }, select: { reason: true } });
+        const blockedReason = await this.restrictions.reasonFor(resident.unitId, "FACILITY_BOOKING");
 
         // 1. Rules that don't need other bookings (an override drops only the overridable ones)
         const overridden: Problem[] = [];
@@ -485,7 +487,7 @@ export class BookingsService {
             if (input.overrideReason) overridden.push(...problems.filter((p) => OVERRIDABLE_RULES.includes(p.rule)));
             return left;
         };
-        const first = keep(staticProblems({ facility: rules, window, guests: input.guests, residentType: resident.type, blockedReason: block?.reason ?? null, now: clock.now, todayIso: clock.todayIso }))[0];
+        const first = keep(staticProblems({ facility: rules, window, guests: input.guests, residentType: resident.type, blockedReason, now: clock.now, todayIso: clock.todayIso }))[0];
         if (first) throw new BadRequestException(first.message);
 
         const pax = 1 + input.guests;

@@ -23,13 +23,14 @@ export const enquirySchema = z
         wantedFrom: plainDate.nullish(),
         unitType: z.string().trim().max(40).nullish(),
         source: z.enum(ENQUIRY_SOURCES),
-        agentName: z.string().trim().max(100).nullish(),
+        agentName: z.string().trim().max(100).nullish(), // typed…
+        agentPartyId: z.uuid().nullish(), // …or a party marked as agent (Step 40)
         assignedToId: z.uuid().nullish(), // the leasing officer (a user of the company)
         notes: note.nullish(),
     })
     .superRefine((d, ctx) => {
         checkPhone(d.prospectPhone, ctx, "prospectPhone");
-        if (d.source === "AGENT" && !d.agentName) ctx.addIssue({ code: "custom", path: ["agentName"], message: "Enter the agent's name" });
+        if (d.source === "AGENT" && !d.agentName && !d.agentPartyId) ctx.addIssue({ code: "custom", path: ["agentName"], message: "Choose the agent or enter their name" });
     });
 
 // POST /lease-enquiries/:id/viewings and PATCH …/viewings/:viewingId — date + time in the company time zone

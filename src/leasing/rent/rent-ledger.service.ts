@@ -161,7 +161,7 @@ export class RentLedgerService {
     }
 
     // The next RCPT- number (a race → withCodeRetry around the caller's transaction)
-    async receipt(tx: Tx, companyId: string, link: { paymentId: string } | { depositEntryId: string }, payerName: string): Promise<{ id: string; code: string }> {
+    async receipt(tx: Tx, companyId: string, link: { paymentId: string } | { depositEntryId: string } | { ownerPaymentId: string }, payerName: string): Promise<{ id: string; code: string }> {
         const code = await nextLeasingCode((a) => tx.rentReceipt.findFirst(a), companyId, "RCPT-", 6);
         return tx.rentReceipt.create({ data: { companyId, code, payerName, ...link }, select: { id: true, code: true } });
     }

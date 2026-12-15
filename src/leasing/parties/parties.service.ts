@@ -24,7 +24,7 @@ import type { PartyDto, PartyFilterDto } from "./party.schema.js";
 
 // What the list shows next to each party (contract counts by role)
 const LIST_INCLUDE = {
-    _count: { select: { ownerContracts: true, tenantContracts: true, enquiries: true } },
+    _count: { select: { ownerContracts: true, tenantContracts: true, enquiries: true, agentContracts: true, agentEnquiries: true, agentOffers: true } },
 } satisfies Prisma.LeasePartyInclude;
 type PartyRow = Prisma.LeasePartyGetPayload<{ include: typeof LIST_INCLUDE }>;
 
@@ -45,7 +45,7 @@ export class PartiesService {
                     { company: { code: companyCode } },
                     partyScopeFilter(actor),
                     filter.status ? { status: filter.status } : {},
-                    filter.role === "owner" ? { ownerContracts: { some: {} } } : filter.role === "tenant" ? { tenantContracts: { some: {} } } : {},
+                    filter.role === "owner" ? { ownerContracts: { some: {} } } : filter.role === "tenant" ? { tenantContracts: { some: {} } } : filter.role === "agent" ? { isAgent: true } : {},
                     search
                         ? {
                               OR: [
@@ -70,7 +70,7 @@ export class PartiesService {
         const actor = await this.scopes.actor(userId);
         const party = await this.findVisible(companyCode, actor, id);
         const contracts = await this.prisma.contract.findMany({
-            where: { OR: [{ ownerPartyId: id }, { tenantPartyId: id }] },
+            where: { OR: [{ ownerPartyId: id }, { tenantPartyId: id }, { agentPartyId: id }] },
             select: {
                 id: true,
                 code: true,
@@ -79,6 +79,7 @@ export class PartiesService {
                 startDate: true,
                 endDate: true,
                 ownerPartyId: true,
+                tenantPartyId: true,
                 building: { select: { code: true, name: true } },
                 units: { select: { unit: { select: { number: true } } } },
             },
@@ -95,7 +96,7 @@ export class PartiesService {
                 code: c.code,
                 kind: c.kind,
                 status: c.status,
-                role: c.ownerPartyId === id ? "owner" : "tenant",
+                role: c.ownerPartyId === id ? "owner" : c.tenantPartyId === id ? "tenant" : "agent",
                 startDate: plain(c.startDate),
                 endDate: plain(c.endDate),
                 buildingCode: c.building.code,
@@ -134,7 +135,7 @@ export class PartiesService {
         if (dto.type !== current.type && current._count.tenantContracts + current._count.ownerContracts > 0) {
             throw new ConflictException(`${current.code} is on contracts — its type (person / company) can't change`);
         }
-        const data = toData(dto);
+        const data = { ...toData(dto), isAgent: dto.isAgent ?? current.isAgent };
         const changes = diffChanges(current, data);
         if (!Object.keys(changes).length) return { ok: true };
         await this.prisma.$transaction(async (tx) => {
@@ -148,8 +149,8 @@ export class PartiesService {
     async remove(companyCode: string, userId: string, id: string) {
         const actor = await this.scopes.actor(userId);
         const party = await this.findVisible(companyCode, actor, id);
-        const used = party._count.ownerContracts + party._count.tenantContracts + party._count.enquiries;
-        if (used > 0) throw new ConflictException(`${party.code} is used by ${used} contract(s) / enquiry(ies) — deactivate it instead`);
+        const used = party._count.ownerContracts + party._count.tenantContracts + party._count.enquiries + party._count.agentContracts + party._count.agentEnquiries + party._count.agentOffers;
+        if (used > 0) throw new ConflictException(`${party.code} is used by ${used} contract(s) / offer(s) / enquiry(ies) — deactivate it instead`);
         await this.prisma.$transaction(async (tx) => {
             await tx.leaseParty.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.leaseParty, entityId: id, entityCode: party.code, summary: `Deleted ${party.code} ${party.name}` });
@@ -164,6 +165,13 @@ export class PartiesService {
         const party = await this.prisma.leaseParty.findFirst({ where: { id, companyId } });
         if (!party) throw new BadRequestException(`${label} not found in your company`);
         if (party.status !== "ACTIVE") throw new ConflictException(`${party.code} ${party.name} is inactive — activate it first`);
+        return party;
+    }
+
+    // An agent / broker from a BODY: the same, and marked as agent (400)
+    async assertAgent(companyId: string, id: string) {
+        const party = await this.assertParty(companyId, id, "Agent");
+        if (!party.isAgent) throw new BadRequestException(`${party.code} ${party.name} is not marked as an agent`);
         return party;
     }
 
@@ -197,6 +205,7 @@ function toData(dto: PartyDto) {
         contactEmail: company && dto.contactEmail ? dto.contactEmail.toLowerCase() : null,
         contactIdType: company ? dto.contactIdType || null : null,
         contactIdNumber: company ? dto.contactIdNumber || null : null,
+        isAgent: dto.isAgent ?? false,
         notes: dto.notes || null,
         status: dto.status,
     };

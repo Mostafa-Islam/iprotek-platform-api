@@ -2,7 +2,7 @@
  * File: src/facilities/dashboard/facility-dashboard.controller.ts
  * Purpose: Facility Booking widgets of the home dashboard (Step 37). Its own path ("/facilities/dashboard" would be read
  *          as a facility id). No permission of its own: every section checks the permission of the list it summarises.
- *          GET /facility-dashboard   → { toApprove?, today?, mine? }
+ *          GET /facility-dashboard   → { toApprove?, today?, arrearsBlocks?, mine? }
  */
 import { Controller, Get } from "@nestjs/common";
 import type { JwtPayload } from "../../auth/auth.types.js";

@@ -23,6 +23,7 @@ export const offerSchema = z.object({
     startDate: plainDate,
     termMonths: z.int("Whole months").min(1, "At least 1 month").max(120, "At most 120 months"),
     terms: note.nullish(),
+    agentPartyId: z.uuid().nullish(), // agent / broker (Step 40): copied to the contract
     validUntil: plainDate.nullish(), // default: today + the "offer valid" days setting
 });
 

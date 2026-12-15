@@ -10,6 +10,8 @@
  *          - the lease ends: later installments cancelled, money paid on them = credit
  *          - deposit: only the top-up still due; settlement (four-eyes 403, unpaid rent pays the installment, held → 0);
  *            renewal takes over the deposit
+ *          - the facility block for overdue rent (Step 40): set / cleared with pay, void, bounce, waive and the lease's end; a
+ *            MANUAL block is never touched; the hourly job writes an audit row only when something changed
  *          - the lease is locked before anything is written, and every write logs ONE audit row with the unit
  *          Run: npm test
  */
@@ -21,6 +23,10 @@ import type { SettingsService } from "../../settings/settings.service.js";
 import { ChequesService } from "../cheques/cheques.service.js";
 import { DepositsService } from "../deposits/deposits.service.js";
 import type { Tx } from "../leasing-scope.js";
+import { UnitRestrictionsService } from "../../locations/restrictions/unit-restrictions.service.js";
+import type { SubscriptionsService } from "../../subscriptions/subscriptions.service.js";
+import { memoryDb, type Row } from "../testing/memory-db.js";
+import { ArrearsRestrictionService } from "./arrears-restriction.service.js";
 import { RentLedgerService } from "./rent-ledger.service.js";
 import { RentService } from "./rent.service.js";
 
@@ -28,91 +34,9 @@ const TODAY = "2026-12-14";
 const d = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 const REASON = "Typed on the wrong lease";
 
-// ---------- A tiny in-memory database ----------
-
-type Row = Record<string, unknown> & { id: string };
-const value = (v: unknown) => (v instanceof Date ? v.getTime() : v);
-
-// Only what the services use; filters on relations (company, contract: { is: … }) match everything
-function matches(row: Row, where: Record<string, unknown> = {}): boolean {
-    return Object.entries(where).every(([key, w]) => {
-        if (key === "AND") return (w as Record<string, unknown>[]).every((x) => matches(row, x));
-        if (key === "OR") return (w as Record<string, unknown>[]).some((x) => matches(row, x));
-        if (w === undefined) return true;
-        if (w === null || typeof w !== "object" || w instanceof Date) return value(row[key] ?? null) === value(w);
-        if (!(key in row) || "is" in w || "code" in w) return true;
-        const v = value(row[key]) as number;
-        return Object.entries(w).every(([op, x]) => {
-            const t = value(x) as number;
-            if (op === "in") return (x as unknown[]).includes(row[key]);
-            if (op === "equals") return String(row[key]).toLowerCase() === String(x).toLowerCase();
-            if (op === "startsWith") return String(row[key]).startsWith(String(x));
-            if (op === "gt") return v > t;
-            if (op === "gte") return v >= t;
-            if (op === "lt") return v < t;
-            if (op === "lte") return v <= t;
-            return true; // "mode"
-        });
-    });
-}
-
 function setup(opts: { permissions?: string[]; contract?: Record<string, unknown>; user?: string } = {}) {
-    let serial = 0;
-    const log: string[] = []; // writes + locks, in order
+    const { table, log, base, audit } = memoryDb();
     const user = { id: opts.user ?? "u-admin" };
-
-    function table(name: string, defaults: Record<string, unknown> = {}, hydrate: (r: Row) => Record<string, unknown> = () => ({})) {
-        const rows: Row[] = [];
-        const out = (r: Row | undefined) => (r ? { ...r, ...hydrate(r) } : null);
-        const list = (a: { where?: Record<string, unknown>; orderBy?: unknown } = {}) => {
-            const found = rows.filter((r) => matches(r, a.where));
-            const order = [a.orderBy].flat()[0] as Record<string, "asc" | "desc"> | undefined;
-            if (order) {
-                const [key, dir] = Object.entries(order)[0];
-                found.sort((x, y) => ((value(x[key]) as number) < (value(y[key]) as number) ? -1 : 1) * (dir === "asc" ? 1 : -1));
-            }
-            return found;
-        };
-        const apply = (r: Row, data: Record<string, unknown>) => {
-            for (const [k, v] of Object.entries(data)) {
-                if (v === undefined) continue;
-                r[k] = v !== null && typeof v === "object" && "increment" in v ? (r[k] as number) + (v as { increment: number }).increment : v;
-            }
-            r.updatedAt = new Date(++serial);
-        };
-        const add = (data: Record<string, unknown>) => {
-            const row = { ...defaults, ...data, id: (data.id as string) ?? `${name}-${++serial}`, createdAt: new Date(++serial), updatedAt: new Date(serial) } as Row;
-            rows.push(row);
-            log.push(`${name}.create`);
-            return row;
-        };
-        return {
-            rows,
-            findMany: async (a?: { where?: Record<string, unknown>; orderBy?: unknown }) => list(a).map(out),
-            findFirst: async (a?: { where?: Record<string, unknown>; orderBy?: unknown }) => out(list(a)[0]),
-            findUnique: async (a: { where: Record<string, unknown> }) => out(list(a)[0]),
-            findUniqueOrThrow: async (a: { where: Record<string, unknown> }) => {
-                const r = out(list(a)[0]);
-                if (!r) throw new Error(`${name} not found`);
-                return r;
-            },
-            count: async (a?: { where?: Record<string, unknown> }) => list(a).length,
-            create: async ({ data }: { data: Record<string, unknown> }) => out(add(data)),
-            createMany: async ({ data }: { data: Record<string, unknown>[] }) => ({ count: data.map(add).length }),
-            update: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
-                const r = list({ where })[0];
-                apply(r, data);
-                log.push(`${name}.update`);
-                return out(r);
-            },
-            updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
-                const found = list({ where });
-                for (const r of found) apply(r, data);
-                if (found.length) log.push(`${name}.update`);
-                return { count: found.length };
-            },
-        };
-    }
 
     // One lease of U-0301: 12 × QAR 9,000 from 1 Sep 2026 (4 installments due by today)
     const contract = {
@@ -169,6 +93,21 @@ function setup(opts: { permissions?: string[]; contract?: Record<string, unknown
         return row;
     };
 
+    // Step 40: the core restrictions of the unit (one row per unit, kind and source)
+    const companies = table("company");
+    companies.rows.push({ id: "c1", code: "TNT-0001", status: "ACTIVE" });
+    const contractUnits = table("contractUnit");
+    contractUnits.rows.push({ id: "cu1", companyId: "c1", contractId: "k1", unitId: "unit-1" });
+    const unitRows = table("unit");
+    unitRows.rows.push({ id: "unit-1", number: "U-0301", buildingId: "b1" });
+    const rows = table("restriction");
+    const sameKey = (k: Record<string, unknown>) => rows.findFirst({ where: { unitId: k.unitId, kind: k.kind, source: k.source } });
+    const restrictions = {
+        ...rows,
+        findUnique: async ({ where }: { where: { unitId_kind_source: Record<string, unknown> } }) => sameKey(where.unitId_kind_source),
+        createManyAndReturn: async ({ data }: { data: Record<string, unknown>[] }) => ((await sameKey(data[0])) ? [] : [await rows.create({ data: data[0] })]),
+    };
+
     const prisma = {
         contract: contracts,
         rentInstallment: installments,
@@ -181,15 +120,19 @@ function setup(opts: { permissions?: string[]; contract?: Record<string, unknown
         depositSettlement: settlements,
         depositDeduction: deductions,
         leasingEvent: { create: async () => null },
-        $queryRaw: async () => (log.push("lock"), []),
-        // Not rolled back: the tests that expect an error check the message only
-        $transaction: async (work: (tx: unknown) => Promise<unknown>) => work(prisma),
+        company: companies,
+        contractUnit: contractUnits,
+        unit: unitRows,
+        unitRestriction: restrictions,
+        ...base((): unknown => prisma),
     };
-    const audit = { log: vi.fn(async (..._args: unknown[]) => undefined) };
     const scopes = { actor: async () => ({ userId: user.id, name: user.id, staffId: null, permissions: opts.permissions ?? ["*"], scope: { kind: "all" } }) } as unknown as DataScopeService;
-    const settings = { companyToday: async () => d(TODAY), getSetting: async () => ({ graceDays: 5, bouncedChequeFee: 150, refundFourEyes: true, companyDisplayName: "" }) } as unknown as SettingsService;
+    const setting = { graceDays: 5, bouncedChequeFee: 150, refundFourEyes: true, companyDisplayName: "", restrictOnArrears: true, restrictAfterDays: 30, restrictMinAmount: 1 };
+    const module = { active: true };
+    const settings = { companyToday: async () => d(TODAY), getSetting: async () => setting } as unknown as SettingsService;
     const db = prisma as unknown as PrismaService;
     const ledger = new RentLedgerService(db);
+    const restriction = new ArrearsRestrictionService(db, audit as unknown as AuditService, settings, { hasModule: async () => module.active } as unknown as SubscriptionsService, new UnitRestrictionsService(db));
     const depositsService = new DepositsService(db, audit as unknown as AuditService, scopes, settings, ledger);
     return {
         prisma,
@@ -197,11 +140,16 @@ function setup(opts: { permissions?: string[]; contract?: Record<string, unknown
         log,
         audit,
         user,
+        setting,
+        module,
+        restriction,
+        // Who blocks the unit now: ["MANUAL", "ARREARS"]
+        blocks: () => rows.rows.map((x) => x.source),
         ledger,
         contract,
         deposits: depositsService,
-        rent: new RentService(db, audit as unknown as AuditService, scopes, settings, ledger, depositsService),
-        cheques: new ChequesService(db, audit as unknown as AuditService, scopes, settings, ledger),
+        rent: new RentService(db, audit as unknown as AuditService, scopes, settings, ledger, depositsService, restriction),
+        cheques: new ChequesService(db, audit as unknown as AuditService, scopes, settings, ledger, restriction),
         // Installment n as "PAID 9000"
         show: (n: number) => {
             const i = installments.rows.find((r) => r.number === n)!;
@@ -428,5 +376,92 @@ describe("security deposit", () => {
         await expect(move()).resolves.toBe(9000);
         expect(s.prisma.deposit.rows.map((x) => [x.contractId, x.heldAmount, x.status])).toEqual([["k1", 0, "MOVED"], ["k2", 9000, "HELD"]]);
         await expect(move()).resolves.toBe(0);
+    });
+});
+
+// ---------- Facility block for overdue rent (Step 40) ----------
+
+// Rent due 1 Sep, 1 Oct, 1 Nov and 1 Dec; today 14 Dec → the first three are more than 30 days late
+describe("facility block for overdue rent", () => {
+    const lastAudit = (s: Setup) => s.audit.log.mock.lastCall![1] as { summary: string; changes?: { bookingsBlocked?: unknown } };
+
+    it("is set with the schedule, cleared by the payment and back after the void — in the write's own audit row", async () => {
+        const s = setup();
+        await schedule(s);
+        expect(s.blocks()).toEqual(["ARREARS"]);
+        await pay(s, 18000); // September + October: November is still late
+        expect(s.blocks()).toEqual(["ARREARS"]);
+        expect(lastAudit(s).changes).toEqual({});
+
+        const calls = s.audit.log.mock.calls.length;
+        const { id } = await pay(s, 9000);
+        expect(s.blocks()).toEqual([]);
+        expect(s.audit.log.mock.calls.length).toBe(calls + 1);
+        expect(lastAudit(s).summary).toMatch(/bookings allowed again$/);
+
+        await s.rent.voidPayment("TNT-0001", "u", id, { reason: REASON });
+        expect(s.blocks()).toEqual(["ARREARS"]);
+        expect(lastAudit(s).changes).toMatchObject({ bookingsBlocked: { from: null, to: expect.stringContaining("Rent overdue") } });
+    });
+
+    it("follows a cheque: cleared → allowed, bounced → blocked again", async () => {
+        const s = setup();
+        await schedule(s, "2026-10-01"); // only November is old
+        const id = await receiveCheque(s, 3);
+        await clearCheque(s, id);
+        expect(s.blocks()).toEqual([]);
+        await s.cheques.bounce("TNT-0001", "u", id, { bouncedOn: "2026-12-10", reason: "Insufficient funds" });
+        expect(s.blocks()).toEqual(["ARREARS"]);
+    });
+
+    it("is cleared by a waive and by the end of the lease", async () => {
+        const s = setup();
+        await schedule(s, "2026-10-01");
+        await s.rent.waive("TNT-0001", "u", idOf(s, 3), { reason: "Agreed with the landlord" });
+        expect(s.blocks()).toEqual([]);
+
+        const ended = setup();
+        await schedule(ended);
+        ended.contract.status = "TERMINATED";
+        // The real query asks for ACTIVE leases; the in-memory one reads the status too
+        await expect(ended.restriction.sync(ended.tx, "k1")).resolves.toBe("cleared");
+    });
+
+    it("never touches a MANUAL block", async () => {
+        const s = setup();
+        await s.prisma.unitRestriction.create({ data: { unitId: "unit-1", companyId: "c1", kind: "FACILITY_BOOKING", source: "MANUAL", reason: "Damage" } });
+        await schedule(s);
+        expect(s.blocks()).toEqual(["MANUAL", "ARREARS"]);
+        await pay(s, 36000);
+        expect(s.blocks()).toEqual(["MANUAL"]);
+    });
+
+    it("the hourly job sets it once, writes no audit row without a change, and clears it when the setting or module is off", async () => {
+        const s = setup();
+        await schedule(s);
+        s.prisma.unitRestriction.rows.length = 0; // as if the days had just passed
+        const before = s.audit.log.mock.calls.length;
+        await expect(s.restriction.runAll()).resolves.toEqual({ blocked: 1, cleared: 0 });
+        await expect(s.restriction.runAll()).resolves.toEqual({ blocked: 0, cleared: 0 });
+        expect(s.audit.log.mock.calls.length).toBe(before + 1);
+        expect(s.audit.log).toHaveBeenLastCalledWith(s.prisma, expect.objectContaining({ actor: expect.objectContaining({ type: "SYSTEM" }), companyId: "c1", entityCode: "U-0301" }));
+
+        s.setting.restrictOnArrears = false;
+        await expect(s.restriction.runAll()).resolves.toEqual({ blocked: 0, cleared: 1 });
+        s.setting.restrictOnArrears = true;
+        await s.restriction.runAll();
+        s.module.active = false;
+        await expect(s.restriction.runAll()).resolves.toEqual({ blocked: 0, cleared: 1 });
+    });
+
+    it("still counts the rent of the lease that was renewed", async () => {
+        const s = setup();
+        await schedule(s);
+        s.contract.status = "RENEWED";
+        s.prisma.contract.rows.push({ ...s.contract, id: "k2", code: "LSE-000002", status: "ACTIVE", renewalOfId: "k1" } as unknown as Row);
+        await expect(s.restriction.sync(s.tx, "k1")).resolves.toBeNull(); // stays blocked
+        expect(s.blocks()).toEqual(["ARREARS"]);
+        await pay(s, 27000);
+        expect(s.blocks()).toEqual([]);
     });
 });

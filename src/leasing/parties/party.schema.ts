@@ -31,6 +31,7 @@ export const partySchema = z
         contactEmail: z.email("Enter a valid email address").nullish(),
         contactIdType: idTypeField,
         contactIdNumber: text(30),
+        isAgent: z.boolean().optional(), // agent / broker: can be named on enquiries, offers and contracts (Step 40)
         notes: note.nullish(),
         status: z.enum(["ACTIVE", "INACTIVE"]).default("ACTIVE"),
     })
@@ -53,10 +54,10 @@ export const partySchema = z
         }
     });
 
-// GET /lease-parties?search=&role=owner|tenant&status=
+// GET /lease-parties?search=&role=owner|tenant|agent&status=
 export const partyFilterSchema = z.object({
     search: z.string().trim().max(100).optional(),
-    role: z.enum(["owner", "tenant"]).optional(), // parties named as owner / tenant on a contract
+    role: z.enum(["owner", "tenant", "agent"]).optional(), // named as owner / tenant on a contract, or marked as agent
     status: z.enum(["ACTIVE", "INACTIVE"]).optional(),
 });
 
