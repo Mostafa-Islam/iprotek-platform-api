@@ -52,6 +52,9 @@
  *          commissions (COM-000001 owner-paid, paid to the agent, on the first invoice; COM-000002 tenant-paid, due), MGT-0001
  *          invoiced for the last 2 months (the older one settled by the remittance to the owner, the newer one unpaid), MGT-0002 a
  *          draft for its last finished quarter; the units with old arrears can't book facilities (LSE-000001 and LSE-000002).
+ *          Communication (Step 42, seedCommunication): the "communication" module for IMS; 6 announcements (pinned, for Pearl Tower,
+ *          scheduled, expired, archived, draft), a sent memo with its stored recipients (no emails) + a newsletter draft, 4 events
+ *          (answers with limited places, for Pearl Tower, cancelled, draft). The email switches stay OFF: the sample addresses aren't real.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -487,6 +490,8 @@ async function main() {
     await prisma.companyModule.create({ data: { companyId: company.id, module: "facilities", enabled: true, notes: "Seed: facility booking demo" } });
     // Leasing & Contracts (Step 38)
     await prisma.companyModule.create({ data: { companyId: company.id, module: "leasing", enabled: true, notes: "Seed: leasing & contracts demo" } });
+    // Communication (Step 42)
+    await prisma.companyModule.create({ data: { companyId: company.id, module: "communication", enabled: true, notes: "Seed: communication demo" } });
     // The 4 default roles (same function the Super Admin "create company" will use);
     // returns the locked Full Access role
     const fullAccess = await createDefaultRoles(prisma, company.id);
@@ -586,6 +591,7 @@ async function main() {
     const leasing = await seedLeasing(company.id, resident);
     const rent = await seedRent(company.id);
     const owner = await seedOwnerBilling(company.id);
+    const community = await seedCommunication(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -604,6 +610,7 @@ async function main() {
     );
     console.log(`Rent (Step 39): ${rent.installments} installments, ${rent.payments} payments, ${rent.cheques} cheques, ${rent.deposits} deposits (1 top-up due, 1 settled, 1 booking deposit)`);
     console.log(`Owner billing (Step 40): ${owner.invoices} owner invoices, ${owner.remittances} remittance, ${owner.commissions} commissions, ${owner.blocked} unit(s) blocked for overdue rent`);
+    console.log(`Communication (Step 42): ${community.announcements} announcements, ${community.newsletters} newsletters (1 sent to ${community.recipients} residents), ${community.events} events, ${community.answers} answers`);
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------
@@ -615,6 +622,70 @@ async function main() {
     // ---------- Audit log samples (after the platform users: one row is a support visit) ----------
     const auditRows = await seedAuditLog(company.id);
     console.log(`Seeded ${auditRows} sample audit log rows for ${company.code}`);
+}
+
+// ---------- Communication (Step 42) ----------
+
+// Everything relative to today in Doha. Audiences: the whole company, or Pearl Tower (the resident login lives there)
+async function seedCommunication(companyId: string, resident: ResidentLogin) {
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const pearl = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-001" }, select: { id: true, name: true } });
+    const area = await prisma.unit.findFirst({ where: { companyId, buildingId: pearl.id, category: "AREA", type: "lobby" }, select: { id: true, number: true } });
+    const today = dohaToday();
+    const day = (n: number) => new Date(`${plusDays(today, n)}T00:00:00.000Z`);
+    const by = { createdById: admin.id, createdByName: admin.name };
+    const published = (n: number) => ({ publishedAt: atDoha(n, "09:00"), publishedById: admin.id, publishedByName: admin.name });
+    const audience = async (where: "all" | "pearl", residentTypes: ResidentType[] = []) =>
+        (await prisma.audience.create({ data: { companyId, wholeCompany: where === "all", residentTypes, targets: where === "pearl" ? { create: { companyId, buildingId: pearl.id } } : undefined }, select: { id: true } })).id;
+
+    // ---------- Announcements ----------
+    const announcements: Omit<Prisma.AnnouncementUncheckedCreateInput, "companyId" | "audienceId" | "createdByName">[] = [
+        { title: "Welcome to your resident portal", body: "Here you find **news**, messages and events of your community.\n\n- Send a work request\n- Book a facility\n- Answer event invitations", pinned: true, startsOn: day(-20), endsOn: null, status: "PUBLISHED", ...published(-20) },
+        { title: "Water tank cleaning", body: "The water is **off on that day from 09:00 to 13:00**. Please store some water before.", priority: "IMPORTANT", startsOn: day(-1), endsOn: day(4), status: "PUBLISHED", ...published(-1) },
+        { title: "New parking rules", body: "From next month every unit gets **one** visitor permit.", startsOn: day(6), endsOn: day(40), status: "PUBLISHED", ...published(0) },
+        { title: "Lobby painting finished", body: "Thank you for your patience.", startsOn: day(-30), endsOn: day(-10), status: "PUBLISHED", ...published(-30) },
+        { title: "Summer pool hours", body: "The pool is open until 23:00 during summer.", startsOn: day(-120), endsOn: null, status: "ARCHIVED", ...published(-120), archivedAt: atDoha(-60, "10:00"), archivedById: admin.id, archivedByName: admin.name },
+        { title: "Fire drill", body: "Date to be confirmed with the Civil Defence.", startsOn: day(14), endsOn: day(15), status: "DRAFT" },
+    ];
+    for (const [i, a] of announcements.entries()) {
+        const row = await prisma.announcement.create({ data: { ...a, ...by, companyId, audienceId: await audience(i === 1 || i === 3 ? "pearl" : "all") }, select: { id: true } });
+        // The resident login read the old one
+        if (i === 3) await prisma.announcementRead.create({ data: { companyId, announcementId: row.id, residentId: resident.id, readAt: atDoha(-28, "19:00") } });
+    }
+
+    // ---------- Newsletters: a sent memo (stored recipients, email was off) and a draft ----------
+    const memo = await prisma.newsletter.create({
+        data: { companyId, audienceId: await audience("pearl"), kind: "MEMO", title: "Garbage collection times", body: "Please use the garbage room on your floor:\n\n- Weekdays **before 20:00**\n- Friday before 18:00", status: "SENT", sentAt: atDoha(-3, "11:00"), sentById: admin.id, sentByName: admin.name, ...by },
+        select: { id: true },
+    });
+    const stays = await prisma.residentStay.findMany({ where: { companyId, buildingId: pearl.id, movedOutOn: null, residentId: { not: null } }, select: { residentId: true, unit: { select: { number: true } }, resident: { select: { name: true, type: true, email: true } } } });
+    await prisma.newsletterRecipient.createMany({
+        data: stays.map((s) => ({
+            companyId, newsletterId: memo.id, residentId: s.residentId, residentName: s.resident!.name, residentType: s.resident!.type, buildingName: pearl.name, unitNumber: s.unit.number,
+            emailResult: s.resident!.email ? ("EMAIL_OFF" as const) : ("NO_EMAIL" as const), createdAt: atDoha(-3, "11:00"),
+        })),
+    });
+    await prisma.newsletter.create({ data: { companyId, audienceId: await audience("all", ["owner", "master_tenant"]), title: "Community newsletter", body: "**This month**\n\n- National Day in the garden\n- New gym equipment", ...by } });
+
+    // ---------- Events ----------
+    const place = area ? { placeUnitId: area.id, placeText: `Lobby (${area.number}), ${pearl.name}` } : { placeText: `Lobby, ${pearl.name}` };
+    const event = async (where: "all" | "pearl", e: Omit<Prisma.CommunityEventUncheckedCreateInput, "companyId" | "audienceId" | "createdByName">) =>
+        prisma.communityEvent.create({ data: { ...e, ...by, companyId, audienceId: await audience(where) }, select: { id: true } });
+    const dinner = await event("pearl", { title: "Residents' dinner", description: "Meet your neighbours. **Families are welcome.**", ...place, startsAt: atDoha(9, "18:00"), endsAt: atDoha(9, "21:00"), rsvpEnabled: true, rsvpDeadline: atDoha(7, "20:00"), capacity: 40, status: "PUBLISHED", ...published(-2) });
+    await event("all", { title: "Community clean-up day", description: "We start at the main gate. Gloves and bags are there.", placeText: "Main gate", startsAt: atDoha(16, "08:00"), endsAt: atDoha(16, "11:00"), status: "PUBLISHED", ...published(-1) });
+    const cancelled = await event("pearl", { title: "Open-air cinema", description: "A family film under the stars.", placeText: "Roof garden, Pearl Tower", startsAt: atDoha(5, "19:00"), endsAt: atDoha(5, "22:00"), rsvpEnabled: true, capacity: 60, status: "CANCELLED", ...published(-8), cancelledAt: atDoha(-1, "12:00"), cancelledById: admin.id, cancelledByName: admin.name, cancelReason: "Strong wind is expected" });
+    await event("all", { title: "First aid course", description: "With a certified trainer.", placeText: "To be confirmed", startsAt: atDoha(30, "17:00"), endsAt: atDoha(30, "20:00"), rsvpEnabled: true, capacity: 15 });
+
+    // Answers of the neighbours; the resident login was going to the cancelled one and hasn't answered the dinner yet
+    const neighbours = stays.filter((s) => s.residentId !== resident.id).slice(0, 6);
+    const mine = stays.find((s) => s.residentId === resident.id)!;
+    const answers = [
+        ...neighbours.map((s, i) => ({ eventId: dinner.id, s, answer: i === 5 ? ("NOT_GOING" as const) : ("GOING" as const), guests: i === 5 ? 0 : i % 3 })),
+        { eventId: cancelled.id, s: mine, answer: "GOING" as const, guests: 2 },
+    ];
+    await prisma.eventRsvp.createMany({ data: answers.map(({ s, ...a }) => ({ ...a, companyId, residentId: s.residentId!, buildingName: pearl.name, unitNumber: s.unit.number })) });
+
+    return { announcements: announcements.length, newsletters: 2, recipients: stays.length, events: 4, answers: answers.length };
 }
 
 // ---------- Audit log (Step 27) ----------

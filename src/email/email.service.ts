@@ -3,6 +3,8 @@
  * Purpose: The email outbox (CORE, Step 41). Every email is an EmailMessage row first; the job sends it (email-sender.service.ts).
  *          - queue(tx, …): THE only way to make an email — inside the caller's transaction, so a rolled-back change sends
  *            nothing. It writes the ONE audit row of the change (the address is personal data → not in the summary)
+ *          - queueMany(tx, …): one send to many people (a newsletter, Step 42), spread out by bulkSlot(); a dedupeKey that exists
+ *            is skipped. No audit row per email: the caller writes the ONE row of the send
  *          - list / resend: the Email log page (email-log.view / .edit). Scope: "assigned" = emails about my buildings, "own" =
  *            emails I made; a row without a building (company-wide, or several buildings) only for users who see everything
  *          - emailsOf(): the emails of each related record (owner reports, rent notices) for the module's own pages
@@ -19,7 +21,7 @@ import { SmtpTransport } from "../integrations/smtp/smtp.transport.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { SettingsService } from "../settings/settings.service.js";
 import { EmailRegistry } from "./email-registry.js";
-import { resendProblem } from "./email-rules.js";
+import { bulkSlot, resendProblem } from "./email-rules.js";
 import type { EmailAttachment, EmailType } from "./email-types.js";
 import type { EmailFilterDto } from "./email.schema.js";
 
@@ -39,6 +41,27 @@ export type NewEmail = {
     places?: PlaceIds[]; // for the audit row
     createdBy: { id: string; name: string } | null; // null = System (a job)
 };
+
+// Rows of one INSERT (the database limits the values of one statement)
+const BULK_CHUNK = 200;
+
+// The outbox row of a new email; at = the first try
+const toData = (e: NewEmail, at: Date) => ({
+    companyId: e.companyId,
+    buildingId: e.buildingId,
+    type: e.type,
+    to: e.to,
+    cc: e.cc ?? [],
+    subject: e.subject,
+    html: e.html,
+    attachments: e.attachments ?? [],
+    nextAttemptAt: at,
+    relatedType: e.related?.type ?? null,
+    relatedId: e.related?.id ?? null,
+    dedupeKey: e.dedupeKey ?? null,
+    createdById: e.createdBy?.id ?? null,
+    createdByName: e.createdBy?.name ?? SYSTEM_ACTOR.name,
+});
 
 // What lists show: never the body or the attachments (they hold amounts and names)
 const ROW_SELECT = {
@@ -90,25 +113,8 @@ export class EmailService {
 
     async queue(tx: Tx, e: NewEmail): Promise<{ id: string }> {
         this.assertEnabled();
-        const row = await tx.emailMessage.create({
-            data: {
-                companyId: e.companyId,
-                buildingId: e.buildingId,
-                type: e.type,
-                to: e.to,
-                cc: e.cc ?? [],
-                subject: e.subject,
-                html: e.html,
-                attachments: e.attachments ?? [],
-                nextAttemptAt: new Date(), // the API's clock, like the job that compares it
-                relatedType: e.related?.type ?? null,
-                relatedId: e.related?.id ?? null,
-                dedupeKey: e.dedupeKey ?? null,
-                createdById: e.createdBy?.id ?? null,
-                createdByName: e.createdBy?.name ?? SYSTEM_ACTOR.name,
-            },
-            select: { id: true },
-        });
+        // now = the API's clock, like the job that compares it
+        const row = await tx.emailMessage.create({ data: toData(e, new Date()), select: { id: true } });
         await this.audit.log(tx, {
             companyId: e.companyId,
             action: "CREATE",
@@ -119,6 +125,18 @@ export class EmailService {
             ...(e.createdBy ? {} : { actor: SYSTEM_ACTOR }),
         });
         return row;
+    }
+
+    // Returns how many were queued (an email whose dedupeKey exists is skipped). The CALLER logs the audit row
+    async queueMany(tx: Tx, emails: NewEmail[]): Promise<number> {
+        this.assertEnabled();
+        const now = new Date();
+        let queued = 0;
+        for (let i = 0; i < emails.length; i += BULK_CHUNK) {
+            const data = emails.slice(i, i + BULK_CHUNK).map((e, j) => toData(e, bulkSlot(now, i + j)));
+            queued += (await tx.emailMessage.createMany({ data, skipDuplicates: true })).count;
+        }
+        return queued;
     }
 
     // ---------- Email log ----------

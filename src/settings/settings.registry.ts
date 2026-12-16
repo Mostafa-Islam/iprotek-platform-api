@@ -218,6 +218,16 @@ const leasingEmailsSchema = z
 // Off until the company switches them on: nobody gets a surprise email
 const LEASING_EMAILS_DEFAULTS: z.infer<typeof leasingEmailsSchema> = { ownerReport: false, ownerReportDay: 5, rentNotices: false, reminder1Days: 7, reminder2Days: 14 };
 
+// ---------- "communication-emails" (Step 42, module "communication") ----------
+
+const communicationEmailsSchema = z.object({
+    newsletters: z.boolean(), // newsletters / memos also go out by email (the Messages inbox always gets them)
+    eventCancellations: z.boolean(), // tell residents who answered "going" by email when an event is cancelled
+});
+
+// Off until the company switches them on: nobody gets a surprise email
+const COMMUNICATION_EMAILS_DEFAULTS: z.infer<typeof communicationEmailsSchema> = { newsletters: false, eventCancellations: false };
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
@@ -229,6 +239,7 @@ export const SETTINGS = {
     rent: { schema: rentSchema, defaults: RENT_DEFAULTS, module: "leasing" },
     email: { schema: emailSchema, defaults: EMAIL_DEFAULTS, module: undefined },
     "leasing-emails": { schema: leasingEmailsSchema, defaults: LEASING_EMAILS_DEFAULTS, module: "leasing" },
+    "communication-emails": { schema: communicationEmailsSchema, defaults: COMMUNICATION_EMAILS_DEFAULTS, module: "communication" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

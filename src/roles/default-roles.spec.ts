@@ -59,7 +59,7 @@ describe("default roles", () => {
     it("give the Requester work-request view / create and My appointments with the own scope", () => {
         const requester = DEFAULT_ROLES.find((r) => r.name === "Requester")!;
         expect(requester.scope).toBe("own");
-        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "work-requests.create", "work-requests.view"]);
+        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "community.edit", "community.view", "work-requests.create", "work-requests.view"]);
     });
 
     // Step 37 (Facility Booking): residents book through "bookings"; the office set goes to Partial Access; Auditor only looks
@@ -71,6 +71,15 @@ describe("default roles", () => {
         expect(role("Auditor")).not.toContain("facilities.approve");
         expect(role("Auditor")).not.toContain("bookings.create");
         expect(role("Technician").some((p) => p.startsWith("facilities.") || p.startsWith("bookings."))).toBe(false);
+    });
+
+    // Step 42 (Communication): residents only read and answer events, never the office lists (drafts, read counts, attendees)
+    it("give Communication: Requester only community.*, Partial Access the office set, Auditor view / export, Technician nothing", () => {
+        const of = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions.filter((p) => /^(announcements|newsletters|events|community)\./.test(p));
+        expect([...of("Requester")].sort()).toEqual(["community.edit", "community.view"]);
+        expect(of("Partial Access Admin")).toEqual(expect.arrayContaining(["announcements.approve", "newsletters.approve", "events.approve", "events.export"]));
+        expect([...of("Auditor")].sort()).toEqual(["announcements.view", "community.view", "events.export", "events.view", "newsletters.view"]);
+        expect(of("Technician")).toEqual([]);
     });
 
     // Step 36 (DLP): technicians report defects; the office (Partial Access) runs the whole flow; the Auditor only looks

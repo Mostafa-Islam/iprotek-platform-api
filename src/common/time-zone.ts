@@ -2,6 +2,7 @@
  * File: src/common/time-zone.ts
  * Purpose: Company-time-zone date maths for filters (pure, unit-tested in time-zone.spec.ts).
  *          A user picks plain dates ("2026-12-01" → "2026-12-09") in the company's time zone;
+ *          localToInstant(): a typed local date + time ("2026-12-20T18:00") → the instant.
  *          zonedDayRange() turns them into UTC instants: [start of "from", start of the day after "to").
  */
 
@@ -28,6 +29,13 @@ export function zonedMidnight(date: string, timeZone: string): Date {
     // Twice: the second pass corrects days where the offset changes (summer time)
     const first = new Date(guess.getTime() - offsetMs(guess, timeZone));
     return new Date(guess.getTime() - offsetMs(first, timeZone));
+}
+
+// "YYYY-MM-DDTHH:MM" typed in the company time zone (a datetime-local field) → the instant
+export function localToInstant(local: string, timeZone: string): Date {
+    const [date, time] = local.split("T");
+    const [h, m] = time.split(":").map(Number);
+    return new Date(zonedMidnight(date, timeZone).getTime() + (h * 60 + m) * 60_000);
 }
 
 // "YYYY-MM-DD" + n days

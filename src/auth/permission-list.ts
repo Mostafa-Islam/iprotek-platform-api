@@ -62,6 +62,15 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         // and remittances · edit = draft lines, cancel a draft, pay a commission · approve = issue, void, approve / cancel commissions
         "owner-billing": ["view", "create", "edit", "approve", "export"],
     },
+    // Communication (Step 42). Office: view / create / edit (drafts) / delete (drafts) · approve = publish, archive, send, schedule,
+    // cancel an event, and change something residents already see · events.export = the attendee list.
+    // Residents use "community" (their own feed and inbox): view = read, edit = answer an event.
+    communication: {
+        announcements: ["view", "create", "edit", "delete", "approve"],
+        newsletters: ["view", "create", "edit", "delete", "approve"],
+        events: ALL,
+        community: ["view", "edit"],
+    },
     reports: { reports: ["view", "export"] },
     audit: { "audit-log": ["view", "export"] },
     settings: {

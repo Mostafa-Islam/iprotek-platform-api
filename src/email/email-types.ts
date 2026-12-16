@@ -9,6 +9,8 @@ export const EMAIL_TYPES = {
     test: { label: "Test email", module: undefined },
     "owner-report": { label: "Monthly owner report", module: "leasing" },
     "rent-notice": { label: "Overdue rent notice", module: "leasing" },
+    newsletter: { label: "Newsletter / memo", module: "communication" }, // Step 42
+    "event-cancelled": { label: "Event cancelled", module: "communication" },
 } as const;
 
 export type EmailType = keyof typeof EMAIL_TYPES;

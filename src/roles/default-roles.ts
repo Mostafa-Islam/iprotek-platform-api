@@ -10,7 +10,8 @@
  *          - Auditor (scope all): every *.view and *.export EXCEPT personal documents (PERSONAL_DATA_PERMISSIONS)
  *          - Requester (scope own): send work requests and see only their own (residents' logins), and
  *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35), and
- *            "My Bookings" (bookings.view / .create: facility bookings of their own unit, Step 37)
+ *            "My Bookings" (bookings.view / .create: facility bookings of their own unit, Step 37), and the residents' side of
+ *            Communication (community.view / .edit: announcements, Messages, answering events, Step 42)
  *          - Partial Access Admin also runs Facility Booking (every facilities.* permission, Step 37) and
  *            Leasing & Contracts (every leasing.* + contract-documents.*, Step 38); Requester / Technician get no leasing;
  *            and the Email log (email-log.*, Step 41 — personal data, never the Auditor)
@@ -54,6 +55,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             ...modulePermissions("maintenance"), // includes categories.*
             ...modulePermissions("facilities"), // Facility Booking (Step 37): facilities.* (+ bookings.*, harmless: not a resident → empty)
             ...modulePermissions("leasing"), // Leasing & Contracts (Step 38): leasing.* + contract-documents.*
+            ...modulePermissions("communication"), // Communication (Step 42): announcements, newsletters, events (+ community.*, harmless: not a resident → empty)
             "reports.view",
             "reports.export",
         ],
@@ -80,7 +82,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Residents and others who report problems: sends work requests and sees only their own",
         scope: "own",
         locked: false,
-        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create"],
+        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create", "community.view", "community.edit"],
     },
 ];
 

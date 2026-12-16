@@ -72,6 +72,9 @@ export const AUDIT_ENTITY = {
     commission: "commission",
     email: "email", // Step 41 (the outbox)
     ownerReport: "owner-report", // monthly owner reports (entityCode = the agreement)
+    announcement: "announcement", // Step 42 (Communication: titles in the summary, no codes)
+    newsletter: "newsletter", // newsletters and memos; sending = ONE row with the number of recipients
+    communityEvent: "community-event", // events for residents, also the residents' answers
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)

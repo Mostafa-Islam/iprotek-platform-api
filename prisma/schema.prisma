@@ -152,6 +152,17 @@ model Company {
   facilityBookings   FacilityBooking[]
   facilityBookingLog FacilityBookingEvent[]
 
+  // Communication module (Step 42)
+  audiences            Audience[]
+  audienceTargets      AudienceTarget[]
+  announcements        Announcement[]
+  announcementReads    AnnouncementRead[]
+  newsletters          Newsletter[]
+  newsletterFiles      NewsletterFile[]
+  newsletterRecipients NewsletterRecipient[]
+  communityEvents      CommunityEvent[]
+  eventRsvps           EventRsvp[]
+
   // Leasing & Contracts module (Step 38)
   leasableUnits        LeasableUnit[]
   leaseParties         LeaseParty[]
@@ -227,6 +238,7 @@ model Building {
   contracts        Contract[] // tenant leases and owner management agreements
   emailMessages    EmailMessage[] // emails about this building (Step 41)
   ownerReports     OwnerReport[]
+  audienceTargets  AudienceTarget[] // announcements, newsletters, events for this building (Step 42)
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -243,17 +255,18 @@ model Level {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
-  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  building     Building      @relation(fields: [buildingId], references: [id], onDelete: Cascade)
-  units        Unit[]
-  assets       Asset[]
-  workOrders   WorkOrder[]
-  workRequests WorkRequest[]
-  ppmPlans     PpmPlan[]
-  stores       Store[]
-  dlpPeriods   DlpPeriod[]   @relation("DlpPeriodLevels") // DLP periods narrowed to this level (Step 36)
-  defects      Defect[]
-  facilities   Facility[] // shared facilities on this level (Step 37)
+  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building        Building         @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  units           Unit[]
+  assets          Asset[]
+  workOrders      WorkOrder[]
+  workRequests    WorkRequest[]
+  ppmPlans        PpmPlan[]
+  stores          Store[]
+  dlpPeriods      DlpPeriod[]      @relation("DlpPeriodLevels") // DLP periods narrowed to this level (Step 36)
+  defects         Defect[]
+  facilities      Facility[] // shared facilities on this level (Step 37)
+  audienceTargets AudienceTarget[] // Step 42
 
   @@unique([buildingId, code])
   @@index([companyId])
@@ -295,6 +308,8 @@ model Unit {
   leaseViewings    LeaseViewing[]
   leaseOffers      LeaseOffer[]
   contractUnits    ContractUnit[] // leases / management agreements covering this unit
+  audienceTargets  AudienceTarget[] // Step 42
+  communityEvents  CommunityEvent[] // events held in this common area
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -433,7 +448,10 @@ model Resident {
   appointments        Appointment[] // visits where this resident is the contact (Step 35)
   facilityBookings    FacilityBooking[] // facility bookings made for this resident (Step 37)
   contracts           Contract[] // tenant leases where this resident is the Master Tenant (Step 38)
-  user                User?              @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
+  announcementReads   AnnouncementRead[] // Step 42
+  newsletters         NewsletterRecipient[] // the "Messages" inbox
+  eventRsvps          EventRsvp[]
+  user                User?                 @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
   @@index([companyId])
@@ -2993,4 +3011,275 @@ model RentNotice {
   @@unique([installmentId, stage]) // each stage once per installment
   @@index([companyId, createdAt])
   @@index([contractId])
+}
+
+// ---------- Communication: announcements, newsletters, events (module "communication", Step 42) ----------
+
+// Who something is for: the whole company, or chosen buildings / levels / units (targets), narrowed by resident type.
+// Exactly one announcement, newsletter or event owns it. To delete one of those, delete its Audience: the rest cascades.
+// Rules: src/communication/audience/audience-rules.ts
+model Audience {
+  id            String         @id @default(uuid())
+  companyId     String
+  wholeCompany  Boolean        @default(false) // explicit: no targets and false = nobody (never "everybody" by accident)
+  residentTypes ResidentType[] // empty = every type
+
+  company      Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  targets      AudienceTarget[]
+  announcement Announcement?
+  newsletter   Newsletter?
+  event        CommunityEvent?
+
+  @@index([companyId])
+}
+
+// One chosen place: a building (levelId and unitId null), a level (unitId null) or a unit.
+// buildingId is always set → data scope: an admin of some buildings sees an item only when ALL its targets are in them
+model AudienceTarget {
+  id         String  @id @default(uuid())
+  companyId  String
+  audienceId String
+  buildingId String
+  levelId    String?
+  unitId     String?
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  audience Audience @relation(fields: [audienceId], references: [id], onDelete: Cascade)
+  building Building @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  level    Level?   @relation(fields: [levelId], references: [id], onDelete: Cascade)
+  unit     Unit?    @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([audienceId])
+  @@index([buildingId])
+  @@index([levelId])
+  @@index([unitId])
+}
+
+enum AnnouncementPriority {
+  NORMAL
+  IMPORTANT
+}
+
+// "Scheduled" and "Expired" are not stored: they come from the dates in the company time zone (publish-window.ts)
+enum AnnouncementStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED // taken down by hand: residents don't see it any more, the office keeps it with its read count
+}
+
+// A notice on the residents' Welcome home. The audience is checked live: who moves in later sees it too
+model Announcement {
+  id              String               @id @default(uuid())
+  companyId       String
+  audienceId      String               @unique
+  title           String
+  body            String // simple marks (**bold**, - list, [link](https://…)), never HTML — rich-text.ts
+  priority        AnnouncementPriority @default(NORMAL)
+  pinned          Boolean              @default(false)
+  startsOn        DateTime             @db.Date // first day shown (company time zone)
+  endsOn          DateTime?            @db.Date // last day shown, included; null = no end, shown until it is archived
+  status          AnnouncementStatus   @default(DRAFT)
+  // Cover image (optional): stored name in StorageService, type from the magic bytes
+  imageStored     String?
+  imageName       String?
+  imageMime       String?
+  publishedAt     DateTime?
+  publishedById   String? // no relation (like AuditLog): survives a user delete
+  publishedByName String?
+  archivedAt      DateTime?
+  archivedById    String? // no relation
+  archivedByName  String?
+  createdById     String? // no relation
+  createdByName   String
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  company  Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  audience Audience           @relation(fields: [audienceId], references: [id], onDelete: Cascade)
+  reads    AnnouncementRead[]
+
+  @@index([companyId, status, startsOn, endsOn])
+}
+
+// "Read" by a resident, once. The row itself is the trace → no audit row
+model AnnouncementRead {
+  id             String   @id @default(uuid())
+  companyId      String
+  announcementId String
+  residentId     String
+  readAt         DateTime @default(now())
+
+  company      Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  announcement Announcement @relation(fields: [announcementId], references: [id], onDelete: Cascade)
+  resident     Resident     @relation(fields: [residentId], references: [id], onDelete: Cascade)
+
+  @@unique([announcementId, residentId])
+  @@index([companyId])
+  @@index([residentId])
+}
+
+enum NewsletterKind {
+  NEWSLETTER
+  MEMO
+}
+
+enum NewsletterStatus {
+  DRAFT
+  SCHEDULED // the newsletter job sends it at scheduledFor
+  SENT // final: can't be edited or deleted
+}
+
+// Sent once: the recipient list is stored and the emails are queued in ONE transaction
+model Newsletter {
+  id              String           @id @default(uuid())
+  companyId       String
+  audienceId      String           @unique
+  kind            NewsletterKind   @default(NEWSLETTER)
+  title           String // also the email's subject
+  body            String // simple marks, like Announcement.body
+  status          NewsletterStatus @default(DRAFT)
+  scheduledFor    DateTime?
+  scheduledById   String? // no relation
+  scheduledByName String?
+  scheduleNote    String? // why a scheduled one went back to draft (missed by more than a day)
+  sentAt          DateTime?
+  sentById        String? // no relation; a scheduled one = who scheduled it
+  sentByName      String?
+  createdById     String? // no relation
+  createdByName   String
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  company    Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  audience   Audience              @relation(fields: [audienceId], references: [id], onDelete: Cascade)
+  files      NewsletterFile[]
+  recipients NewsletterRecipient[]
+
+  @@index([companyId, status, sentAt])
+  @@index([status, scheduledFor]) // what the job picks up
+}
+
+// Attachment of a newsletter: PDF or image, at most 3 of 5 MB. Also attached to its emails
+model NewsletterFile {
+  id             String   @id @default(uuid())
+  companyId      String
+  newsletterId   String
+  fileName       String // original name (shown)
+  storedName     String
+  mimeType       String // from the magic bytes
+  size           Int
+  uploadedById   String? // no relation
+  uploadedByName String
+  createdAt      DateTime @default(now())
+
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  newsletter Newsletter @relation(fields: [newsletterId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([newsletterId])
+}
+
+// What happened with the email at send time; sent / failed after that = the EmailMessage rows
+enum NewsletterEmailResult {
+  QUEUED
+  NO_EMAIL // the resident has no email address
+  EMAIL_OFF // sending was switched off (server or company)
+}
+
+// The stored recipient list = the residents' "Messages" inbox. Its emails = EmailMessage rows with relatedType
+// "NewsletterRecipient" + dedupeKey "newsletter:<newsletterId>:<residentId>" (a retry or double click never sends twice)
+model NewsletterRecipient {
+  id           String                @id @default(uuid())
+  companyId    String
+  newsletterId String
+  residentId   String? // SetNull: the list survives a resident delete
+  residentName String // copies at send time
+  residentType ResidentType
+  buildingName String
+  unitNumber   String
+  emailResult  NewsletterEmailResult
+  readAt       DateTime?
+  createdAt    DateTime              @default(now())
+
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  newsletter Newsletter @relation(fields: [newsletterId], references: [id], onDelete: Cascade)
+  resident   Resident?  @relation(fields: [residentId], references: [id], onDelete: SetNull)
+
+  @@unique([newsletterId, residentId])
+  @@index([companyId])
+  @@index([residentId, createdAt])
+}
+
+// "Past" is not stored: it comes from endsAt
+enum CommunityEventStatus {
+  DRAFT
+  PUBLISHED
+  CANCELLED // stays visible to residents as "Cancelled"
+}
+
+// An event for residents. The audience is checked live, like announcements
+model CommunityEvent {
+  id              String               @id @default(uuid())
+  companyId       String
+  audienceId      String               @unique
+  title           String
+  description     String // simple marks, like Announcement.body
+  placeUnitId     String? // a common area (Unit AREA); null = free text only
+  placeText       String // always filled: the free text, or a copy of the area's name
+  startsAt        DateTime
+  endsAt          DateTime
+  rsvpEnabled     Boolean              @default(false)
+  rsvpDeadline    DateTime? // null = until the event starts
+  capacity        Int? // places, guests included; null = no limit. Checked after locking this row (rsvp-rules.ts)
+  status          CommunityEventStatus @default(DRAFT)
+  imageStored     String?
+  imageName       String?
+  imageMime       String?
+  publishedAt     DateTime?
+  publishedById   String? // no relation
+  publishedByName String?
+  cancelledAt     DateTime?
+  cancelledById   String? // no relation
+  cancelledByName String?
+  cancelReason    String? // shown to residents
+  createdById     String? // no relation
+  createdByName   String
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  audience  Audience    @relation(fields: [audienceId], references: [id], onDelete: Cascade)
+  placeUnit Unit?       @relation(fields: [placeUnitId], references: [id], onDelete: SetNull)
+  rsvps     EventRsvp[]
+
+  @@index([companyId, status, startsAt])
+  @@index([placeUnitId])
+}
+
+enum RsvpAnswer {
+  GOING
+  NOT_GOING
+}
+
+// A resident's answer (one per event, can be changed until the deadline). Places used = 1 + guests of every GOING row
+model EventRsvp {
+  id           String     @id @default(uuid())
+  companyId    String
+  eventId      String
+  residentId   String // Cascade: a deleted resident frees the places
+  answer       RsvpAnswer
+  guests       Int        @default(0) // 0 when NOT_GOING
+  buildingName String // copies at answer time
+  unitNumber   String
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  event    CommunityEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  resident Resident       @relation(fields: [residentId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, residentId])
+  @@index([companyId])
+  @@index([residentId])
 }

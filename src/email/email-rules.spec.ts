@@ -3,7 +3,8 @@
  * Purpose: Unit tests of the outbox rules: retry times, resend, sending hours, sender address; and esc() of the templates.
  *          Run: npm test
  */
-import { hourIn, inSendingHours, MAX_ATTEMPTS, resendProblem, retryAt, senderAddress } from "./email-rules.js";
+import { BULK_PER_MINUTE, bulkSlot, hourIn, inSendingHours, MAX_ATTEMPTS, resendProblem, retryAt, senderAddress } from "./email-rules.js";
+import { newsletterEmail } from "./templates/newsletter.js";
 import { rentNoticeEmail } from "./templates/rent-notice.js";
 
 const NOW = new Date("2026-12-15T09:00:00.000Z"); // 12:00 in Doha
@@ -32,6 +33,24 @@ describe("inSendingHours", () => {
         expect(inSendingHours("Asia/Qatar", at("16:59"))).toBe(true); // 19:59
         expect(inSendingHours("Asia/Qatar", at("17:00"))).toBe(false); // 20:00
         expect(hourIn("Asia/Qatar", at("21:30"))).toBe(0); // midnight is 0, not 24
+    });
+});
+
+describe("bulkSlot", () => {
+    it("spreads one big send, 25 emails a minute", () => {
+        const now = new Date("2026-12-16T09:00:00Z");
+        const minutes = (i: number) => (bulkSlot(now, i).getTime() - now.getTime()) / 60_000;
+        expect([0, BULK_PER_MINUTE - 1, BULK_PER_MINUTE, 10 * BULK_PER_MINUTE].map(minutes)).toEqual([0, 0, 1, 10]);
+    });
+});
+
+describe("newsletter template", () => {
+    it("escapes the title and the name; only a test says so", () => {
+        const email = newsletterEmail({ company: "IMS", phone: null, title: "<b>Pool</b>", residentName: "<script>", bodyHtml: "<p>ok</p>" });
+        expect(email.subject).toBe("<b>Pool</b>"); // a subject is plain text
+        expect(email.html).toContain("Dear &lt;script&gt;,");
+        expect(email.html).toContain("&lt;b&gt;Pool&lt;/b&gt;");
+        expect(newsletterEmail({ company: "IMS", phone: null, title: "Pool", residentName: "A", bodyHtml: "", test: true }).subject).toBe("[Test] Pool");
     });
 });
 

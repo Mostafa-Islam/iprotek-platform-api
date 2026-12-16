@@ -5,6 +5,7 @@
  *          - resendProblem(): an email that is finished (sent, given up, cancelled) can be sent again by hand — the module's
  *            "still needed?" check runs before (a notice for rent that is paid stays cancelled)
  *          - inSendingHours(): automatic emails to owners and tenants are made from 08:00 to 20:00, company time
+ *          - bulkSlot(): when email number N of one big send may go out (25 a minute, Step 42)
  *          - senderAddress(): "<company sender name>" + the platform's own address (SMTP_FROM)
  */
 export const EMAIL_STATUSES = ["QUEUED", "SENT", "FAILED", "CANCELLED"] as const;
@@ -37,6 +38,11 @@ export const inSendingHours = (timeZone: string, now: Date) => {
     const hour = hourIn(timeZone, now);
     return hour >= 8 && hour < 20;
 };
+
+// One send to many residents is spread out, so it never fills a whole run of the job (rent notices still go out in between)
+// and stays under the usual limit of mail providers (about 30 a minute)
+export const BULK_PER_MINUTE = 25;
+export const bulkSlot = (now: Date, index: number) => addMinutes(now, Math.floor(index / BULK_PER_MINUTE));
 
 // SMTP_FROM may be "no-reply@x.qa" or "iProtek <no-reply@x.qa>": the address stays ours, the name is the company's
 export function senderAddress(smtpFrom: string, senderName: string): { name: string; address: string } {

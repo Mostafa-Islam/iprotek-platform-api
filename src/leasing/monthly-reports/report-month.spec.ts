@@ -82,9 +82,19 @@ describe("the PDF", () => {
         cheques: [],
     };
 
-    it("renders with and without an invoice", async () => {
-        const invoice = { code: "OINV-000001", period: data.period, correction: -500, fee: 680, extraWorks: 100, commissions: 0, total: 780, paidByOwner: 0, net: 7720, ownerOwes: 0, remittance: null };
-        for (const d of [data, { ...data, invoice }]) expect((await renderOwnerReport(d)).subarray(0, 5).toString()).toBe("%PDF-");
+    const invoice = { code: "OINV-000001", period: data.period, correction: -500, fee: 680, extraWorks: 100, commissions: 0, total: 780, paidByOwner: 0, net: 7720, ownerOwes: 0, remittance: null };
+
+    // The first PDF of a process also loads the fonts and the PDF engine. Done here, so a test only times its own render:
+    // with both renders and this start in one test, a busy machine took longer than the 5 seconds a test may take
+    beforeAll(async () => {
+        await renderOwnerReport(data);
+    });
+
+    it.each([
+        ["without", data],
+        ["with", { ...data, invoice }],
+    ])("renders %s an invoice", async (_name, d) => {
+        expect((await renderOwnerReport(d)).subarray(0, 5).toString()).toBe("%PDF-");
     });
 
     it("prints the English version of a name, from either field or from a mixed one", () => {

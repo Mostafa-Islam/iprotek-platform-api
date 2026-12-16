@@ -20,6 +20,7 @@ export const SELLABLE_MODULES = [
     // Step 38 — replaced the "tenants" placeholder (never built); the migration removed its permissions from roles.
     // No company used it before, so no data step for CompanyModule rows.
     { key: "leasing", label: "Leasing & Contracts", built: true },
+    { key: "communication", label: "Communication", built: true }, // Step 42 — no company used it before, so no data step
 ] as const;
 
 export type SellableModule = (typeof SELLABLE_MODULES)[number]["key"];

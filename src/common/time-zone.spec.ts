@@ -2,7 +2,7 @@
  * File: src/common/time-zone.spec.ts
  * Purpose: Unit tests of the company-time-zone date filters (Qatar = UTC+3, no summer time; London has one).
  */
-import { addDays, zonedDayRange, zonedMidnight } from "./time-zone.js";
+import { addDays, localToInstant, zonedDayRange, zonedMidnight } from "./time-zone.js";
 
 describe("zonedMidnight", () => {
     it("is 21:00 UTC the day before in Qatar", () => {
@@ -30,6 +30,13 @@ describe("zonedDayRange", () => {
     it("leaves out a missing side", () => {
         expect(zonedDayRange(undefined, undefined, "Asia/Qatar")).toEqual({});
         expect(Object.keys(zonedDayRange("2026-12-01", undefined, "Asia/Qatar"))).toEqual(["gte"]);
+    });
+});
+
+describe("localToInstant", () => {
+    it("reads a typed local date and time in the time zone", () => {
+        expect(localToInstant("2026-12-20T18:30", "Asia/Qatar").toISOString()).toBe("2026-12-20T15:30:00.000Z");
+        expect(localToInstant("2026-12-21T01:15", "Asia/Qatar").toISOString()).toBe("2026-12-20T22:15:00.000Z"); // the day before in UTC
     });
 });
 
