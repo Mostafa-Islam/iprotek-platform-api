@@ -46,6 +46,12 @@ describe("default roles", () => {
         expect(partial.permissions).toEqual(expect.arrayContaining(["resident-documents.view", "resident-documents.edit"]));
     });
 
+    it("give the Email log to Partial Access Admin, never to the Auditor (personal data)", () => {
+        const of = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions.filter((p) => p.startsWith("email-log."));
+        expect(of("Partial Access Admin")).toEqual(["email-log.view", "email-log.edit"]);
+        expect(of("Auditor")).toEqual([]);
+    });
+
     it("has no duplicate permission names in the list", () => {
         expect(new Set(ALL_PERMISSIONS).size).toBe(ALL_PERMISSIONS.length);
     });

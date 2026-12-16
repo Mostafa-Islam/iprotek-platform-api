@@ -94,6 +94,9 @@ export const companyStatusSchema = z
 export const enterCompanySchema = z.object({ reason: optionalText(300) });
 export const FULL_REASON_MESSAGE = `Give a reason of at least ${FULL_REASON_MIN} characters (full access changes the company's data)`;
 
+// POST /platform/companies/:id/test-email
+export const testEmailSchema = z.object({ to: z.email("Enter a valid email address") });
+
 // GET /platform/companies?search=&status=&module=
 export const companyFilterSchema = z.object({
     search: z.string().trim().max(100).optional(),
@@ -106,4 +109,5 @@ export type UpdateCompanyDto = z.infer<typeof updateCompanySchema>;
 export type ModuleDto = z.infer<typeof moduleSchema>;
 export type CompanyStatusDto = z.infer<typeof companyStatusSchema>;
 export type EnterCompanyDto = z.infer<typeof enterCompanySchema>;
+export type TestEmailDto = z.infer<typeof testEmailSchema>;
 export type CompanyFilterDto = z.infer<typeof companyFilterSchema>;

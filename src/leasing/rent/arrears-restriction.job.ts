@@ -2,10 +2,12 @@
  * File: src/leasing/rent/arrears-restriction.job.ts
  * Purpose: Runs ArrearsRestrictionService.runAll() on a timer inside the API (like the PPM scheduler): 20 seconds after
  *          start-up, then every hour — so a new day in any company time zone, or a changed setting, counts within the hour.
- *          RENT_ARREARS_JOB=off turns it off (the e2e tests do). Safe to run twice: nothing changes → nothing is written.
+ *          Then the overdue rent notices (notices/rent-notices.service.ts, Step 41); one failing doesn't stop the other.
+ *          RENT_ARREARS_JOB=off turns both off (the e2e tests do). Safe to run twice: nothing changes → nothing is written.
  */
 import { Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
 import { ArrearsRestrictionService } from "./arrears-restriction.service.js";
+import { RentNoticesService } from "./notices/rent-notices.service.js";
 
 const HOUR_MS = 3_600_000;
 
@@ -16,7 +18,10 @@ export class ArrearsRestrictionJob implements OnApplicationBootstrap, OnModuleDe
     private timer?: NodeJS.Timeout;
     private running = false; // a slow run is never started twice
 
-    constructor(private readonly restrictions: ArrearsRestrictionService) { }
+    constructor(
+        private readonly restrictions: ArrearsRestrictionService,
+        private readonly notices: RentNoticesService,
+    ) { }
 
     onApplicationBootstrap() {
         if (process.env.RENT_ARREARS_JOB === "off") {
@@ -40,6 +45,12 @@ export class ArrearsRestrictionJob implements OnApplicationBootstrap, OnModuleDe
         try {
             const { blocked, cleared } = await this.restrictions.runAll();
             if (blocked || cleared) this.logger.log(`Facility bookings: ${blocked} unit(s) blocked for overdue rent, ${cleared} allowed again`);
+        } catch (e) {
+            this.logger.error(e instanceof Error ? e.message : String(e));
+        }
+        try {
+            const queued = await this.notices.runAll();
+            if (queued) this.logger.log(`${queued} overdue rent notice(s) queued`);
         } catch (e) {
             this.logger.error(e instanceof Error ? e.message : String(e));
         } finally {

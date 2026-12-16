@@ -4,6 +4,7 @@
  *          GET  /rent?view=month|overdue|upcoming&aging=&buildingId=&contractId=&search= → installments + totals (rent.view)
  *          GET  /rent/contracts/:contractId              → schedule, payments, cheques, deposit of one lease     (rent.view)
  *          GET  /rent/contracts/:contractId/statement    → tenant statement (print)                              (rent.view)
+ *          GET  /rent/contracts/:contractId/notices      → overdue notices sent to the tenant (Step 41)          (rent.view)
  *          POST /rent/contracts/:contractId/schedule {settledUpTo?} → generate once (ACTIVE, no schedule yet)     (rent.create)
  *          POST /rent/contracts/:contractId/payments     → record a payment (oldest first, or a split)           (rent.create)
  *          POST /rent/payments/:id/apply {allocations?}  → use the tenant credit of a payment                    (rent.edit)
@@ -19,13 +20,17 @@ import { CurrentCompany } from "../../common/current-company.decorator.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { RequireModule } from "../../subscriptions/require-module.decorator.js";
 import { reasonSchema, type ReasonDto } from "../leasing.schema.js";
+import { RentNoticesService } from "./notices/rent-notices.service.js";
 import { applyCreditSchema, generateScheduleSchema, paymentSchema, rentFilterSchema, type ApplyCreditDto, type GenerateScheduleDto, type PaymentDto, type RentFilterDto } from "./rent.schema.js";
 import { RentService } from "./rent.service.js";
 
 @RequireModule("leasing")
 @Controller("rent")
 export class RentController {
-    constructor(private readonly rent: RentService) { }
+    constructor(
+        private readonly rent: RentService,
+        private readonly notices: RentNoticesService,
+    ) { }
 
     @RequirePermission("rent.view")
     @Get()
@@ -43,6 +48,12 @@ export class RentController {
     @Get("contracts/:contractId/statement")
     statement(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("contractId", ParseUUIDPipe) contractId: string) {
         return this.rent.statement(companyCode, user.sub, contractId);
+    }
+
+    @RequirePermission("rent.view")
+    @Get("contracts/:contractId/notices")
+    noticesOf(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("contractId", ParseUUIDPipe) contractId: string) {
+        return this.notices.ofLease(companyCode, user.sub, contractId);
     }
 
     @RequirePermission("rent.create")

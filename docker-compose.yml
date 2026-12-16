@@ -1,5 +1,5 @@
 # File: docker-compose.yml
-# Purpose: Runs PostgreSQL locally for development (no Windows install needed).
+# Purpose: Runs PostgreSQL and Mailpit locally for development (no Windows install needed).
 services:
   postgres:
     image: postgres:18-alpine
@@ -13,6 +13,15 @@ services:
       - "5432:5432"
     volumes:
     - pgdata:/var/lib/postgresql # PostgreSQL 18+ stores data here
+
+  # Catches every email the API sends in development — nothing reaches a real inbox (Step 41)
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    container_name: iprotek-mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025" # SMTP (SMTP_HOST=localhost, SMTP_PORT=1025)
+      - "8025:8025" # web page: http://localhost:8025
 
 volumes:
   pgdata:

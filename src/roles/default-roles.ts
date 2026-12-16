@@ -12,7 +12,8 @@
  *            "My appointments" (appointments.view / .edit: visits of their own unit, Step 35), and
  *            "My Bookings" (bookings.view / .create: facility bookings of their own unit, Step 37)
  *          - Partial Access Admin also runs Facility Booking (every facilities.* permission, Step 37) and
- *            Leasing & Contracts (every leasing.* + contract-documents.*, Step 38); Requester / Technician get no leasing
+ *            Leasing & Contracts (every leasing.* + contract-documents.*, Step 38); Requester / Technician get no leasing;
+ *            and the Email log (email-log.*, Step 41 — personal data, never the Auditor)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
@@ -48,6 +49,8 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             ...viewsOf(modulePermissions("users")), // includes resident-documents.view
             "resident-documents.edit", // upload / edit / delete resident documents
             "settings.view",
+            "email-log.view", // emails sent to owners and tenants (Step 41)
+            "email-log.edit", // … send one again
             ...modulePermissions("maintenance"), // includes categories.*
             ...modulePermissions("facilities"), // Facility Booking (Step 37): facilities.* (+ bookings.*, harmless: not a resident → empty)
             ...modulePermissions("leasing"), // Leasing & Contracts (Step 38): leasing.* + contract-documents.*

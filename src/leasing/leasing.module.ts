@@ -14,11 +14,14 @@
  *          Step 40 (#11, #15, #13): the facility block for overdue rent (rent/arrears-restriction.*, through the CORE unit
  *          restrictions of LocationsModule), owner invoices / statements / remittances (owner-billing/), agents' commissions
  *          (commissions/) and their dashboard sections and reports (permissions owner-billing.*).
+ *          Step 41 (#18, #16, #24): the monthly owner report as a PDF by email (monthly-reports/) and the overdue rent notices
+ *          (rent/notices/), both through the CORE EmailModule.
  *          Every controller has @RequireModule("leasing").
  */
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { StorageModule } from "../common/storage/storage.module.js";
+import { EmailModule } from "../email/email.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
 import { ResidentsModule } from "../residents/residents.module.js";
@@ -46,6 +49,10 @@ import { OwnerStatementsController } from "./owner-billing/owner-statements.cont
 import { OwnerStatementsService } from "./owner-billing/owner-statements.service.js";
 import { OwnerReportsController } from "./owner-billing/reports/owner-reports.controller.js";
 import { OwnerReportsService } from "./owner-billing/reports/owner-reports.service.js";
+import { MonthlyReportsController } from "./monthly-reports/monthly-reports.controller.js";
+import { MonthlyReportsJob } from "./monthly-reports/monthly-reports.job.js";
+import { MonthlyReportsService } from "./monthly-reports/monthly-reports.service.js";
+import { RentNoticesService } from "./rent/notices/rent-notices.service.js";
 import { ArrearsRestrictionJob } from "./rent/arrears-restriction.job.js";
 import { ArrearsRestrictionService } from "./rent/arrears-restriction.service.js";
 import { RentLedgerService } from "./rent/rent-ledger.service.js";
@@ -66,7 +73,7 @@ import { LeasableUnitsService } from "./units/leasable-units.service.js";
 import { LeasingController } from "./units/leasing.controller.js";
 
 @Module({
-    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule],
+    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule, EmailModule],
     controllers: [
         LeasingController,
         PartiesController,
@@ -84,6 +91,7 @@ import { LeasingController } from "./units/leasing.controller.js";
         OwnerStatementsController,
         CommissionsController,
         OwnerReportsController,
+        MonthlyReportsController, // Step 41
     ],
     providers: [
         LeasableUnitsService,
@@ -107,6 +115,9 @@ import { LeasingController } from "./units/leasing.controller.js";
         CommissionsService,
         OwnerBillingDashboardService,
         OwnerReportsService,
+        RentNoticesService, // overdue notices to the tenants (Step 41; run by ArrearsRestrictionJob)
+        MonthlyReportsService, // monthly owner report: PDF + email (Step 41)
+        MonthlyReportsJob, // … every hour, from the chosen day on
         LeasingDashboardService, // home dashboard widgets (Step 38c)
         LeasingReportsService, // occupancy, lease expiry, pipeline (Step 38c)
         LeasingHistorySource, // unit / building history (registers itself in the core HistoryRegistry)

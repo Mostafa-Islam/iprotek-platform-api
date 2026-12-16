@@ -428,6 +428,9 @@ async function main() {
         const where = { company: { code } };
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
+        // Owner reports and rent notices (Step 41) point to contracts / installments (NoAction); emails go with the company
+        await prisma.rentNotice.deleteMany({ where });
+        await prisma.ownerReport.deleteMany({ where });
         // Owner billing (Step 40): payments / remittances / commissions point to invoices, all of them to contracts (NoAction)
         await prisma.ownerInvoicePayment.deleteMany({ where });
         await prisma.ownerRemittance.deleteMany({ where });

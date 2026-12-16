@@ -64,7 +64,11 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
     },
     reports: { reports: ["view", "export"] },
     audit: { "audit-log": ["view", "export"] },
-    settings: { settings: ["view", "edit"] },
+    settings: {
+        settings: ["view", "edit"],
+        // Emails sent by the platform (Step 41) — addresses are personal data; edit = send again
+        "email-log": ["view", "edit"],
+    },
 };
 
 // Flat list: ["buildings.view", "buildings.create", …]
@@ -72,13 +76,15 @@ export const ALL_PERMISSIONS: string[] = Object.values(PERMISSION_FEATURES).flat
     Object.entries(features).flatMap(([feature, actions]) => actions.map((a) => `${feature}.${a}`)),
 );
 
-// Permissions to personal documents (ID copies, contracts): never given by an "every *.view" rule of a
+// Permissions to personal data (ID copies, contracts, email addresses): never given by an "every *.view" rule of a
 // default role (the Auditor) — only on purpose. Support visits still get them (supportPermissions).
 export const PERSONAL_DATA_PERMISSIONS: readonly string[] = [
     "resident-documents.view",
     "resident-documents.edit",
     "contract-documents.view", // Step 38: signed contracts, ID copies of contract parties
     "contract-documents.edit",
+    "email-log.view", // Step 41: who got which email
+    "email-log.edit",
 ];
 
 // "*" (everything) or a name from the list

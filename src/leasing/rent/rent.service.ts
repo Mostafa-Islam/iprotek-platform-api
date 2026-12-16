@@ -40,7 +40,7 @@ import { statementLines } from "./statement.js";
 // Rows of the collections list (more → "first 1,000 of N"; the totals count everything)
 const MAX_ROWS = 1_000;
 
-const METHOD_LABEL: Record<string, string> = { CASH: "Cash", BANK_TRANSFER: "Bank transfer", CHEQUE: "Cheque", CARD: "Card", DEPOSIT: "From the security deposit" };
+export const METHOD_LABEL: Record<string, string> = { CASH: "Cash", BANK_TRANSFER: "Bank transfer", CHEQUE: "Cheque", CARD: "Card", DEPOSIT: "From the security deposit" };
 
 const INSTALLMENT_INCLUDE = { contract: { select: LEASE_SELECT } } satisfies Prisma.RentInstallmentInclude;
 

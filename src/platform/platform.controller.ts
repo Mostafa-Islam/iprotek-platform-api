@@ -11,6 +11,7 @@
  *          POST   /platform/companies/:id/admins/:userId/activation-link    → new link (pending admin)  (platform.companies.edit)
  *          POST   /platform/companies/:id/support-sessions                  → "Enter company"           (platform.companies.enter)
  *          GET    /platform/companies/:id/support-log                       → support visits + requests (platform.companies.view)
+ *          POST   /platform/companies/:id/test-email {to}                    → test email           (platform.email.test, Owner only)
  *          POST   /platform/support-sessions/:id/end                        → "Exit" (own visit)        (platform.companies.enter)
  */
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Put, Query } from "@nestjs/common";
@@ -25,14 +26,17 @@ import {
     createCompanySchema,
     enterCompanySchema,
     moduleSchema,
+    testEmailSchema,
     updateCompanySchema,
     type CompanyFilterDto,
     type CompanyStatusDto,
     type CreateCompanyDto,
     type EnterCompanyDto,
     type ModuleDto,
+    type TestEmailDto,
     type UpdateCompanyDto,
 } from "./platform.schema.js";
+import { PlatformEmailService } from "./platform-email.service.js";
 import { SupportService } from "./support.service.js";
 
 @PlatformRoute()
@@ -41,6 +45,7 @@ export class PlatformController {
     constructor(
         private readonly companies: CompaniesService,
         private readonly support: SupportService,
+        private readonly emails: PlatformEmailService,
     ) { }
 
     @RequirePlatformPermission("platform.companies.view")
@@ -107,6 +112,13 @@ export class PlatformController {
     @Get("companies/:id/support-log")
     supportLog(@Param("id", ParseUUIDPipe) id: string) {
         return this.support.log(id);
+    }
+
+    @RequirePlatformPermission("platform.email.test")
+    @Post("companies/:id/test-email")
+    @HttpCode(200)
+    testEmail(@CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string, @Body(new ZodValidationPipe(testEmailSchema)) dto: TestEmailDto) {
+        return this.emails.sendTest(user.sub, id, dto);
     }
 
     @RequirePlatformPermission("platform.companies.enter")

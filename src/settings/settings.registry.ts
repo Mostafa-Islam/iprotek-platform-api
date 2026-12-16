@@ -12,6 +12,9 @@
  *                            deposit / cheques, registration required to activate, offer validity.
  *          - "rent"        → Rent, cheques and deposits (Step 39, module "leasing"): grace days, bounced cheque fee, refund four-eyes,
  *                            facility block for overdue rent (Step 40).
+ *          - "email"       → sender name and reply-to of the company's emails (Step 41)
+ *          - "leasing-emails" → automatic emails of the module "leasing" (Step 41): monthly owner report (on / off, day), overdue
+ *                            rent notices (on / off, reminder days)
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -189,6 +192,32 @@ const RENT_DEFAULTS: z.infer<typeof rentSchema> = {
     restrictMinAmount: 1,
 };
 
+// ---------- "email" (Step 41, core) ----------
+
+const emailSchema = z.object({
+    senderName: z.string().trim().max(80, "Maximum 80 characters").regex(/^[^<>"\r\n]*$/, "Without < > or quotes"), // "" = the company's display name
+    replyTo: z.union([z.literal(""), z.email("Enter a valid email address")]), // "" = answers go to the platform's address
+});
+
+const EMAIL_DEFAULTS: z.infer<typeof emailSchema> = { senderName: "", replyTo: "" };
+
+// ---------- "leasing-emails" (Step 41, module "leasing") ----------
+
+const reminderDays = z.int("Whole days").min(1, "At least 1 day").max(60, "At most 60 days");
+
+const leasingEmailsSchema = z
+    .object({
+        ownerReport: z.boolean(), // send the monthly owner report by itself
+        ownerReportDay: z.int("Whole number").min(1, "From 1").max(28, "Up to 28"), // day of the month, for the month before
+        rentNotices: z.boolean(), // overdue notice + reminders to the Master Tenant
+        reminder1Days: reminderDays, // days after the rent became overdue (= after the grace days)
+        reminder2Days: reminderDays,
+    })
+    .refine((s) => s.reminder2Days > s.reminder1Days, { message: "The second reminder comes after the first one", path: ["reminder2Days"] });
+
+// Off until the company switches them on: nobody gets a surprise email
+const LEASING_EMAILS_DEFAULTS: z.infer<typeof leasingEmailsSchema> = { ownerReport: false, ownerReportDay: 5, rentNotices: false, reminder1Days: 7, reminder2Days: 14 };
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
@@ -198,6 +227,8 @@ export const SETTINGS = {
     defects: { schema: defectsSchema, defaults: DEFECT_DEFAULTS, module: "maintenance" },
     leasing: { schema: leasingSchema, defaults: LEASING_DEFAULTS, module: "leasing" },
     rent: { schema: rentSchema, defaults: RENT_DEFAULTS, module: "leasing" },
+    email: { schema: emailSchema, defaults: EMAIL_DEFAULTS, module: undefined },
+    "leasing-emails": { schema: leasingEmailsSchema, defaults: LEASING_EMAILS_DEFAULTS, module: "leasing" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

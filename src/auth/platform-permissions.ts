@@ -15,6 +15,7 @@ export const PLATFORM_PERMISSIONS = [
     "platform.companies.suspend", // suspend / activate
     "platform.companies.modules", // subscriptions
     "platform.companies.enter", // "Enter company" (mode by role)
+    "platform.email.test", // send a test email with a company's sender name (Step 41, Owner only)
 ] as const;
 export type PlatformPermission = (typeof PLATFORM_PERMISSIONS)[number];
 

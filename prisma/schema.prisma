@@ -82,6 +82,9 @@ model Company {
   street     String?
   buildingNo String?
 
+  // Logo on printed documents (Settings → General, Step 41): stored name in StorageService, PNG / JPG
+  logoFile String?
+
   suspendedAt     DateTime?
   suspendedReason String?
   createdById     String? // platform user who created it (no relation: platform users may be removed)
@@ -116,6 +119,9 @@ model Company {
 
   // Core: audit log (who did what, Step 27)
   auditLogs AuditLog[]
+
+  // Core: email outbox (Step 41)
+  emailMessages EmailMessage[]
 
   // Maintenance module
   categories        Category[]
@@ -172,6 +178,9 @@ model Company {
   ownerInvoicePayments OwnerInvoicePayment[]
   ownerRemittances     OwnerRemittance[]
   commissions          Commission[]
+  // Leasing: monthly owner reports, overdue rent notices (Step 41)
+  ownerReports         OwnerReport[]
+  rentNotices          RentNotice[]
 }
 
 // Building owned by one company
@@ -216,6 +225,8 @@ model Building {
   leaseEnquiries   LeaseEnquiry[] // leasing enquiries for this building (Step 38)
   leaseOffers      LeaseOffer[]
   contracts        Contract[] // tenant leases and owner management agreements
+  emailMessages    EmailMessage[] // emails about this building (Step 41)
+  ownerReports     OwnerReport[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -2252,6 +2263,10 @@ model Contract {
   // Money of a management agreement (Step 40)
   ownerInvoices    OwnerInvoice[]
   ownerRemittances OwnerRemittance[]
+  ownerReports     OwnerReport[] // monthly reports sent to the owner (Step 41)
+
+  // Overdue rent notices of a tenant lease (Step 41)
+  rentNotices RentNotice[]
 
   @@unique([companyId, code])
   @@index([companyId, kind, status])
@@ -2378,6 +2393,7 @@ model RentInstallment {
   contract    Contract         @relation(fields: [contractId], references: [id], onDelete: NoAction)
   allocations RentAllocation[]
   cheques     RentCheque[]
+  notices     RentNotice[] // overdue notices emailed to the tenant (Step 41)
 
   @@unique([contractId, number]) // also stops a second "Generate schedule"
   @@index([companyId, status, dueDate]) // arrears, due this month
@@ -2875,4 +2891,106 @@ model Commission {
   @@index([companyId, status])
   @@index([agentPartyId])
   @@index([invoiceId])
+}
+
+// ---------- Core: email outbox (Step 41) ----------
+
+// QUEUED → SENT, or FAILED (tried again while nextAttemptAt is set) → SENT; CANCELLED = not needed any more when its turn
+// came (e.g. the rent was paid first). Flow and retry times: src/email/email-rules.ts
+enum EmailStatus {
+  QUEUED
+  SENT
+  FAILED
+  CANCELLED
+}
+
+// Every email is a row here first; the email job sends it. The link to what it is about is data only (relatedType +
+// relatedId, no relation): core doesn't know the modules' tables
+model EmailMessage {
+  id            String      @id @default(uuid())
+  companyId     String
+  buildingId    String? // data scope; null = company-wide, or units in more than one building → only users who see everything
+  type          String // "test", "owner-report", "rent-notice"… (src/email/email-types.ts)
+  to            String
+  cc            String[]
+  subject       String
+  html          String
+  attachments   Json        @default("[]") // [{ storedName, fileName, contentType }] — files in StorageService
+  status        EmailStatus @default(QUEUED)
+  attempts      Int         @default(0)
+  nextAttemptAt DateTime?   @default(now()) // when the job may (re)try it; null = finished (sent, cancelled, or given up)
+  lastError     String?
+  sentAt        DateTime?
+  relatedType   String? // "OwnerReport", "RentNotice"
+  relatedId     String?
+  dedupeKey     String? // automatic emails: the same key is never queued twice ("rent-notice:<installment>:OVERDUE")
+  resendOfId    String? // the sent email this one repeats
+  createdById   String? // no relation; null = System
+  createdByName String
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building?      @relation(fields: [buildingId], references: [id], onDelete: SetNull)
+  resendOf EmailMessage?  @relation("EmailResend", fields: [resendOfId], references: [id], onDelete: SetNull)
+  resends  EmailMessage[] @relation("EmailResend")
+
+  @@unique([companyId, dedupeKey])
+  @@index([companyId, createdAt])
+  @@index([status, nextAttemptAt]) // what the job picks up
+  @@index([relatedType, relatedId])
+  @@index([buildingId])
+}
+
+// ---------- Leasing: monthly owner reports, overdue rent notices (Step 41) ----------
+
+// One report per management agreement and calendar month, made when it is first sent: the PDF is kept exactly as the owner
+// got it. Its emails = EmailMessage rows with relatedType "OwnerReport"
+model OwnerReport {
+  id            String   @id @default(uuid())
+  companyId     String
+  agreementId   String // Contract, kind MANAGEMENT
+  buildingId    String? // the agreement's building (data scope); null = more than one building → only users who see everything
+  month         DateTime @db.Date // first day of the month
+  invoiceId     String? // the issued owner invoice shown in it (no relation; null = no invoice period ended in this month)
+  storedName    String // PDF in StorageService
+  fileName      String
+  createdById   String? // no relation; null = System (the monthly job)
+  createdByName String
+  createdAt     DateTime @default(now())
+
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  agreement Contract  @relation(fields: [agreementId], references: [id], onDelete: NoAction)
+  building  Building? @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+
+  @@unique([agreementId, month]) // never two reports for the same month
+  @@index([companyId, month])
+  @@index([buildingId])
+}
+
+// Rule (days, newest stage only): src/leasing/rent/notices/notice-stage.ts
+enum RentNoticeStage {
+  OVERDUE // the day the installment became overdue (after the grace days)
+  REMINDER_1 // + 7 days (setting)
+  REMINDER_2 // + 14 days (setting)
+}
+
+// An overdue notice to the Master Tenant. Its emails = EmailMessage rows with relatedType "RentNotice"
+model RentNotice {
+  id            String          @id @default(uuid())
+  companyId     String
+  contractId    String
+  installmentId String
+  stage         RentNoticeStage
+  balance       Decimal         @db.Decimal(12, 2) // still to pay when the notice was made
+  toEmail       String
+  createdAt     DateTime        @default(now())
+
+  company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract    Contract        @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  installment RentInstallment @relation(fields: [installmentId], references: [id], onDelete: NoAction)
+
+  @@unique([installmentId, stage]) // each stage once per installment
+  @@index([companyId, createdAt])
+  @@index([contractId])
 }

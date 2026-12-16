@@ -6,6 +6,7 @@
  *            tenant leases of the agreement's units (no units = the whole building)
  *          - correction: the other issued invoices of the agreement — and of the ones it renews / that renew it
  *          - commissions: payer OWNER, approved or paid, not on another invoice, on a lease of this owner and these units
+ *          - for the monthly owner report (Step 41): the overdue rent and the cheques of those leases (arrears, chequesDue)
  *          Reads only, also inside a transaction: queries run one after another and no read loads 2+ relations (Prisma would run
  *          those at the same time on the transaction's one connection).
  */
@@ -15,7 +16,9 @@ import { BILLABLE_COMMISSION_STATUSES } from "../commissions/commission-status.j
 import { commissionTermsText } from "../commissions/commission-rules.js";
 import { holdingEnd } from "../contracts/lease-rules.js";
 import { plain, toDateCol, toNum, type Tx } from "../leasing-scope.js";
+import { LIVE_CHEQUE_STATUSES } from "../cheques/cheque-status.js";
 import { sumMoney } from "../rent/money.js";
+import { arrearsWhere } from "../rent/rent-scope.js";
 import type { PrismaService } from "../../prisma/prisma.service.js";
 import { coveredShare, type AgreementDates, type Period } from "./billing-period.js";
 import { ISSUED_STATUSES } from "./owner-invoice-status.js";
@@ -41,8 +44,8 @@ export const AGREEMENT_SELECT = {
     feeValue: true,
     renewalOfId: true,
     ownerPartyId: true,
-    ownerParty: { select: { id: true, code: true, name: true, nameAr: true, phone: true, email: true, crNumber: true } },
-    building: { select: { id: true, code: true, name: true } },
+    ownerParty: { select: { id: true, code: true, name: true, nameAr: true, phone: true, email: true, contactEmail: true, crNumber: true } },
+    building: { select: { id: true, code: true, name: true, nameAr: true } },
     units: { select: { unit: { select: { id: true, number: true } } } },
 } satisfies Prisma.ContractSelect;
 export type AgreementRow = Prisma.ContractGetPayload<{ select: typeof AGREEMENT_SELECT }>;
@@ -68,6 +71,9 @@ const leasesOf = (a: Coverage): Prisma.ContractWhereInput => ({
     buildingId: a.buildingId,
     ...(a.units.length ? { units: { some: { unitId: { in: a.units.map((u) => u.unit.id) } } } } : {}),
 });
+
+// Unit and tenant of a lease, for printed lists
+const LEASE_LABEL = { code: true, tenantParty: { select: { name: true, nameAr: true } }, units: { select: { unit: { select: { number: true } } } } } satisfies Prisma.ContractSelect;
 
 const paymentsIn = (a: Coverage, p: Period): Prisma.RentPaymentWhereInput => ({
     companyId: a.companyId,
@@ -97,7 +103,27 @@ export class OwnerFiguresService {
         return db.rentPayment.findMany({
             where: paymentsIn(a, p),
             orderBy: [{ receivedOn: "asc" }, { createdAt: "asc" }],
-            select: { id: true, receivedOn: true, amount: true, method: true, receipt: { select: { code: true } }, contract: { select: { id: true, code: true, tenantParty: { select: { name: true } }, units: { select: { unit: { select: { number: true } } } } } } },
+            select: { id: true, receivedOn: true, amount: true, method: true, receipt: { select: { code: true } }, contract: { select: { id: true, code: true, tenantParty: { select: { name: true, nameAr: true } }, units: { select: { unit: { select: { number: true } } } } } } },
+        });
+    }
+
+    // ---------- Monthly owner report (Step 41; never inside a transaction: these reads load several relations) ----------
+
+    // Overdue installments (THE arrears rule) of the covered leases, oldest first
+    arrears(a: AgreementRow, db: PrismaService, today: string, graceDays: number) {
+        return db.rentInstallment.findMany({
+            where: { AND: [{ companyId: a.companyId, contract: { is: leasesOf(a) } }, arrearsWhere(today, graceDays)] },
+            orderBy: [{ dueDate: "asc" }, { number: "asc" }],
+            select: { status: true, dueDate: true, amount: true, paidAmount: true, waivedAmount: true, contract: { select: LEASE_LABEL } },
+        });
+    }
+
+    // Cheques dated in the period that still count (in hand, deposited, cleared)
+    chequesDue(a: AgreementRow, db: PrismaService, p: Period) {
+        return db.rentCheque.findMany({
+            where: { companyId: a.companyId, contract: { is: leasesOf(a) }, status: { in: LIVE_CHEQUE_STATUSES }, chequeDate: { gte: toDateCol(p.start)!, lte: toDateCol(p.end)! } },
+            orderBy: [{ chequeDate: "asc" }, { chequeNumber: "asc" }],
+            select: { chequeNumber: true, bankName: true, chequeDate: true, amount: true, status: true, contract: { select: LEASE_LABEL } },
         });
     }
 

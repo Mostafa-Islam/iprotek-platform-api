@@ -70,6 +70,8 @@ export const AUDIT_ENTITY = {
     leaseDeposit: "lease-deposit", // booking / security deposits (entityCode = the offer / lease)
     ownerInvoice: "owner-invoice", // Step 40 (also its payments and the remittance to the owner)
     commission: "commission",
+    email: "email", // Step 41 (the outbox)
+    ownerReport: "owner-report", // monthly owner reports (entityCode = the agreement)
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)
