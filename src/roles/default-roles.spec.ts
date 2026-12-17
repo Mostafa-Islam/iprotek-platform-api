@@ -59,7 +59,17 @@ describe("default roles", () => {
     it("give the Requester work-request view / create and My appointments with the own scope", () => {
         const requester = DEFAULT_ROLES.find((r) => r.name === "Requester")!;
         expect(requester.scope).toBe("own");
-        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "community.edit", "community.view", "work-requests.create", "work-requests.view"]);
+        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "community.edit", "community.view", "my-inspections.view", "my-services.create", "my-services.view", "ratings.create", "work-requests.create", "work-requests.view"]);
+    });
+
+    // Step 43 (Resident Services + ratings): the Auditor never sees inspections (signatures, photos of homes)
+    it("give Resident Services: Partial Access the office set, Technician their requests, Auditor no inspections", () => {
+        const role = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions;
+        expect(role("Partial Access Admin")).toEqual(expect.arrayContaining(["services.delete", "service-requests.approve", "inspections.approve", "ratings.view", "ratings.edit"]));
+        expect(role("Technician").filter((p) => /^(services|service-requests|inspections|ratings)\./.test(p))).toEqual(["service-requests.view", "service-requests.edit"]);
+        expect(role("Auditor")).toEqual(expect.arrayContaining(["services.view", "service-requests.view", "ratings.view"]));
+        expect(role("Auditor").filter((p) => p.startsWith("inspections."))).toEqual([]);
+        expect(role("Requester")).not.toContain("ratings.view");
     });
 
     // Step 37 (Facility Booking): residents book through "bookings"; the office set goes to Partial Access; Auditor only looks

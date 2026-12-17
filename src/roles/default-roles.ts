@@ -15,6 +15,8 @@
  *          - Partial Access Admin also runs Facility Booking (every facilities.* permission, Step 37) and
  *            Leasing & Contracts (every leasing.* + contract-documents.*, Step 38); Requester / Technician get no leasing;
  *            and the Email log (email-log.*, Step 41 — personal data, never the Auditor)
+ *          - Resident Services (Step 43): Partial Access Admin everything; Technician the service requests assigned to them; Requester
+ *            "My Services", "My Forms" and rating finished jobs; the Auditor never sees inspections (personal data)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
@@ -49,6 +51,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             ...viewsOf(modulePermissions("locations")),
             ...viewsOf(modulePermissions("users")), // includes resident-documents.view
             "resident-documents.edit", // upload / edit / delete resident documents
+            "ratings.edit", // handle low ratings (ratings.view comes with the People views)
             "settings.view",
             "email-log.view", // emails sent to owners and tenants (Step 41)
             "email-log.edit", // … send one again
@@ -56,6 +59,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             ...modulePermissions("facilities"), // Facility Booking (Step 37): facilities.* (+ bookings.*, harmless: not a resident → empty)
             ...modulePermissions("leasing"), // Leasing & Contracts (Step 38): leasing.* + contract-documents.*
             ...modulePermissions("communication"), // Communication (Step 42): announcements, newsletters, events (+ community.*, harmless: not a resident → empty)
+            ...modulePermissions("services"), // Resident Services (Step 43): catalogue, requests, inspections (+ my-*, harmless: not a resident → empty)
             "reports.view",
             "reports.export",
         ],
@@ -65,7 +69,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Works on the work orders assigned to them",
         scope: "own",
         locked: false,
-        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "spare-parts.view", "work-requests.view", "work-requests.create", "defects.view", "defects.create"],
+        permissions: ["work-orders.view", "work-orders.edit", "assets.view", "ppm.view", "spare-parts.view", "work-requests.view", "work-requests.create", "defects.view", "defects.create", "service-requests.view", "service-requests.edit"],
     },
     {
         name: "Auditor",
@@ -82,7 +86,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Residents and others who report problems: sends work requests and sees only their own",
         scope: "own",
         locked: false,
-        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create", "community.view", "community.edit"],
+        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create", "community.view", "community.edit", "my-services.view", "my-services.create", "my-inspections.view", "ratings.create"],
     },
 ];
 

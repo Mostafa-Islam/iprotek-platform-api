@@ -11,6 +11,8 @@ export const EMAIL_TYPES = {
     "rent-notice": { label: "Overdue rent notice", module: "leasing" },
     newsletter: { label: "Newsletter / memo", module: "communication" }, // Step 42
     "event-cancelled": { label: "Event cancelled", module: "communication" },
+    "low-rating": { label: "Low rating alert", module: undefined }, // Step 43 (ratings are core)
+    "inspection-form": { label: "Signed move-in / move-out form", module: "services" },
 } as const;
 
 export type EmailType = keyof typeof EMAIL_TYPES;

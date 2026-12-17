@@ -25,12 +25,14 @@ import { FacilitiesModule } from "./facilities/facilities.module.js";
 import { EmailModule } from "./email/email.module.js";
 import { LeasingModule } from "./leasing/leasing.module.js";
 import { CommunicationModule } from "./communication/communication.module.js";
+import { RatingsModule } from "./ratings/ratings.module.js";
+import { ServicesModule } from "./services/services.module.js";
 @Module({
   // Database client available everywhere.
   // Core: Audit (global: AuditService + request context), Locations, Roles, Admins, Residents, Staff, Settings,
-  // Subscriptions, Import, Dashboard, Email (Step 41) · Super Admin portal: Platform
-  // · Modules: Maintenance, Facility Booking (Step 37), Leasing & Contracts (Step 38), Communication (Step 42)
-  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, HistoryModule, DashboardModule, EmailModule, PlatformModule, MaintenanceModule, FacilitiesModule, LeasingModule, CommunicationModule],
+  // Subscriptions, Import, Dashboard, Email (Step 41), Ratings (Step 43) · Super Admin portal: Platform
+  // · Modules: Maintenance, Facility Booking (Step 37), Leasing & Contracts (Step 38), Communication (Step 42), Resident Services (Step 43)
+  imports: [PrismaModule, AuditModule, AuthModule, LocationsModule, RolesModule, AdminsModule, ResidentsModule, StaffModule, SettingsModule, SubscriptionsModule, ImportModule, HistoryModule, DashboardModule, EmailModule, RatingsModule, PlatformModule, MaintenanceModule, FacilitiesModule, LeasingModule, CommunicationModule, ServicesModule],
   controllers: [AppController, HealthController],
   providers: [AppService],
 })

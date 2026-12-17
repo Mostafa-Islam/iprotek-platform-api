@@ -128,6 +128,7 @@ export class LevelsService {
         await this.units.assertNoDlp({ levelId: level.id }, { OR: [{ levels: { some: { id: level.id } } }, { units: { some: { levelId: level.id } } }] });
         await this.units.assertNoFacilities({ OR: [{ levelId: level.id }, { unit: { is: { levelId: level.id } } }] }, { unit: { is: { levelId: level.id } } });
         await this.units.assertNoLeasing({ levelId: level.id });
+        await this.units.assertNoServices({ levelId: level.id });
         await this.prisma.$transaction(async (tx) => {
             await tx.level.delete({ where: { id } });
             await this.audit.log(tx, {

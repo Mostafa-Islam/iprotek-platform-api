@@ -20,6 +20,7 @@ import request from "supertest";
 import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeInspections } from "./inspection-cleanup.js";
 
 type Event = { id: string; type: string; at: string; code?: string | null; cost?: number | null };
 
@@ -81,6 +82,7 @@ describe("Unit / building history (e2e)", () => {
 
     afterAll(async () => {
         // Rows that block deletes first (NoAction), then the rest — only what this test created
+        await removeInspections(prisma, { stayIds: temp.stayIds });
         await prisma.residentStay.deleteMany({ where: { id: { in: temp.stayIds } } });
         await prisma.auditLog.deleteMany({ where: { id: { in: temp.auditIds } } });
         if (temp.residentId) await prisma.resident.deleteMany({ where: { id: temp.residentId } });

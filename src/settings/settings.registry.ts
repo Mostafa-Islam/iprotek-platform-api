@@ -15,6 +15,9 @@
  *          - "email"       → sender name and reply-to of the company's emails (Step 41)
  *          - "leasing-emails" → automatic emails of the module "leasing" (Step 41): monthly owner report (on / off, day), overdue
  *                            rent notices (on / off, reminder days)
+ *          - "ratings"     → low-rating alert by email and its addresses (Step 43, core)
+ *          - "services"    → block new service requests for units with overdue rent (Step 43, module "services")
+ *          - "inspections" → move-in / move-out forms: checklist template, keys, email the signed form (Step 43, module "services")
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -228,6 +231,55 @@ const communicationEmailsSchema = z.object({
 // Off until the company switches them on: nobody gets a surprise email
 const COMMUNICATION_EMAILS_DEFAULTS: z.infer<typeof communicationEmailsSchema> = { newsletters: false, eventCancellations: false };
 
+// ---------- "ratings" (Step 43, core) ----------
+
+const officeEmail = z.union([z.literal(""), z.email("Enter a valid email address")]);
+
+const ratingsSchema = z
+    .object({
+        lowRatingEmail: z.boolean(), // 1–2 stars → an email to the building's office
+        defaultEmail: officeEmail, // buildings without their own address; "" = no email for them
+        buildingEmails: z.array(z.object({ buildingId: z.uuid(), email: z.email("Enter a valid email address") })).max(500),
+    })
+    .refine((s) => new Set(s.buildingEmails.map((b) => b.buildingId)).size === s.buildingEmails.length, { message: "One address per building", path: ["buildingEmails"] });
+
+const RATINGS_DEFAULTS: z.infer<typeof ratingsSchema> = { lowRatingEmail: false, defaultEmail: "", buildingEmails: [] };
+
+// ---------- "services" and "inspections" (Step 43, module "services") ----------
+
+const servicesSchema = z.object({
+    // Reads the core UnitRestriction rows with source ARREARS: they exist while the "rent" setting restrictOnArrears is on
+    blockOnArrears: z.boolean(),
+});
+
+const SERVICES_DEFAULTS: z.infer<typeof servicesSchema> = { blockOnArrears: false };
+
+const label = (max: number) => z.string().trim().min(1, "Type a name").max(max, `Maximum ${max} characters`);
+const noRepeat = (names: string[]) => new Set(names.map((n) => n.toLowerCase())).size === names.length;
+
+const inspectionsSchema = z.object({
+    emailSignedForm: z.boolean(), // the PDF to the resident (their portal login is locked after the move-out)
+    // The checklist of new forms; a form keeps its own copy
+    rooms: z
+        .array(z.object({ name: label(60), items: z.array(label(100)).min(1, "Add at least one item").max(30).refine(noRepeat, "An item is there twice") }))
+        .min(1, "Add at least one room")
+        .max(30)
+        .refine((rooms) => noRepeat(rooms.map((r) => r.name)), "A room is there twice"),
+    keys: z.array(label(60)).max(20).refine(noRepeat, "A key is there twice"), // keys / access cards counted on the form
+});
+
+const INSPECTIONS_DEFAULTS: z.infer<typeof inspectionsSchema> = {
+    emailSignedForm: false,
+    rooms: [
+        { name: "Entrance and living room", items: ["Walls and paint", "Floor", "Doors and locks", "Windows and curtains", "Lights and sockets"] },
+        { name: "Kitchen", items: ["Walls and paint", "Cabinets and countertop", "Sink and taps", "Appliances"] },
+        { name: "Bedrooms", items: ["Walls and paint", "Floor", "Wardrobes", "Windows and curtains", "Lights and sockets"] },
+        { name: "Bathrooms", items: ["Tiles", "Shower and taps", "Toilet", "Water heater"] },
+        { name: "Air conditioning", items: ["Indoor units", "Remote controls"] },
+    ],
+    keys: ["Main door key", "Room keys", "Access card", "Parking remote"],
+};
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
@@ -240,6 +292,9 @@ export const SETTINGS = {
     email: { schema: emailSchema, defaults: EMAIL_DEFAULTS, module: undefined },
     "leasing-emails": { schema: leasingEmailsSchema, defaults: LEASING_EMAILS_DEFAULTS, module: "leasing" },
     "communication-emails": { schema: communicationEmailsSchema, defaults: COMMUNICATION_EMAILS_DEFAULTS, module: "communication" },
+    ratings: { schema: ratingsSchema, defaults: RATINGS_DEFAULTS, module: undefined },
+    services: { schema: servicesSchema, defaults: SERVICES_DEFAULTS, module: "services" },
+    inspections: { schema: inspectionsSchema, defaults: INSPECTIONS_DEFAULTS, module: "services" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

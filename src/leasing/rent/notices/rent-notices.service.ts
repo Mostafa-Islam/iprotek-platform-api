@@ -1,6 +1,6 @@
 /**
  * File: src/leasing/rent/notices/rent-notices.service.ts
- * Purpose: Overdue rent notices by email (Step 41, #16 / #24). The rule (which stage, when) is notice-stage.ts.
+ * Purpose: Overdue rent notices by email (Step 41, #16). The rule (which stage, when) is notice-stage.ts.
  *          - runAll(): called by the hourly arrears job. Only with email sending on, the module, the company's switch (settings
  *            "leasing-emails") and between 08:00 and 20:00 company time. Each notice in its own transaction: lock the lease →
  *            read the installment again → RentNotice row (unique: installment + stage) + the email. Safe to run twice

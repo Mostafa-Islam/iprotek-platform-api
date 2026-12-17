@@ -14,7 +14,7 @@
  *          Step 40 (#11, #15, #13): the facility block for overdue rent (rent/arrears-restriction.*, through the CORE unit
  *          restrictions of LocationsModule), owner invoices / statements / remittances (owner-billing/), agents' commissions
  *          (commissions/) and their dashboard sections and reports (permissions owner-billing.*).
- *          Step 41 (#18, #16, #24): the monthly owner report as a PDF by email (monthly-reports/) and the overdue rent notices
+ *          Step 41 (#18, #16): the monthly owner report as a PDF by email (monthly-reports/) and the overdue rent notices
  *          (rent/notices/), both through the CORE EmailModule.
  *          Every controller has @RequireModule("leasing").
  */
@@ -23,6 +23,7 @@ import { AuthModule } from "../auth/auth.module.js";
 import { StorageModule } from "../common/storage/storage.module.js";
 import { EmailModule } from "../email/email.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
+import { ModuleLinksModule } from "../module-links/module-links.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
 import { ResidentsModule } from "../residents/residents.module.js";
 import { HistoryModule } from "../history/history.module.js";
@@ -39,6 +40,7 @@ import { ChequesController } from "./cheques/cheques.controller.js";
 import { ChequesService } from "./cheques/cheques.service.js";
 import { DepositsController } from "./deposits/deposits.controller.js";
 import { DepositsService } from "./deposits/deposits.service.js";
+import { DepositClaimsService } from "./deposits/deposit-claims.service.js";
 import { CommissionsController } from "./commissions/commissions.controller.js";
 import { CommissionsService } from "./commissions/commissions.service.js";
 import { OwnerBillingDashboardService } from "./dashboard/owner-billing-dashboard.service.js";
@@ -73,7 +75,7 @@ import { LeasableUnitsService } from "./units/leasable-units.service.js";
 import { LeasingController } from "./units/leasing.controller.js";
 
 @Module({
-    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule, EmailModule],
+    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule, EmailModule, ModuleLinksModule],
     controllers: [
         LeasingController,
         PartiesController,
@@ -94,6 +96,7 @@ import { LeasingController } from "./units/leasing.controller.js";
         MonthlyReportsController, // Step 41
     ],
     providers: [
+        DepositClaimsService, // Step 43: deductions proposed by other modules (registers itself in ModuleLinks)
         LeasableUnitsService,
         PartiesService,
         EnquiriesService,

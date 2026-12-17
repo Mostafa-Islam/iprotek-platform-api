@@ -1,6 +1,6 @@
 /**
  * File: src/leasing/rent/notices/notice-stage.ts
- * Purpose: THE rule of the overdue rent notices (Step 41, #16 / #24), pure and unit-tested (notice-stage.spec.ts).
+ * Purpose: THE rule of the overdue rent notices (Step 41, #16), pure and unit-tested (notice-stage.spec.ts).
  *          The rent becomes overdue the day after the grace days (arrears-rules.ts). From that day:
  *          OVERDUE on day 0, REMINDER_1 after reminder1Days (7), REMINDER_2 after reminder2Days (14).
  *          - only the NEWEST stage reached is sent; an older one that was missed is not sent afterwards

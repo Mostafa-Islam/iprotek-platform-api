@@ -6,6 +6,7 @@
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
  *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans, assertNoStores and assertNoDlp
  *          (Maintenance module tables, read only), assertNoFacilities (Facility Booking tables, read only — Step 37),
+ *          assertNoServices (Resident Services tables, read only — Step 43),
  *          assertNoLeasing (Leasing tables, read only — Step 38; no module code is imported, CLAUDE.md §3.1-3).
  *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
  *          used by bulk import — src/common/db.ts).
@@ -126,6 +127,7 @@ export class UnitsService {
         await this.assertNoDlp({ unitId: unit.id }, { units: { some: { id: unit.id } } });
         await this.assertNoFacilities({ unitId: unit.id }, { unitId: unit.id });
         await this.assertNoLeasing({ unitId: unit.id });
+        await this.assertNoServices({ id: unit.id });
         await this.prisma.$transaction(async (tx) => {
             await tx.unit.delete({ where: { id } });
             await this.audit.log(tx, { action: "DELETE", entityType: AUDIT_ENTITY.unit, entityId: id, entityCode: unit.number, summary: `Deleted unit ${unit.number}`, places: [{ buildingId: unit.buildingId, unitId: id }] });
@@ -302,6 +304,13 @@ export class UnitsService {
             const leasable = await this.prisma.leasableUnit.count({ where: { unit: { is: units }, leasable: true } });
             if (leasable > 0) throw new ConflictException("This unit is marked as leasable — turn that off in Leasing first");
         }
+    }
+
+    // Service requests and move-in / move-out forms are history (Resident Services tables, read only) → 409
+    async assertNoServices(units: Prisma.UnitWhereInput) {
+        const requests = await this.prisma.serviceRequest.count({ where: { unit: { is: units } } });
+        const forms = await this.prisma.inspection.count({ where: { unit: { is: units } } });
+        if (requests + forms > 0) throw new ConflictException(`${requests} service request(s) and ${forms} move-in / move-out form(s) belong here — they are kept as history, so this place can't be deleted`);
     }
 
     async assertNoDlp(defects: Prisma.DefectWhereInput, periods: Prisma.DlpPeriodWhereInput) {

@@ -15,6 +15,8 @@ import { StorageModule } from "../common/storage/storage.module.js";
 import { HistoryModule } from "../history/history.module.js";
 import { ImportModule } from "../import/import.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
+import { ModuleLinksModule } from "../module-links/module-links.module.js";
+import { RatingsModule } from "../ratings/ratings.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
 import { AppointmentsController } from "./appointments/appointments.controller.js";
@@ -33,6 +35,7 @@ import { MaintenanceHistorySource } from "./history/maintenance-history.source.j
 import { AssetsImporter } from "./import/assets.importer.js";
 import { PartsImporter } from "./import/parts.importer.js";
 import { VendorsImporter } from "./import/vendors.importer.js";
+import { MaintenanceLinksService } from "./links/maintenance-links.service.js";
 import { PartsController } from "./parts/parts.controller.js";
 import { PartsService } from "./parts/parts.service.js";
 import { StockService } from "./parts/stock.service.js";
@@ -57,8 +60,9 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
 @Module({
     // All core; ImportModule = bulk import (this module registers its importers there)
     // SubscriptionsModule = the PPM scheduler skips companies without this module
+    // ModuleLinksModule + RatingsModule (core, Step 43) = what other modules may ask, and which work orders can be rated
     // HistoryModule = unit / building history (this module registers its source there)
-    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule],
+    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule, ModuleLinksModule, RatingsModule],
     controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController, AppointmentsController, MyAppointmentsController, DlpPeriodsController, DefectsController],
     providers: [
         CategoriesService,
@@ -85,6 +89,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
         PartsImporter,
         // Unit / building history (Step 31): work orders, PPM, requests, assets, parts
         MaintenanceHistorySource,
+        MaintenanceLinksService, // registers itself in ModuleLinks and RatingRegistry (Step 43)
     ],
 })
 export class MaintenanceModule { }

@@ -11,6 +11,7 @@
  *          POST /lease-deposits/:id/settlement {deductions[], notes} → ask for the refund         (rent.edit)
  *          POST /lease-deposits/settlements/:id/approve {note?} · /reject {reason}                (rent.approve)
  *          POST /lease-deposits/settlements/:id/pay-out {refundedOn, method?, reference} → done   (rent.edit)
+ *          POST /lease-deposits/claims/:id/dismiss {reason} → a proposed deduction is not used     (rent.edit)
  */
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query } from "@nestjs/common";
 import type { JwtPayload } from "../../auth/auth.types.js";
@@ -34,12 +35,23 @@ import {
     type RefundBookingDto,
     type SettlementDto,
 } from "./deposit.schema.js";
+import { DepositClaimsService } from "./deposit-claims.service.js";
 import { DepositsService } from "./deposits.service.js";
 
 @RequireModule("leasing")
 @Controller("lease-deposits")
 export class DepositsController {
-    constructor(private readonly deposits: DepositsService) { }
+    constructor(
+        private readonly deposits: DepositsService,
+        private readonly claims: DepositClaimsService,
+    ) { }
+
+    @RequirePermission("rent.edit")
+    @HttpCode(200)
+    @Post("claims/:id/dismiss")
+    dismissClaim(@CurrentCompany() companyCode: string, @CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string, @Body(new ZodValidationPipe(reasonSchema)) dto: ReasonDto) {
+        return this.claims.dismiss(companyCode, user.sub, id, dto);
+    }
 
     @RequirePermission("rent.view")
     @Get()

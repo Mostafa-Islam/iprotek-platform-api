@@ -33,6 +33,7 @@ import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { StorageService } from "../../common/storage/storage.service.js";
 import { checkUploads, withSavedUploads, type UploadedFile } from "../../common/storage/uploads.js";
 import { UnitsService } from "../../locations/units/units.service.js";
+import type { NewWorkRequest } from "../../module-links/module-links.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { WorkOrderDto } from "../work-orders/work-order.schema.js";
 import { WorkOrdersService } from "../work-orders/work-orders.service.js";
@@ -213,6 +214,36 @@ export class WorkRequestsService {
                 return request;
             });
         });
+    }
+
+    // The office reopens a job after a low rating (Step 43, through ModuleLinks): SUBMITTED, the resident is the requester and can
+    // follow it. In the caller's transaction; the caller checked the permission and the place, and retries a code clash
+    async createForResident(tx: Prisma.TransactionClient, input: NewWorkRequest) {
+        const used = await tx.workRequest.findMany({ where: { companyId: input.companyId }, select: { requestNumber: true } });
+        const request = await tx.workRequest.create({
+            data: {
+                companyId: input.companyId,
+                requestNumber: nextCode("WR-", 6, used.map((r) => r.requestNumber)),
+                title: input.title,
+                description: input.description,
+                buildingId: input.buildingId,
+                levelId: input.levelId,
+                unitId: input.unitId,
+                requestedById: input.resident?.userId ?? null,
+                requesterName: input.resident?.name ?? input.requesterName,
+                requesterResidentId: input.resident?.id ?? null,
+            },
+            select: { id: true, requestNumber: true },
+        });
+        await this.audit.log(tx, {
+            companyId: input.companyId,
+            action: "CREATE",
+            entityType: AUDIT_ENTITY.workRequest,
+            entityId: request.id,
+            entityCode: request.requestNumber,
+            summary: `Sent work request ${request.requestNumber} for ${input.requesterName}: ${input.title}`,
+        });
+        return { id: request.id, code: request.requestNumber };
     }
 
     // The requester edits their own request while it is SUBMITTED

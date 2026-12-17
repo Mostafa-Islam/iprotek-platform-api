@@ -119,6 +119,7 @@ function setup(opts: { permissions?: string[]; contract?: Record<string, unknown
         depositEntry: entries,
         depositSettlement: settlements,
         depositDeduction: deductions,
+        depositClaim: table("claim"),
         leasingEvent: { create: async () => null },
         company: companies,
         contractUnit: contractUnits,

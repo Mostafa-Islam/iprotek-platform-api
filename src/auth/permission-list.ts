@@ -21,6 +21,9 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         staff: CRUD,
         admins: CRUD,
         roles: ["view", "create", "edit", "delete"],
+        // Ratings of finished jobs (Step 43, core: work orders and service requests). view = the office list and report · edit = handle
+        // a low rating · create = residents rate their own jobs
+        ratings: ["view", "create", "edit"],
     },
     maintenance: {
         assets: CRUD,
@@ -71,6 +74,17 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         events: ALL,
         community: ["view", "edit"],
     },
+    // Resident Services (Step 43). services = the catalogue · service-requests: create = for a resident, edit = start / done / photos /
+    // notes, approve = approve / reject / assign / charge / cancel · inspections = move-in / move-out forms (personal data): create =
+    // by hand, edit = fill in, sign, use damages, approve = close without the resident's signature, cancel.
+    // Residents use "my-services" (order, cancel) and "my-inspections" (their closed forms).
+    services: {
+        services: ["view", "create", "edit", "delete"],
+        "service-requests": ["view", "create", "edit", "approve"],
+        "my-services": ["view", "create"],
+        inspections: ["view", "create", "edit", "approve"],
+        "my-inspections": ["view"],
+    },
     reports: { reports: ["view", "export"] },
     audit: { "audit-log": ["view", "export"] },
     settings: {
@@ -94,6 +108,10 @@ export const PERSONAL_DATA_PERMISSIONS: readonly string[] = [
     "contract-documents.edit",
     "email-log.view", // Step 41: who got which email
     "email-log.edit",
+    "inspections.view", // Step 43: signatures and photos of homes
+    "inspections.create",
+    "inspections.edit",
+    "inspections.approve",
 ];
 
 // "*" (everything) or a name from the list

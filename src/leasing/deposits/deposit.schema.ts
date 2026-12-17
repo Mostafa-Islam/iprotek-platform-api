@@ -17,6 +17,11 @@ export const receiveDepositSchema = z.object({ receivedOn: plainDate, amount: po
 
 export const refundBookingSchema = z.object({ refundedOn: plainDate, method, reference, reason });
 
+const noClaimTwice = (list: { claimId?: string | null }[]) => {
+    const ids = list.flatMap((d) => (d.claimId ? [d.claimId] : []));
+    return new Set(ids).size === ids.length;
+};
+
 export const settlementSchema = z.object({
     deductions: z
         .array(
@@ -25,9 +30,11 @@ export const settlementSchema = z.object({
                 amount: positiveMoney,
                 reason: z.string().trim().min(3, "Say what it is for").max(300),
                 workOrderCode: z.string().trim().max(30).nullish(), // typed text, not checked (another module)
+                claimId: z.uuid().nullish(), // a proposed deduction (Step 43, deposit-claims.service.ts)
             }),
         )
         .max(30)
+        .refine((list) => noClaimTwice(list), "A proposed deduction is there twice")
         .default([]),
     notes: note.nullish(),
 });

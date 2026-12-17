@@ -7,12 +7,13 @@
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { WeatherModule } from "../integrations/weather/weather.module.js";
+import { RatingsModule } from "../ratings/ratings.module.js";
 import { ResidentsModule } from "../residents/residents.module.js";
 import { DashboardController } from "./dashboard.controller.js";
 import { DashboardService } from "./dashboard.service.js";
 
 @Module({
-    imports: [AuthModule, WeatherModule, ResidentsModule], // DataScopeService (permissions), WeatherService, resident document alerts
+    imports: [AuthModule, WeatherModule, ResidentsModule, RatingsModule], // DataScopeService (permissions), WeatherService, resident document alerts, ratings
     controllers: [DashboardController],
     providers: [DashboardService],
 })

@@ -123,6 +123,10 @@ model Company {
   // Core: email outbox (Step 41)
   emailMessages EmailMessage[]
 
+  // Core: ratings of finished jobs (Step 43)
+  ratings     Rating[]
+  ratingStaff RatingStaff[]
+
   // Maintenance module
   categories        Category[]
   assets            Asset[]
@@ -163,6 +167,18 @@ model Company {
   communityEvents      CommunityEvent[]
   eventRsvps           EventRsvp[]
 
+  // Resident Services module (Step 43)
+  services             Service[]
+  serviceRequests      ServiceRequest[]
+  serviceRequestPhotos ServiceRequestPhoto[]
+  serviceRequestLog    ServiceRequestEvent[]
+  inspections          Inspection[]
+  inspectionItems      InspectionItem[]
+  inspectionMeters     InspectionMeter[]
+  inspectionKeys       InspectionKey[]
+  inspectionPhotos     InspectionPhoto[]
+  inspectionSignatures InspectionSignature[]
+
   // Leasing & Contracts module (Step 38)
   leasableUnits        LeasableUnit[]
   leaseParties         LeaseParty[]
@@ -192,6 +208,8 @@ model Company {
   // Leasing: monthly owner reports, overdue rent notices (Step 41)
   ownerReports         OwnerReport[]
   rentNotices          RentNotice[]
+  // Leasing: deductions proposed by other modules (Step 43)
+  depositClaims        DepositClaim[]
 }
 
 // Building owned by one company
@@ -239,6 +257,10 @@ model Building {
   emailMessages    EmailMessage[] // emails about this building (Step 41)
   ownerReports     OwnerReport[]
   audienceTargets  AudienceTarget[] // announcements, newsletters, events for this building (Step 42)
+  ratings          Rating[] // Step 43
+  services         Service[]         @relation("ServiceBuildings") // services offered only in some buildings (Step 43)
+  serviceRequests  ServiceRequest[]
+  inspections      Inspection[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -310,6 +332,9 @@ model Unit {
   contractUnits    ContractUnit[] // leases / management agreements covering this unit
   audienceTargets  AudienceTarget[] // Step 42
   communityEvents  CommunityEvent[] // events held in this common area
+  ratings          Rating[] // Step 43
+  serviceRequests  ServiceRequest[]
+  inspections      Inspection[] // move-in / move-out forms (Step 43)
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -451,6 +476,9 @@ model Resident {
   announcementReads   AnnouncementRead[] // Step 42
   newsletters         NewsletterRecipient[] // the "Messages" inbox
   eventRsvps          EventRsvp[]
+  ratings             Rating[] // Step 43
+  serviceRequests     ServiceRequest[]
+  inspections         Inspection[] // move-in / move-out forms
   user                User?                 @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
@@ -484,6 +512,7 @@ model ResidentStay {
 
   documents        ResidentDocument[] // contracts that belong to this stay (Step 34)
   facilityBookings FacilityBooking[] // bookings made during this stay (Step 37)
+  inspections      Inspection[] // its move-in and move-out form (Step 43)
 
   // At most one open stay per resident (database rule, like the one main photo per asset)
   @@unique([residentId], map: "ResidentStay_one_open_stay", where: raw("\"movedOutOn\" IS NULL"))
@@ -554,12 +583,14 @@ model Staff {
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
 
-  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
-  buildings    Building[]    @relation("StaffBuildings") // where they work (many-to-many)
-  workOrders   WorkOrder[]   @relation("WorkOrderAssignees") // work orders assigned to them
-  workRequests WorkRequest[] // work requests this staff member sent
-  ppmPlans     PpmPlan[]     @relation("PpmPlanAssignees") // PPM plans naming them
+  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user            User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  buildings       Building[]       @relation("StaffBuildings") // where they work (many-to-many)
+  workOrders      WorkOrder[]      @relation("WorkOrderAssignees") // work orders assigned to them
+  workRequests    WorkRequest[] // work requests this staff member sent
+  ppmPlans        PpmPlan[]        @relation("PpmPlanAssignees") // PPM plans naming them
+  ratings         RatingStaff[] // ratings of jobs they did (Step 43)
+  serviceRequests ServiceRequest[] // service requests assigned to them
 
   @@unique([companyId, employeeId])
   @@unique([companyId, email])
@@ -2272,11 +2303,12 @@ model Contract {
   events      LeasingEvent[]
 
   // Money of a tenant lease (Step 39) — all NoAction: a contract with money on it is kept as history
-  installments RentInstallment[]
-  rentPayments RentPayment[]
-  rentCheques  RentCheque[]
-  deposit      Deposit? // the security deposit
-  commission   Commission? // the agent's commission (Step 40)
+  installments  RentInstallment[]
+  rentPayments  RentPayment[]
+  rentCheques   RentCheque[]
+  deposit       Deposit? // the security deposit
+  depositClaims DepositClaim[] // deductions proposed by other modules (Step 43)
+  commission    Commission? // the agent's commission (Step 40)
 
   // Money of a management agreement (Step 40)
   ownerInvoices    OwnerInvoice[]
@@ -2664,11 +2696,14 @@ model DepositDeduction {
   amount        Decimal              @db.Decimal(12, 2)
   reason        String
   workOrderCode String? // typed text (WO-000123) — modules never read each other's tables
+  claimId       String? // the proposed deduction it came from (Step 43)
 
   company    Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   settlement DepositSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  claim      DepositClaim?     @relation(fields: [claimId], references: [id], onDelete: SetNull)
 
   @@index([settlementId])
+  @@index([claimId])
 }
 
 // A printable receipt (RCPT-000001): ONE sequence for rent, deposits and owner payments received (exactly one
@@ -3282,4 +3317,470 @@ model EventRsvp {
   @@unique([eventId, residentId])
   @@index([companyId])
   @@index([residentId])
+}
+
+// ============================================================
+// Core: ratings (Step 43, #21)
+// ============================================================
+
+// What can be rated. Core, so ratings work with any module: each module registers its own source in RatingRegistry
+// (maintenance → work orders, services → service requests); core never imports module code.
+enum RatingSource {
+  WORK_ORDER // a completed work order made from a resident's work request
+  SERVICE_REQUEST // a done service request
+}
+
+// A resident's rating: once per finished job, only by its requester, within the rating window (rating-rules.ts).
+// Never edited. The job's facts are COPIES at rating time (no relations to module tables): the report keeps its numbers
+// when a job is reassigned later or its module is off.
+model Rating {
+  id            String       @id @default(uuid())
+  companyId     String
+  sourceType    RatingSource
+  sourceId      String // work order id / service request id (no relation, like EmailMessage.relatedId)
+  sourceCode    String // WO-000123 / SRV-000045
+  sourceTitle   String
+  sourceDoneAt  DateTime // the rating window starts here
+  buildingId    String // data scope
+  unitId        String?
+  residentId    String? // SetNull: the rating survives a resident delete
+  residentName  String
+  ratedByUserId String? // no relation
+  stars         Int // 1–5 (zod)
+  comment       String?
+
+  // Who / what was rated (copies; technicians are in RatingStaff)
+  vendorId     String? // no relation (Maintenance table)
+  vendorName   String?
+  categoryId   String? // no relation: work-order category
+  categoryName String? // also the service category ("Cleaning")
+  serviceId    String? // no relation (Resident Services table)
+  serviceName  String?
+
+  // Low rating (1–2 stars): waits for the office until handled, with or without a new work request
+  handledAt     DateTime?
+  handledById   String? // no relation
+  handledByName String?
+  handleNote    String?
+  followUpId    String? // the new work request (no relation)
+  followUpCode  String? // WR-000123
+
+  createdAt DateTime @default(now())
+
+  company  Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building Building      @relation(fields: [buildingId], references: [id], onDelete: Cascade)
+  unit     Unit?         @relation(fields: [unitId], references: [id], onDelete: SetNull)
+  resident Resident?     @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  staff    RatingStaff[]
+
+  @@unique([sourceType, sourceId]) // rated once, also when two clicks arrive together
+  @@index([companyId, createdAt])
+  @@index([companyId, handledAt, stars]) // low ratings still waiting
+  @@index([buildingId])
+  @@index([vendorId])
+}
+
+// The technicians of the rated job: the rating counts for each of them
+model RatingStaff {
+  id        String  @id @default(uuid())
+  companyId String
+  ratingId  String
+  staffId   String? // SetNull: the name stays
+  staffName String
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  rating  Rating  @relation(fields: [ratingId], references: [id], onDelete: Cascade)
+  staff   Staff?  @relation(fields: [staffId], references: [id], onDelete: SetNull)
+
+  @@unique([ratingId, staffId])
+  @@index([staffId])
+}
+
+// ============================================================
+// Resident Services module (Step 43): service requests (#25), move-in / move-out forms (#24)
+// ============================================================
+
+enum ServiceCategory {
+  CLEANING
+  CAR_WASH // the request also needs the car plate and the parking spot
+  OTHER
+}
+
+// One service of the catalogue. Its slots start every durationMinutes from the opening time (common/slots/slot-rules.ts)
+model Service {
+  id          String          @id @default(uuid())
+  companyId   String
+  code        String // SVC-0001 (unique per company)
+  name        String
+  nameAr      String?
+  category    ServiceCategory
+  description String?
+  imageStored String? // one image, StorageService
+  imageName   String?
+  imageMime   String?
+  price       Decimal?        @db.Decimal(12, 2) // QAR; null = free
+
+  // Booking rules (all editable)
+  durationMinutes   Int
+  openingHours      Json // [7 × { "open": "08:00", "close": "17:00" } | null] — index 0 = Sunday, company time zone
+  capacity          Int            @default(1) // requests per slot — checked after locking this row
+  minNoticeHours    Int            @default(0)
+  maxAdvanceDays    Int            @default(30)
+  cancelCutoffHours Int            @default(24) // residents cancel until N hours before the start
+  allowedTypes      ResidentType[]
+  requiresApproval  Boolean        @default(false)
+  status            RecordStatus   @default(ACTIVE) // INACTIVE = no new requests
+
+  createdById String? // no relation
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  company   Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  buildings Building[]       @relation("ServiceBuildings") // where it is offered; none = every building
+  requests  ServiceRequest[]
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+}
+
+// Flow: service-request-status.ts. A service without approval starts as APPROVED.
+enum ServiceRequestStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+  SCHEDULED // a staff member or a vendor is assigned
+  IN_PROGRESS
+  DONE
+  CANCELLED
+}
+
+// Who did it: a resident in the portal, the office, or the system
+enum ServiceActorType {
+  RESIDENT
+  OFFICE
+  SYSTEM
+}
+
+model ServiceRequest {
+  id           String               @id @default(uuid())
+  companyId    String
+  code         String // SRV-000001 (unique per company)
+  serviceId    String
+  serviceName  String // copy
+  buildingId   String // the unit's building (data scope)
+  unitId       String // from the resident's open stay
+  residentId   String? // SetNull: the request survives a resident delete
+  residentName String
+  startsAt     DateTime
+  endsAt       DateTime
+  day          DateTime             @db.Date // local day of startsAt (company time zone)
+  status       ServiceRequestStatus
+  notes        String? // the resident's note
+  officeNotes  String? // never shown to residents
+  carPlate     String? // CAR_WASH
+  parkingSpot  String? // CAR_WASH
+
+  // Who does it: a staff member OR a vendor
+  staffId      String? // SetNull
+  vendorId     String? // no relation: Maintenance table, read through the core ModuleLinks
+  assigneeName String? // copy of the staff / vendor name
+
+  // Money: recorded only, no payment yet
+  price         Decimal?  @db.Decimal(12, 2) // copy at request time; null = free
+  charged       Boolean   @default(false)
+  chargedAt     DateTime?
+  chargedByName String?
+
+  source        ServiceActorType // RESIDENT (portal) or OFFICE (on behalf)
+  createdById   String? // no relation
+  createdByName String
+  decidedById   String? // approve / reject / cancel; no relation
+  decidedByName String?
+  decidedAt     DateTime?
+  reason        String? // reject / cancel reason
+  startedAt     DateTime?
+  completedAt   DateTime? // the rating window starts here
+  doneNotes     String?
+  closedAt      DateTime? // null = open (uses a place of its slot); DONE keeps its past slot
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  // Places NoAction (UnitsService.assertNoServices); service NoAction: a used service is deactivated, not deleted
+  company  Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  service  Service               @relation(fields: [serviceId], references: [id], onDelete: NoAction)
+  building Building              @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  unit     Unit                  @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  resident Resident?             @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  staff    Staff?                @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  photos   ServiceRequestPhoto[]
+  events   ServiceRequestEvent[]
+
+  @@unique([companyId, code])
+  @@index([serviceId, startsAt]) // slot count
+  @@index([companyId, status, day])
+  @@index([buildingId])
+  @@index([unitId])
+  @@index([residentId])
+  @@index([staffId])
+}
+
+// Photos of the finished work
+model ServiceRequestPhoto {
+  id             String   @id @default(uuid())
+  companyId      String
+  requestId      String
+  fileName       String
+  storedName     String
+  mimeType       String // from the magic bytes
+  size           Int
+  uploadedById   String? // no relation
+  uploadedByName String
+  createdAt      DateTime @default(now())
+
+  company Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  request ServiceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId])
+}
+
+enum ServiceRequestEventType {
+  CREATED
+  APPROVED
+  REJECTED
+  ASSIGNED
+  STARTED
+  DONE
+  CANCELLED
+  CHARGED
+}
+
+// Timeline
+model ServiceRequestEvent {
+  id        String                  @id @default(uuid())
+  companyId String
+  requestId String
+  type      ServiceRequestEventType
+  note      String?
+  actorType ServiceActorType
+  actorId   String? // no relation
+  actorName String
+  at        DateTime                @default(now())
+
+  company Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  request ServiceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId, at])
+}
+
+enum InspectionKind {
+  MOVE_IN
+  MOVE_OUT
+}
+
+// Flow: inspection-rules.ts. SIGNED and UNSIGNED are closed: locked for good, with a PDF
+enum InspectionStatus {
+  OPEN
+  SIGNED // staff and resident signed
+  UNSIGNED // closed by an approver without the resident's signature (reason on the form and the PDF)
+  CANCELLED // made by mistake / the move did not happen
+}
+
+enum InspectionCondition {
+  GOOD
+  FAIR
+  DAMAGED
+}
+
+enum InspectionMeterType {
+  ELECTRICITY
+  WATER
+}
+
+enum InspectionParty {
+  STAFF
+  RESIDENT
+}
+
+// Move-in / move-out form of one stay (Unit Owner or Master Tenant). Made in the SAME transaction as the move
+// (StayEventRegistry): if the form can't be made, the move fails too. The office may make it before the move-out day.
+model Inspection {
+  id           String           @id @default(uuid())
+  companyId    String
+  code         String // INS-000001 (unique per company)
+  kind         InspectionKind
+  status       InspectionStatus @default(OPEN)
+  stayId       String
+  buildingId   String // copies from the stay
+  unitId       String
+  residentId   String? // SetNull: the form survives a resident delete
+  residentName String
+  inspectedOn  DateTime?        @db.Date
+  notes        String?
+
+  // Closing: both signatures, or an approver with a reason
+  closedAt     DateTime? // null = open or cancelled; set = locked
+  closedById   String? // no relation
+  closedByName String?
+  closeReason  String? // UNSIGNED: why the resident did not sign
+  pdfStored    String? // personal data: scoped route only, every opening is logged
+  cancelledAt  DateTime?
+  cancelReason String?
+
+  createdById   String? // no relation; null = System
+  createdByName String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Places and stay NoAction: a place with forms can't be deleted (UnitsService.assertNoServices)
+  company    Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  stay       ResidentStay          @relation(fields: [stayId], references: [id], onDelete: NoAction)
+  building   Building              @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  unit       Unit                  @relation(fields: [unitId], references: [id], onDelete: NoAction)
+  resident   Resident?             @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  items      InspectionItem[]
+  meters     InspectionMeter[]
+  keys       InspectionKey[]
+  photos     InspectionPhoto[]
+  signatures InspectionSignature[]
+
+  @@unique([companyId, code])
+  @@unique([stayId, kind], map: "Inspection_one_per_stay_and_kind", where: { cancelledAt: null })
+  @@index([companyId, status, kind])
+  @@index([unitId, kind, status]) // "open move-out form" warning on the unit page
+  @@index([buildingId])
+  @@index([residentId])
+}
+
+// One line of the checklist, copied from the template (settings key "inspections"): later template changes don't touch it
+model InspectionItem {
+  id           String               @id @default(uuid())
+  companyId    String
+  inspectionId String
+  room         String // "Kitchen"
+  name         String // "Walls and paint"
+  sortOrder    Int
+  condition    InspectionCondition? // null = not checked yet
+  note         String?
+  moveInItemId String? // move-out form: the same item on the move-in form, shown beside it
+
+  // What a DAMAGED item became after the form was closed (set once each; no relations: module tables)
+  workOrderId    String?
+  workOrderCode  String? // WO-000123
+  depositClaimId String?
+  claimAmount    Decimal? @db.Decimal(12, 2) // copy of the proposed deduction
+
+  company      Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  inspection   Inspection        @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+  moveInItem   InspectionItem?   @relation("InspectionItemMoveIn", fields: [moveInItemId], references: [id], onDelete: SetNull)
+  moveOutItems InspectionItem[]  @relation("InspectionItemMoveIn")
+  photos       InspectionPhoto[]
+
+  @@index([inspectionId, sortOrder])
+  @@index([moveInItemId])
+}
+
+model InspectionMeter {
+  id           String              @id @default(uuid())
+  companyId    String
+  inspectionId String
+  type         InspectionMeterType
+  meterNumber  String?
+  reading      Decimal?            @db.Decimal(14, 3) // kWh / m³; null = not read yet
+
+  company    Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  inspection Inspection        @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+  photos     InspectionPhoto[]
+
+  @@unique([inspectionId, type])
+}
+
+// Keys / access cards handed over (move-in) or given back (move-out)
+model InspectionKey {
+  id           String @id @default(uuid())
+  companyId    String
+  inspectionId String
+  name         String // "Main door key", "Access card"
+  count        Int?
+  sortOrder    Int
+
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  inspection Inspection @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+
+  @@unique([inspectionId, name])
+}
+
+// Photo of an item or a meter. Personal data: scoped file route with no-store, never a public URL
+model InspectionPhoto {
+  id             String   @id @default(uuid())
+  companyId      String
+  inspectionId   String
+  itemId         String? // an item XOR a meter
+  meterId        String?
+  fileName       String
+  storedName     String
+  mimeType       String // from the magic bytes
+  size           Int
+  uploadedById   String? // no relation
+  uploadedByName String
+  createdAt      DateTime @default(now())
+
+  company    Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  inspection Inspection       @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+  item       InspectionItem?  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  meter      InspectionMeter? @relation(fields: [meterId], references: [id], onDelete: Cascade)
+
+  @@index([inspectionId])
+  @@index([itemId])
+  @@index([meterId])
+}
+
+// A drawn signature (PNG). The first one freezes the form; the office may clear them (audited) while the form is open.
+// Personal data: scoped file route with no-store, never a public URL
+model InspectionSignature {
+  id             String          @id @default(uuid())
+  companyId      String
+  inspectionId   String
+  party          InspectionParty
+  name           String // who signed
+  storedName     String
+  signedAt       DateTime        @default(now())
+  recordedById   String? // the login on whose screen it was drawn (no relation)
+  recordedByName String
+
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  inspection Inspection @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+
+  @@unique([inspectionId, party])
+}
+
+// ============================================================
+// Leasing: proposed deposit deductions (Step 43)
+// ============================================================
+
+// A deduction proposed by another module through the core ModuleLinks (a damaged item of a move-out form). It moves no money:
+// it is a suggested line when the office asks for the settlement. Free = no deduction of a settlement that isn't REJECTED uses it
+model DepositClaim {
+  id            String    @id @default(uuid())
+  companyId     String
+  contractId    String
+  sourceType    String // "inspection-item"
+  sourceId      String // no relation (module table)
+  sourceCode    String // INS-000012
+  reason        String // "Kitchen — Walls and paint: damaged"
+  amount        Decimal   @db.Decimal(12, 2)
+  createdById   String? // no relation
+  createdByName String
+  dismissedAt   DateTime? // the office decided not to deduct it
+  dismissedBy   String? // name
+  dismissReason String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  company    Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contract   Contract           @relation(fields: [contractId], references: [id], onDelete: NoAction)
+  deductions DepositDeduction[] // more than one only after a rejected settlement
+
+  @@unique([sourceType, sourceId]) // an item is sent once
+  @@index([companyId])
+  @@index([contractId])
 }

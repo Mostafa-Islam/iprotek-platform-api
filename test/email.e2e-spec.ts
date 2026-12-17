@@ -23,6 +23,7 @@ import { EmailSenderService } from "../src/email/email-sender.service.js";
 import { MonthlyReportsService } from "../src/leasing/monthly-reports/monthly-reports.service.js";
 import { RentNoticesService } from "../src/leasing/rent/notices/rent-notices.service.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeInspections } from "./inspection-cleanup.js";
 
 const TZ = "Asia/Qatar";
 const MAILPIT = "http://localhost:8025/api/v1";
@@ -149,6 +150,7 @@ describe("Email outbox, owner reports and rent notices (e2e)", () => {
             await prisma.rentInstallment.deleteMany({ where: { contractId } });
             await prisma.contract.deleteMany({ where: { id: contractId } });
             await prisma.leaseParty.deleteMany({ where: { id: { in: temp.partyIds } } });
+            if (place.unitId) await removeInspections(prisma, { unitIds: [place.unitId] });
             if (place.unitId) await prisma.residentStay.deleteMany({ where: { unitId: place.unitId } });
             await prisma.resident.deleteMany({ where: { id: { in: residentIds } } });
             if (place.buildingId) await prisma.building.deleteMany({ where: { id: place.buildingId } });

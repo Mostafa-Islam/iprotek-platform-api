@@ -14,11 +14,12 @@ import { ResidentDocumentsController } from "./documents/resident-documents.cont
 import { ResidentDocumentsService } from "./documents/resident-documents.service.js";
 import { ResidentsController } from "./residents.controller.js";
 import { ResidentsService } from "./residents.service.js";
+import { StayEventRegistry } from "./stay-events.js";
 
 @Module({
     imports: [LocationsModule, AuthModule, SettingsModule, StorageModule], // UnitsService · PortalAccessService + DataScopeService · company today · files
     controllers: [ResidentsController, ResidentDocumentsController],
-    providers: [ResidentsService, ResidentDocumentsService],
-    exports: [ResidentsService, ResidentDocumentsService], // bulk import creates residents; the dashboard reads document alerts
+    providers: [ResidentsService, ResidentDocumentsService, StayEventRegistry],
+    exports: [ResidentsService, ResidentDocumentsService, StayEventRegistry], // bulk import creates residents; the dashboard reads document alerts
 })
 export class ResidentsModule { }

@@ -38,6 +38,7 @@ import { SettingsService } from "../settings/settings.service.js";
 import type { DocumentAlertFilter } from "./documents/resident-document.schema.js";
 import { ResidentDocumentsService } from "./documents/resident-documents.service.js";
 import { TENANT_TYPES, type ResidentDto } from "./resident.schema.js";
+import { StayEventRegistry } from "./stay-events.js";
 import { fromPlainDate, newStayStart, stayDateProblem, toPlainDate, type StayDateKind } from "./stay-rules.js";
 
 // "Current" = still living there. PENDING (invited to the app) counts; INACTIVE = moved out.
@@ -81,6 +82,7 @@ export class ResidentsService {
         private readonly scopes: DataScopeService, // core: may this user see document counts?
         private readonly documents: ResidentDocumentsService, // documents summary per row (the one expiry rule)
         private readonly storage: StorageService, // core: document files removed on delete
+        private readonly stayEvents: StayEventRegistry, // core: tells the modules about move-ins / move-outs (same transaction)
     ) { }
 
     // Residents of the company, optionally of one building or one unit, or with an expiring / expired document
@@ -131,7 +133,8 @@ export class ResidentsService {
 
     // Adds a resident (ACTIVE) and marks the unit as occupied
     // db = a caller's transaction (bulk import: an owner earlier in the file counts for a member later)
-    async create(companyCode: string, dto: ResidentDto, db: Db = this.prisma) {
+    // bulk = an import of existing residents: no move-in form is made for them (stay-events.ts)
+    async create(companyCode: string, dto: ResidentDto, db: Db = this.prisma, bulk = false) {
         const unit = await this.findUnit(companyCode, dto.unitId, db);
         await this.assertEmailFree(unit.companyId, dto.email, undefined, db);
         await this.assertRules(unit, dto.type, undefined, db);
@@ -144,9 +147,10 @@ export class ResidentsService {
                         data: { ...toData(dto), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id },
                     });
                     // History: the first stay starts on the move-in date (else today)
-                    await tx.residentStay.create({
+                    const stay = await tx.residentStay.create({
                         data: { ...stayCopy(resident), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id, movedInOn: toPlainDate(newStayStart(dto.moveInDate, today)) },
                     });
+                    await this.stayEvents.announce(tx, { kind: "moved-in", companyCode, stay, bulk });
                     await this.units.refreshOccupancy(tx, [unit.id]);
                     await this.audit.log(tx, {
                         companyId: unit.companyId,
@@ -209,10 +213,14 @@ export class ResidentsService {
                     });
                     // ---------- Stays (close before open: one open stay per resident is a database rule) ----------
                     if (moveDate) {
-                        if (openStay) await tx.residentStay.update({ where: { id: openStay.id }, data: { movedOutOn: toPlainDate(moveDate) } });
-                        await tx.residentStay.create({
+                        if (openStay) {
+                            const left = await tx.residentStay.update({ where: { id: openStay.id }, data: { movedOutOn: toPlainDate(moveDate) } });
+                            await this.stayEvents.announce(tx, { kind: "moved-out", companyCode, stay: left, bulk: false });
+                        }
+                        const stay = await tx.residentStay.create({
                             data: { ...stayCopy(resident), companyId: unit.companyId, buildingId: unit.buildingId, unitId: unit.id, movedInOn: toPlainDate(moveDate) },
                         });
+                        await this.stayEvents.announce(tx, { kind: "moved-in", companyCode, stay, bulk: false });
                     } else if (openStay && data.moveInDate && data.moveInDate.getTime() !== openStay.movedInOn.getTime()) {
                         await tx.residentStay.update({ where: { id: openStay.id }, data: { movedInOn: data.moveInDate } }); // corrected move-in
                     }
@@ -259,11 +267,15 @@ export class ResidentsService {
 
         return inTransaction(db, async (tx) => {
             const resident = await tx.resident.update({ where: { id }, data: { status } });
-            if (closing) await tx.residentStay.update({ where: { id: openStay!.id }, data: { movedOutOn: toPlainDate(closing) } });
+            if (closing) {
+                const left = await tx.residentStay.update({ where: { id: openStay!.id }, data: { movedOutOn: toPlainDate(closing) } });
+                await this.stayEvents.announce(tx, { kind: "moved-out", companyCode, stay: left, bulk: false });
+            }
             if (reopening) {
-                await tx.residentStay.create({
+                const stay = await tx.residentStay.create({
                     data: { ...stayCopy(resident), companyId: resident.companyId, buildingId: resident.buildingId, unitId: resident.unitId, movedInOn: toPlainDate(today) },
                 });
+                await this.stayEvents.announce(tx, { kind: "moved-in", companyCode, stay, bulk: false });
             }
             if (status === "INACTIVE" && resident.userId) await this.portal.lock(tx, resident.userId); // moved out → no login
             await this.units.refreshOccupancy(tx, [current.unitId]);

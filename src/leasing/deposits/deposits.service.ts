@@ -27,6 +27,7 @@ import { allocateOldestFirst } from "../rent/allocation.js";
 import { fromCents, qar, toCents } from "../rent/money.js";
 import { LEASE_SELECT, placesOfLease, RentLedgerService, unitOf, type LeaseRow, type Who } from "../rent/rent-ledger.service.js";
 import { depositListWhere, depositScope, lockContract, lockOffer } from "../rent/rent-scope.js";
+import { freeClaimWhere } from "./deposit-claims.service.js";
 import { approverProblem, DEDUCTION_LABEL, depositState, ENDED_CONTRACT_STATUSES, OFF_OFFER_STATUSES, settlementAmounts, topUpDue } from "./deposit-rules.js";
 import type { ApproveSettlementDto, DepositFilterDto, PayOutDto, ReceiveDepositDto, RefundBookingDto, SettlementDto } from "./deposit.schema.js";
 
@@ -90,8 +91,15 @@ export class DepositsService {
             canReceive: open,
             canSettle: !!deposit && depositState({ status: deposit.status, heldAmount: held, contractStatus: lease.status }) === "to-refund" && !deposit.settlements.some((s) => !s.closedAt),
             rentOwed: await this.ledger.rentOwed(this.prisma, lease.id, plain(lease.endedOn) ?? "9999-12-31"),
+            claims: await this.freeClaims(lease.id), // proposed by other modules (Step 43)
             requestedByMe: !!deposit?.settlements.some((s) => !s.closedAt && s.requestedById === actor.userId), // four-eyes hint
         };
+    }
+
+    // Proposed deductions still to use or dismiss
+    private async freeClaims(contractId: string) {
+        const rows = await this.prisma.depositClaim.findMany({ where: { AND: [{ contractId }, freeClaimWhere] }, orderBy: { createdAt: "asc" }, select: { id: true, sourceCode: true, reason: true, amount: true, createdByName: true, createdAt: true } });
+        return rows.map((c) => ({ ...c, amount: toNum(c.amount)! }));
     }
 
     // The booking deposit of an offer page (null = none yet)
@@ -196,6 +204,12 @@ export class DepositsService {
             const held = toNum((await tx.deposit.findUniqueOrThrow({ where: { id: depositId } })).heldAmount)!;
             const sums = settlementAmounts(held, dto.deductions, await this.ledger.rentOwed(tx, lease.id, today));
             if (sums.problem !== null) throw new BadRequestException(sums.problem);
+            // Proposed deductions must be of this lease and still free (Step 43); the lease row is locked
+            const claimIds = dto.deductions.flatMap((x) => (x.claimId ? [x.claimId] : []));
+            if (claimIds.length) {
+                const free = await tx.depositClaim.count({ where: { AND: [{ id: { in: claimIds }, contractId: lease.id }, freeClaimWhere] } });
+                if (free !== claimIds.length) throw new ConflictException("A proposed deduction was already used or dismissed — reload the page");
+            }
             const settlement = await tx.depositSettlement.create({
                 data: {
                     companyId: d.companyId,
@@ -206,7 +220,7 @@ export class DepositsService {
                     notes: dto.notes || null,
                     requestedById: actor.userId,
                     requestedByName: actor.name,
-                    deductions: { create: dto.deductions.map((x) => ({ companyId: d.companyId, kind: x.kind, amount: x.amount, reason: x.reason, workOrderCode: x.workOrderCode || null })) },
+                    deductions: { create: dto.deductions.map((x) => ({ companyId: d.companyId, kind: x.kind, amount: x.amount, reason: x.reason, workOrderCode: x.workOrderCode || null, ...(x.claimId ? { claimId: x.claimId } : {}) })) },
                 },
                 select: { id: true },
             });

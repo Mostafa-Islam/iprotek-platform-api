@@ -100,7 +100,7 @@ export class ResidentsImporter implements Importer<ResidentDto>, OnModuleInit {
     }
 
     async create(dto: ResidentDto, ctx: ImportContext) {
-        const resident = await this.residents.create(ctx.companyCode, dto, ctx.tx);
+        const resident = await this.residents.create(ctx.companyCode, dto, ctx.tx, true);
         const unit = await ctx.tx.unit.findUniqueOrThrow({ where: { id: resident.unitId }, select: { number: true } });
         return `${resident.name} (${unit.number})`;
     }

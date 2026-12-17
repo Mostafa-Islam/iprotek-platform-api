@@ -23,6 +23,7 @@ import request from "supertest";
 import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeInspections } from "./inspection-cleanup.js";
 
 const TZ = "Asia/Qatar";
 
@@ -133,6 +134,7 @@ describe("Owner billing, commissions and the arrears restriction (e2e)", () => {
             await prisma.rentInstallment.deleteMany({ where: { contractId } });
             await prisma.contract.deleteMany({ where: { id: contractId } });
             await prisma.leaseParty.deleteMany({ where: { id: { in: temp.partyIds } } });
+            if (place.unitId) await removeInspections(prisma, { unitIds: [place.unitId] });
             if (place.unitId) await prisma.residentStay.deleteMany({ where: { unitId: place.unitId } });
             await prisma.resident.deleteMany({ where: { id: { in: residentIds } } });
             if (place.buildingId) await prisma.building.deleteMany({ where: { id: place.buildingId } }); // level, unit and its restrictions cascade

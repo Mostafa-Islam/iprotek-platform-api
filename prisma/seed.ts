@@ -55,6 +55,9 @@
  *          Communication (Step 42, seedCommunication): the "communication" module for IMS; 6 announcements (pinned, for Pearl Tower,
  *          scheduled, expired, archived, draft), a sent memo with its stored recipients (no emails) + a newsletter draft, 4 events
  *          (answers with limited places, for Pearl Tower, cancelled, draft). The email switches stay OFF: the sample addresses aren't real.
+ *          Resident Services (Step 43, seedServices): the "services" module for IMS; 4 services, requests in every state (one of the
+ *          resident login is done and waits for a rating, one today for Rajesh), ratings (one low), an open move-in form ready to sign
+ *          and an open move-out form.
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -66,6 +69,7 @@ import {
     type Prisma,
     type RecordStatus,
     type ResidentType,
+    type ServiceRequest,
     type WorkOrderPriority,
     type PartUnit,
     type WorkOrderStatus,
@@ -492,6 +496,8 @@ async function main() {
     await prisma.companyModule.create({ data: { companyId: company.id, module: "leasing", enabled: true, notes: "Seed: leasing & contracts demo" } });
     // Communication (Step 42)
     await prisma.companyModule.create({ data: { companyId: company.id, module: "communication", enabled: true, notes: "Seed: communication demo" } });
+    // Resident Services (Step 43)
+    await prisma.companyModule.create({ data: { companyId: company.id, module: "services", enabled: true, notes: "Seed: resident services demo" } });
     // The 4 default roles (same function the Super Admin "create company" will use);
     // returns the locked Full Access role
     const fullAccess = await createDefaultRoles(prisma, company.id);
@@ -592,6 +598,7 @@ async function main() {
     const rent = await seedRent(company.id);
     const owner = await seedOwnerBilling(company.id);
     const community = await seedCommunication(company.id, resident);
+    const services = await seedServices(company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -611,6 +618,7 @@ async function main() {
     console.log(`Rent (Step 39): ${rent.installments} installments, ${rent.payments} payments, ${rent.cheques} cheques, ${rent.deposits} deposits (1 top-up due, 1 settled, 1 booking deposit)`);
     console.log(`Owner billing (Step 40): ${owner.invoices} owner invoices, ${owner.remittances} remittance, ${owner.commissions} commissions, ${owner.blocked} unit(s) blocked for overdue rent`);
     console.log(`Communication (Step 42): ${community.announcements} announcements, ${community.newsletters} newsletters (1 sent to ${community.recipients} residents), ${community.events} events, ${community.answers} answers`);
+    console.log(`Resident Services (Step 43): ${services.services} services, ${services.requests} service requests, ${services.ratings} ratings (1 low, waiting for the office), ${services.forms} open move-in / move-out forms`);
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------
@@ -686,6 +694,111 @@ async function seedCommunication(companyId: string, resident: ResidentLogin) {
     await prisma.eventRsvp.createMany({ data: answers.map(({ s, ...a }) => ({ ...a, companyId, residentId: s.residentId!, buildingName: pearl.name, unitNumber: s.unit.number })) });
 
     return { announcements: announcements.length, newsletters: 2, recipients: stays.length, events: 4, answers: answers.length };
+}
+
+// ---------- Resident Services + ratings (Step 43) ----------
+
+async function seedServices(companyId: string, resident: ResidentLogin) {
+    const admin = await prisma.user.findFirstOrThrow({ where: { companyId, email: "admin@ims.qa" }, select: { id: true, name: true } });
+    const pearl = await prisma.building.findFirstOrThrow({ where: { companyId, code: "BLD-001" }, select: { id: true } });
+    const rajesh = await prisma.staff.findFirstOrThrow({ where: { companyId, user: { is: { email: "rajesh.kumar@ims.qa" } } }, select: { id: true, name: true } });
+    const vendor = await prisma.vendor.findFirstOrThrow({ where: { companyId, status: "ACTIVE" }, orderBy: { vendorCode: "asc" }, select: { id: true, name: true } });
+    const all = ["owner", "member", "master_tenant", "tenant_member"] as ResidentType[];
+    const today = dohaToday();
+
+    // ---------- Catalogue ----------
+    const specs: Omit<Prisma.ServiceUncheckedCreateInput, "companyId" | "code">[] = [
+        { name: "Home cleaning", nameAr: "تنظيف المنزل", category: "CLEANING", description: "Two cleaners with their own materials.", price: 150, durationMinutes: 120, openingHours: week("08:00", "18:00"), capacity: 2, minNoticeHours: 12, maxAdvanceDays: 30, cancelCutoffHours: 12, allowedTypes: all, requiresApproval: true },
+        { name: "Car wash", nameAr: "غسيل السيارة", category: "CAR_WASH", description: "Outside and inside, at your parking spot.", price: 35, durationMinutes: 30, openingHours: week("07:00", "20:00"), capacity: 1, minNoticeHours: 1, maxAdvanceDays: 14, cancelCutoffHours: 2, allowedTypes: all, requiresApproval: false },
+        { name: "Bulky waste pick-up", category: "OTHER", description: "Furniture and large boxes, free of charge.", price: null, durationMinutes: 60, openingHours: week("09:00", "15:00"), capacity: 3, minNoticeHours: 24, maxAdvanceDays: 30, cancelCutoffHours: 24, allowedTypes: all, requiresApproval: false },
+        { name: "Curtain cleaning", category: "CLEANING", price: 80, durationMinutes: 60, openingHours: week("09:00", "17:00"), capacity: 1, minNoticeHours: 24, maxAdvanceDays: 30, cancelCutoffHours: 24, allowedTypes: all, requiresApproval: true, status: "INACTIVE" },
+    ];
+    const services = [];
+    for (const [i, s] of specs.entries()) services.push(await prisma.service.create({ data: { ...s, companyId, code: `SVC-${String(i + 1).padStart(4, "0")}`, createdById: admin.id } }));
+    const [cleaning, carWash, waste] = services;
+
+    // ---------- Requests: [service, who, day, start, status, assignee, options] ----------
+    const neighbours = await prisma.residentStay.findMany({ where: { companyId, buildingId: pearl.id, movedOutOn: null, residentId: { not: resident.id }, resident: { is: { status: "ACTIVE" } } }, orderBy: { residentName: "asc" }, take: 3, select: { residentId: true, residentName: true, unitId: true } });
+    const me = { residentId: resident.id, residentName: resident.name, unitId: resident.unitId };
+    const car = { carPlate: "245 871", parkingSpot: "B1-14" };
+    type Assignee = "rajesh" | "vendor" | null;
+    const rows: [(typeof services)[number], typeof me, number, string, Prisma.ServiceRequestCreateInput["status"], Assignee, object?][] = [
+        [cleaning, me, -3, "10:00", "DONE", "vendor", { doneNotes: "Kitchen and both bathrooms done" }],
+        [carWash, { ...neighbours[0], residentId: neighbours[0].residentId! }, -5, "08:00", "DONE", "rajesh", { ...car, charged: true, chargedAt: atDoha(-4, "09:00"), chargedByName: admin.name }],
+        [cleaning, { ...neighbours[1], residentId: neighbours[1].residentId! }, -6, "14:00", "DONE", "vendor"],
+        [carWash, me, 0, "19:00", "SCHEDULED", "rajesh", car],
+        [waste, { ...neighbours[2], residentId: neighbours[2].residentId! }, 2, "09:00", "APPROVED", null],
+        [cleaning, me, 4, "10:00", "REQUESTED", null, { notes: "We have a cat" }],
+        [cleaning, { ...neighbours[0], residentId: neighbours[0].residentId! }, 4, "10:00", "REQUESTED", null],
+        [waste, { ...neighbours[1], residentId: neighbours[1].residentId! }, -8, "10:00", "CANCELLED", null, { reason: "Cancelled by the resident" }],
+    ];
+    const made: ServiceRequest[] = [];
+    for (const [i, [s, who, n, start, status, assignee, more]] of rows.entries()) {
+        const startsAt = atDoha(n, start);
+        const endsAt = new Date(startsAt.getTime() + s.durationMinutes * 60_000);
+        const done = status === "DONE";
+        const r = await prisma.serviceRequest.create({
+            data: {
+                companyId, code: `SRV-${String(i + 1).padStart(6, "0")}`, serviceId: s.id, serviceName: s.name, buildingId: pearl.id, ...who, startsAt, endsAt,
+                day: new Date(`${plusDays(today, n)}T00:00:00.000Z`), status: status!, price: s.price, source: "RESIDENT", createdByName: who.residentName, createdAt: atDoha(Math.min(n - 2, -1), "12:00"),
+                ...(assignee === "rajesh" ? { staffId: rajesh.id, assigneeName: rajesh.name } : assignee === "vendor" ? { vendorId: vendor.id, assigneeName: vendor.name } : {}),
+                ...(done ? { startedAt: startsAt, completedAt: endsAt } : {}),
+                ...(done || status === "CANCELLED" ? { closedAt: endsAt } : {}),
+                ...more,
+            },
+        });
+        const event = (type: "CREATED" | "APPROVED" | "ASSIGNED" | "STARTED" | "DONE" | "CANCELLED", at: Date, note: string | null = null) =>
+            prisma.serviceRequestEvent.create({ data: { companyId, requestId: r.id, type, note, at, actorType: type === "CREATED" || type === "CANCELLED" ? "RESIDENT" : "OFFICE", actorName: type === "CREATED" || type === "CANCELLED" ? who.residentName : admin.name } });
+        await event("CREATED", r.createdAt, status === "REQUESTED" ? "Waiting for approval" : null);
+        if (r.assigneeName) await event("ASSIGNED", new Date(r.createdAt.getTime() + 3_600_000), r.assigneeName);
+        if (done) await event("STARTED", startsAt);
+        if (done) await event("DONE", endsAt);
+        if (status === "CANCELLED") await event("CANCELLED", new Date(r.createdAt.getTime() + 3_600_000));
+        made.push(r);
+    }
+
+    // ---------- Ratings: a good and a low one of service requests, and one of a finished work order (when there is one) ----------
+    const rate = (r: (typeof made)[number], stars: number, comment: string | null, at: Date) =>
+        prisma.rating.create({
+            data: {
+                companyId, sourceType: "SERVICE_REQUEST", sourceId: r.id, sourceCode: r.code, sourceTitle: r.serviceName, sourceDoneAt: r.completedAt!, buildingId: r.buildingId, unitId: r.unitId, residentId: r.residentId, residentName: r.residentName, stars, comment,
+                vendorId: r.vendorId, vendorName: r.vendorId ? r.assigneeName : null, categoryName: r.serviceId === carWash.id ? "Car wash" : "Cleaning", serviceId: r.serviceId, serviceName: r.serviceName, createdAt: at,
+                staff: r.staffId ? { create: { companyId, staffId: r.staffId, staffName: r.assigneeName! } } : undefined,
+            },
+        });
+    await rate(made[1], 5, "Very clean, thank you", atDoha(-4, "18:00"));
+    await rate(made[2], 2, "They came one hour late and left early", atDoha(-5, "18:00"));
+    let ratings = 2;
+    const wo = await prisma.workOrder.findFirst({
+        where: { companyId, completedAt: { not: null }, request: { is: { requesterResidentId: { not: null } } } },
+        include: { assignees: { select: { id: true, name: true } }, category: { select: { id: true, name: true } }, vendor: { select: { id: true, name: true } }, request: { select: { requesterResidentId: true, requesterName: true } } },
+    });
+    if (wo) {
+        await prisma.rating.create({
+            data: {
+                companyId, sourceType: "WORK_ORDER", sourceId: wo.id, sourceCode: wo.woNumber, sourceTitle: wo.title, sourceDoneAt: wo.completedAt!, buildingId: wo.buildingId, unitId: wo.unitId, residentId: wo.request!.requesterResidentId, residentName: wo.request!.requesterName, stars: 4,
+                categoryId: wo.category?.id, categoryName: wo.category?.name, vendorId: wo.vendor?.id, vendorName: wo.vendor?.name, createdAt: new Date(wo.completedAt!.getTime() + 3_600_000),
+                staff: { create: wo.assignees.map((s) => ({ companyId, staffId: s.id, staffName: s.name })) },
+            },
+        });
+        ratings++;
+    }
+
+    // ---------- Forms: a move-in ready to sign (LSE-000001) and a move-out still to fill in (LSE-000006, moved out) ----------
+    const { rooms, keys } = SETTINGS.inspections.defaults;
+    const form = async (code: string, leaseCode: string, kind: "MOVE_IN" | "MOVE_OUT", filled: boolean) => {
+        const lease = await prisma.contract.findFirstOrThrow({ where: { companyId, code: leaseCode }, select: { residentId: true } });
+        const stay = await prisma.residentStay.findFirstOrThrow({ where: { residentId: lease.residentId }, orderBy: { movedInOn: "desc" } });
+        const f = await prisma.inspection.create({ data: { companyId, code, kind, stayId: stay.id, buildingId: stay.buildingId, unitId: stay.unitId, residentId: stay.residentId, residentName: stay.residentName, createdByName: "System", inspectedOn: filled ? new Date(`${today}T00:00:00.000Z`) : null } });
+        const own = { companyId, inspectionId: f.id };
+        await prisma.inspectionItem.createMany({ data: rooms.flatMap((r) => r.items.map((name) => ({ room: r.name, name }))).map((i, sortOrder) => ({ ...own, ...i, sortOrder, condition: filled ? ("GOOD" as const) : null })) });
+        await prisma.inspectionKey.createMany({ data: keys.map((name, sortOrder) => ({ ...own, name, sortOrder, count: filled ? 2 : null })) });
+        await prisma.inspectionMeter.createMany({ data: [{ ...own, type: "ELECTRICITY", meterNumber: "E-20417", reading: filled ? 10250.5 : null }, { ...own, type: "WATER", meterNumber: "W-8821", reading: filled ? 342.25 : null }] });
+    };
+    await form("INS-000001", "LSE-000001", "MOVE_IN", true);
+    await form("INS-000002", "LSE-000006", "MOVE_OUT", false);
+
+    return { services: services.length, requests: made.length, ratings, forms: 2 };
 }
 
 // ---------- Audit log (Step 27) ----------

@@ -75,6 +75,10 @@ export const AUDIT_ENTITY = {
     announcement: "announcement", // Step 42 (Communication: titles in the summary, no codes)
     newsletter: "newsletter", // newsletters and memos; sending = ONE row with the number of recipients
     communityEvent: "community-event", // events for residents, also the residents' answers
+    rating: "rating", // Step 43 (entityCode = the rated job)
+    service: "service", // Resident Services: the catalogue
+    serviceRequest: "service-request",
+    inspection: "inspection", // move-in / move-out forms
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)

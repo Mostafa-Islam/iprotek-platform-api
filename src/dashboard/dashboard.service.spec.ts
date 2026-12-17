@@ -9,6 +9,7 @@ import type { AuditLogsService } from "../audit/audit-logs.service.js";
 import type { DataScopeService } from "../auth/data-scope.js";
 import type { PrismaService } from "../prisma/prisma.service.js";
 import type { ResidentDocumentsService } from "../residents/documents/resident-documents.service.js";
+import type { RatingsService } from "../ratings/ratings.service.js";
 import { DashboardService } from "./dashboard.service.js";
 
 function setup(permissions: string[]) {
@@ -30,8 +31,9 @@ function setup(permissions: string[]) {
     const auditLogs = { list: vi.fn(async () => ({ rows: [{ id: "a1" }], total: 42, page: 1, pageSize: 10 })) };
     const scopes = { actor: vi.fn(async () => ({ userId: "u1", name: "U", staffId: null, permissions, scope: { kind: "all" } })) } as unknown as DataScopeService;
     const documents = { overview: vi.fn(async () => ({ expired: 1, expiring: 2, top: [] })) };
+    const ratings = { lowOpen: vi.fn(async () => ({ total: 1, rows: [] })), mine: vi.fn(async () => ({ waiting: [], rated: [] })) };
     return {
-        service: new DashboardService(prisma, scopes, auditLogs as unknown as AuditLogsService, documents as unknown as ResidentDocumentsService),
+        service: new DashboardService(prisma, scopes, auditLogs as unknown as AuditLogsService, documents as unknown as ResidentDocumentsService, ratings as unknown as RatingsService),
         auditLogs,
         documents,
         calls,
@@ -65,7 +67,7 @@ describe("DashboardService.core", () => {
 
     it("gives nothing to a requester", async () => {
         const { service } = setup(["work-requests.view", "work-requests.create"]);
-        expect(await service.core("TNT-0001", "u1")).toEqual({ locations: undefined, people: undefined, activity: undefined, documents: undefined });
+        expect(await service.core("TNT-0001", "u1")).toEqual({ locations: undefined, people: undefined, activity: undefined, documents: undefined, lowRatings: undefined, toRate: undefined });
     });
 
     it("gives resident documents only with residents.view AND resident-documents.view", async () => {

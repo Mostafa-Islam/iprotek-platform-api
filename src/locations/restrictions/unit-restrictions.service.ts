@@ -48,6 +48,12 @@ export class UnitRestrictionsService {
         return rows.length ? rows.map((r) => r.reason).join(" · ") : null;
     }
 
+    // The rent arrears reason only (Step 43: Resident Services may refuse new requests too), or null
+    async arrearsReason(unitId: string): Promise<string | null> {
+        const row = await this.prisma.unitRestriction.findFirst({ where: { unitId, source: "ARREARS" }, select: { reason: true } });
+        return row?.reason ?? null;
+    }
+
     // ---------- Writes (inside the caller's transaction) ----------
 
     // Returns the new row's id, or null when this source already restricts the unit
