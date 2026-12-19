@@ -1,0 +1,12 @@
+# File: deploy/caddy/site-auth-on
+# Purpose: DEMO_BASIC_AUTH=on — one login (DEMO_AUTH_USER / password from gen-secrets.sh) in front of the whole demo site, because the demo
+#          seed passwords (Admin@123 …) are public. A few addresses stay open because browsers or Meta fetch them WITHOUT that login:
+#          the app manifests and icons (or "Install app" breaks), the service worker with its offline page, and the WhatsApp webhook.
+@needs_login {
+	not path /manifest.webmanifest /images/* /sw.js /offline.html /robots.txt /favicon.ico /icon.png
+	not path_regexp ^/api/app/[0-9a-f-]{36}/(manifest|icon)$
+	not path /api/webhooks/*
+}
+basic_auth @needs_login {
+	{$DEMO_AUTH_USER} {$DEMO_AUTH_HASH}
+}

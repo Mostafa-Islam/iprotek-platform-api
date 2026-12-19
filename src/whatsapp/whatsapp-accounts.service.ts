@@ -5,6 +5,7 @@
  */
 import { Injectable } from "@nestjs/common";
 import { MetaCloudProvider, FakeWhatsAppProvider } from "../integrations/whatsapp/meta-cloud.provider.js";
+import { demoSafe } from "../common/demo-mode.js";
 import type { WhatsAppAccount, WhatsAppProvider } from "../integrations/whatsapp/whatsapp-provider.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { homesOfResidents, type ResidentHome } from "../residents/resident-home.js";
@@ -35,7 +36,8 @@ export class WhatsAppAccountsService {
     async open(companyCode: string): Promise<Account | null> {
         const company = await this.prisma.company.findFirst({ where: { code: companyCode, status: "ACTIVE" }, select: { id: true, code: true, name: true } });
         if (!company || !(await this.subscriptions.hasModule(companyCode, "whatsapp"))) return null;
-        const settings = await this.settings.getSetting(companyCode, "whatsapp");
+        // Demo environment: always the fake provider, nothing reaches Meta (Step 45)
+        const settings = demoSafe(await this.settings.getSetting(companyCode, "whatsapp"));
         if (!settings.enabled) return null;
         const { companyDisplayName } = await this.settings.getSetting(companyCode, "general");
         const named = { ...company, name: companyDisplayName || company.name };

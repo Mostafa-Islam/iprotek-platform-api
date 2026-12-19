@@ -1,0 +1,2 @@
+# File: deploy/caddy/site-auth-off
+# Purpose: DEMO_BASIC_AUTH=off — no extra login in front of the site (only the app's own login). Intentionally empty.

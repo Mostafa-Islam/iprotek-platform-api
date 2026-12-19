@@ -1,0 +1,8 @@
+# File: deploy/.gitignore
+# Purpose: Secrets and data of a demo server never go into git (Step 45).
+.env.prod
+credentials.txt
+backups/*
+!backups/.gitkeep
+*.key
+id_*

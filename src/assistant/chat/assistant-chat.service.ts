@@ -18,6 +18,7 @@ import type { AssistantAction, Prisma } from "../../generated/prisma/client.js";
 import { AnthropicProvider } from "../../integrations/anthropic/anthropic.provider.js";
 import { NO_USAGE, type AssistantProvider, type ToolAnswer, type ToolCall, type Usage } from "../../integrations/anthropic/assistant-provider.js";
 import { FakeProvider } from "../../integrations/anthropic/fake.provider.js";
+import { demoSafe } from "../../common/demo-mode.js";
 import { ModuleLinks, type AssistantAsk, type AssistantLink, type AssistantReply } from "../../module-links/module-links.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { ResidentToolRegistry, type ActionTool, type Detail, type ReadTool, type ResidentTool, type ToolContext } from "../../resident-tools/resident-tools.js";
@@ -141,7 +142,8 @@ export class AssistantChatService implements AssistantLink, OnModuleInit {
     // ---------- One message ----------
 
     private async ask(companyCode: string, person: Person, conversationId: string | null, text: string, events: ChatEvents) {
-        const settings = await this.settings.getSetting(companyCode, "assistant");
+        // Demo environment: always the fake model (Step 45)
+        const settings = demoSafe(await this.settings.getSetting(companyCode, "assistant"));
         const apiKey = settings.enabled ? await this.keyFor(companyCode, settings) : null;
         if (!apiKey) throw new ConflictException("The assistant is switched off — please contact the office");
         const ctx = await this.context(companyCode, person);

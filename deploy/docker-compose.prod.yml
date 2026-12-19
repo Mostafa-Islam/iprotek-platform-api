@@ -1,0 +1,144 @@
+# File: deploy/docker-compose.prod.yml
+# Purpose: The whole staging / demo server (Step 45) — NOT production. Only Caddy has host ports; everything else talks on the internal network:
+#          caddy (HTTPS, security headers, basic auth) → web (Next) → api (NestJS, never public) → postgres; api → mailpit (catches every email).
+# Use:     always through the scripts (they pass --env-file .env.prod and the project name):
+#          docker compose -p iprotek-demo --env-file .env.prod -f docker-compose.prod.yml up -d
+#          Read docs/deploy.md first.
+name: iprotek-demo
+
+# ---------- Settings shared by the API and the seed tool ----------
+x-api-env: &api-env
+  NODE_ENV: production
+  PORT: "4000"
+  DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+  JWT_SECRET: ${JWT_SECRET:?run gen-secrets.sh first}
+  INTEGRATIONS_KEY: ${INTEGRATIONS_KEY:?run gen-secrets.sh first}
+  ANTHROPIC_API_KEY: ""                   # demo: never a real key (AI is forced to the fake provider anyway)
+  VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY}
+  VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY}
+  VAPID_SUBJECT: ${PUBLIC_URL}
+  # Every email goes to Mailpit, never to a real inbox
+  EMAIL_ENABLED: "on"
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  SMTP_USER: ""
+  SMTP_PASS: ""
+  SMTP_FROM: ${SMTP_FROM:-iProtek Demo <no-reply@demo.invalid>}
+  # Behind Caddy + Next: the visitor's real address comes from X-Forwarded-For
+  TRUST_PROXY: "1"
+  UPLOAD_DIR: /app/uploads
+  DEMO_MODE: ${DEMO_MODE:-on}
+  LOG_FORMAT: json
+  LOG_REQUESTS: "on"
+  WEATHER: ${WEATHER:-}          # "off" hides the dashboard weather
+
+services:
+  # ---------- Database (no host port) ----------
+  postgres:
+    image: postgres:18.1-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run gen-secrets.sh first}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql # PostgreSQL 18+ keeps its data here
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------- API (internal only) ----------
+  api:
+    build:
+      context: ..
+      target: runtime
+    image: iprotek-api:${IMAGE_TAG:-demo}
+    restart: unless-stopped
+    environment: *api-env
+    volumes:
+      - uploads:/app/uploads # uploaded files survive every redeploy
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+
+  # ---------- Seed tool: only `seed-demo.sh` starts it (profile "tools") ----------
+  tools:
+    build:
+      context: ..
+      target: tools
+    image: iprotek-api-tools:${IMAGE_TAG:-demo}
+    profiles: ["tools"]
+    user: node # files the seed writes into the uploads volume belong to the API's user
+    environment:
+      <<: *api-env
+      NODE_ENV: development
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ---------- Front end (reached only through Caddy) ----------
+  web:
+    build:
+      context: ${WEB_REPO_DIR:-../../iprotek-platform}
+    image: iprotek-web:${IMAGE_TAG:-demo}
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:4000
+      APP_URL: ${PUBLIC_URL}
+      QR_BASE_URL: ${PUBLIC_URL}
+      DEMO_MODE: ${DEMO_MODE:-on}
+      COOKIE_SECURE: "on"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # ---------- Mailpit: SMTP inside the network only, web page only through Caddy (basic auth) ----------
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: "5000"
+      MP_DATABASE: /data/mailpit.db
+    volumes:
+      - maildata:/data
+
+  # ---------- Caddy: the only public door (HTTPS + headers + basic auth) ----------
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    ports:
+      # Server: 80 / 443. Local test: 8080 / 8443 (no clash with the dev stack). Caddy listens on the same numbers inside
+      - "${HTTP_PORT:-80}:${HTTP_PORT:-80}"
+      - "${HTTPS_PORT:-443}:${HTTPS_PORT:-443}"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN}
+      MAIL_DOMAIN: ${MAIL_DOMAIN:?set MAIL_DOMAIN}
+      HTTP_PORT: ${HTTP_PORT:-80}
+      HTTPS_PORT: ${HTTPS_PORT:-443}
+      TLS_ISSUER: ${TLS_ISSUER:?set TLS_ISSUER}
+      HSTS: ${HSTS:-max-age=31536000}
+      DEMO_BASIC_AUTH: ${DEMO_BASIC_AUTH:-on}
+      DEMO_AUTH_USER: ${DEMO_AUTH_USER}
+      DEMO_AUTH_HASH: ${DEMO_AUTH_HASH}
+      MAIL_AUTH_USER: ${MAIL_AUTH_USER}
+      MAIL_AUTH_HASH: ${MAIL_AUTH_HASH}
+    volumes:
+      - ./caddy:/etc/caddy:ro
+      - caddy_data:/data # certificates: keep them, or Let's Encrypt limits may bite
+      - caddy_config:/config
+    depends_on:
+      - web
+      - mailpit
+
+volumes:
+  pgdata:
+  uploads:
+  maildata:
+  caddy_data:
+  caddy_config:

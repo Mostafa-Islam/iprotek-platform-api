@@ -1,0 +1,20 @@
+# File: .dockerignore
+# Purpose: What never goes into the API image (Step 45): secrets, local data, build output, tests, docs, the deploy scripts.
+.env
+.env.*
+!.env.example
+node_modules
+dist
+uploads
+coverage
+test
+samples
+deploy
+*.tsbuildinfo
+*.log
+.git
+.vscode
+.idea
+README.md
+AGENTS.md
+src/generated

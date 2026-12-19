@@ -1,0 +1,54 @@
+# File: deploy/caddy/Caddyfile
+# Purpose: The public door of the demo server (Step 45). {$NAME} = a setting from deploy/.env.prod (read when Caddy starts).
+#          APP_DOMAIN  → the Next app (web:3000): HTTPS, security headers, gzip/zstd, optional basic auth on the whole site (DEMO_BASIC_AUTH)
+#          MAIL_DOMAIN → Mailpit's web page, always behind its own basic auth
+#          TLS_ISSUER  = an email address on the server (Let's Encrypt, automatic) or "internal" for a local test (Caddy's own certificate)
+
+{
+	# Same port numbers inside and outside the container, so the http → https redirect points at the right port in a local test
+	http_port {$HTTP_PORT}
+	https_port {$HTTPS_PORT}
+}
+
+# ---------- Shared: security headers ----------
+(security_headers) {
+	header {
+		Strict-Transport-Security "{$HSTS}"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "frame-ancestors 'none'"
+		X-Frame-Options "DENY"
+		# Staging is never listed by search engines, whatever the app says
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+		-X-Powered-By
+	}
+}
+
+# ---------- http → https (our own block: Caddy's automatic redirect forgets a non-standard HTTPS port such as 8443 in a local test) ----------
+http://{$APP_DOMAIN}, http://{$MAIL_DOMAIN} {
+	redir https://{host}:{$HTTPS_PORT}{uri} 308
+}
+
+# ---------- The app ----------
+{$APP_DOMAIN} {
+	tls {$TLS_ISSUER}
+	encode zstd gzip
+	import security_headers
+
+	# Basic auth on the whole site when DEMO_BASIC_AUTH=on (file site-auth-on); "off" imports the empty site-auth-off
+	import site-auth-{$DEMO_BASIC_AUTH}
+
+	reverse_proxy web:3000
+}
+
+# ---------- Mailpit (every email the demo sends) ----------
+{$MAIL_DOMAIN} {
+	tls {$TLS_ISSUER}
+	encode zstd gzip
+	import security_headers
+	basic_auth {
+		{$MAIL_AUTH_USER} {$MAIL_AUTH_HASH}
+	}
+	reverse_proxy mailpit:8025
+}

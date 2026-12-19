@@ -23,6 +23,7 @@ import { normalPhone } from "./rules/phone-match.js";
 import type { DevMessageDto, InboxFilterDto } from "./whatsapp.schema.js";
 import { WhatsAppInboundService } from "./whatsapp-inbound.service.js";
 import { WhatsAppSenderService, WINDOW_MS, windowOpen } from "./whatsapp-sender.service.js";
+import { demoSafe, isDemoMode } from "../common/demo-mode.js";
 
 const LIST = 300;
 const MESSAGES = 200;
@@ -126,8 +127,9 @@ export class WhatsAppInboxService {
     // ---------- Dev page ----------
 
     async simulate(companyCode: string, dto: DevMessageDto, photo: UploadedFile | undefined) {
-        const { provider, enabled } = await this.settings.getSetting(companyCode, "whatsapp");
-        if (process.env.NODE_ENV === "production" || provider !== "fake") throw new ForbiddenException("Only for development, with the demo provider");
+        // The demo environment may use it too (the provider is forced to fake there, Step 45)
+        const { provider, enabled } = demoSafe(await this.settings.getSetting(companyCode, "whatsapp"));
+        if ((process.env.NODE_ENV === "production" && !isDemoMode()) || provider !== "fake") throw new ForbiddenException("Only for development, with the demo provider");
         if (!enabled) throw new ConflictException("Switch WhatsApp on in the settings first");
         const phone = normalPhone(dto.phone);
         if (!phone) throw new BadRequestException("Write the phone as +974 55123456");
