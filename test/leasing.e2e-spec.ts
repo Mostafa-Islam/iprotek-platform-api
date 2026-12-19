@@ -24,6 +24,7 @@ import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
 import { removeInspections } from "./inspection-cleanup.js";
+import { removeCards } from "./step44-cleanup.js";
 
 const TZ = "Asia/Qatar";
 
@@ -164,6 +165,7 @@ describe("Leasing & Contracts (e2e)", () => {
                 await prisma.leaseParty.deleteMany({ where: { id: { in: temp.partyIds } } });
                 // The resident before the unit (Resident → Unit is NoAction); its stays go with the unit (Cascade)
                 await removeInspections(prisma, { unitIds: [place.unitId] });
+                await removeCards(prisma, residentIds);
                 await prisma.residentStay.deleteMany({ where: { unitId: place.unitId } });
                 await prisma.resident.deleteMany({ where: { id: { in: residentIds } } });
                 if (place.unitId) await prisma.unit.deleteMany({ where: { id: place.unitId } });

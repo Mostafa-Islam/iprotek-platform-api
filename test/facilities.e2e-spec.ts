@@ -20,6 +20,7 @@ import request from "supertest";
 import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeNotices } from "./step44-cleanup.js";
 
 const TZ = "Asia/Qatar";
 const ALL_DAY = { open: "00:00", close: "24:00" };
@@ -119,6 +120,7 @@ describe("Facility Booking (e2e)", () => {
                 const bookings = await prisma.facilityBooking.findMany({ where: { facilityId: { in: temp.facilityIds } }, select: { id: true } });
                 const ids = [...temp.facilityIds, ...temp.closureIds, ...temp.blockIds, ...bookings.map((b) => b.id)];
                 await prisma.auditLog.deleteMany({ where: { companyId: imsId, entityId: { in: ids } } });
+                await removeNotices(prisma, ids);
                 await prisma.unitRestriction.deleteMany({ where: { id: { in: temp.blockIds } } });
                 await prisma.facilityBooking.deleteMany({ where: { facilityId: { in: temp.facilityIds } } });
                 await prisma.facility.deleteMany({ where: { id: { in: temp.facilityIds } } });

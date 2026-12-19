@@ -59,7 +59,15 @@ describe("default roles", () => {
     it("give the Requester work-request view / create and My appointments with the own scope", () => {
         const requester = DEFAULT_ROLES.find((r) => r.name === "Requester")!;
         expect(requester.scope).toBe("own");
-        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "community.edit", "community.view", "my-inspections.view", "my-services.create", "my-services.view", "ratings.create", "work-requests.create", "work-requests.view"]);
+        expect([...requester.permissions].sort()).toEqual(["appointments.edit", "appointments.view", "bookings.create", "bookings.view", "community.edit", "community.view", "my-assistant.create", "my-assistant.view", "my-inspections.view", "my-privileges.create", "my-privileges.view", "my-services.create", "my-services.view", "ratings.create", "work-requests.create", "work-requests.view"]);
+    });
+
+    // Step 44: transcripts and WhatsApp are personal data
+    it("never give the Auditor assistant transcripts or WhatsApp, and give them to Partial Access Admin", () => {
+        const role = (name: string) => DEFAULT_ROLES.find((r) => r.name === name)!.permissions;
+        expect(role("Auditor").filter((p) => p.startsWith("whatsapp.") || p.startsWith("assistant-transcripts."))).toEqual([]);
+        expect(role("Auditor")).toEqual(expect.arrayContaining(["privileges.view", "classes.view", "assistant.view"]));
+        expect(role("Partial Access Admin")).toEqual(expect.arrayContaining(["privileges.edit", "classes.export", "assistant-transcripts.view", "whatsapp.edit"]));
     });
 
     // Step 43 (Resident Services + ratings): the Auditor never sees inspections (signatures, photos of homes)

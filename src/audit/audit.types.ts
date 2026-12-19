@@ -79,6 +79,16 @@ export const AUDIT_ENTITY = {
     service: "service", // Resident Services: the catalogue
     serviceRequest: "service-request",
     inspection: "inspection", // move-in / move-out forms
+    secret: "secret", // Step 44: a key of an external service was set / removed (never the value)
+    notificationSetting: "notification-setting", // a person's own notification choices and devices
+    privilegeTier: "privilege-tier",
+    privilegeCard: "privilege-card", // entityCode = PRV-000001
+    privilegePartner: "privilege-partner",
+    privilegeOffer: "privilege-offer", // also its redemptions
+    communityClass: "community-class", // also its dates, bookings and attendance
+    knowledge: "knowledge", // what the assistant may answer from
+    assistantConversation: "assistant-conversation", // opened transcripts (DOWNLOAD), hand-offs
+    whatsAppContact: "whatsapp-contact", // office replies, opened conversations
     auditLog: "audit-log", // exports of the log itself
     report: "report", // report exports (entityCode = the report key)
     history: "history", // unit / building history exports (entityCode = the unit number / building code)

@@ -18,6 +18,10 @@
  *          - "ratings"     → low-rating alert by email and its addresses (Step 43, core)
  *          - "services"    → block new service requests for units with overdue rent (Step 43, module "services")
  *          - "inspections" → move-in / move-out forms: checklist template, keys, email the signed form (Step 43, module "services")
+ *          - "notifications" → extra emails and the event reminder of the resident app (Step 44, core)
+ *          - "assistant"   → AI chat: on / off, provider, model, daily limit, tone, amounts allowed (Step 44, module "assistant")
+ *          - "whatsapp"    → provider, phone number id, notifications and template names (Step 44, module "whatsapp")
+ *          Keys of external services are NOT settings: src/secrets/ keeps them encrypted.
  *          Module keys are DATA here (no module code is imported) — CLAUDE.md §3.1.
  */
 import { z } from "zod";
@@ -280,6 +284,57 @@ const INSPECTIONS_DEFAULTS: z.infer<typeof inspectionsSchema> = {
     keys: ["Main door key", "Room keys", "Access card", "Parking remote"],
 };
 
+// ---------- "notifications" (Step 44, core) ----------
+
+const notificationsSchema = z.object({
+    emails: z.boolean(), // also send a notification by email to residents who chose email (and when WhatsApp can't deliver)
+    eventReminderHours: z.int("Whole number").min(1, "At least 1 hour").max(72, "At most 72 hours"),
+});
+
+// Emails off until the company switches them on: nobody gets a surprise email
+const NOTIFICATIONS_DEFAULTS: z.infer<typeof notificationsSchema> = { emails: false, eventReminderHours: 24 };
+
+// ---------- "assistant" (Step 44, module "assistant") ----------
+
+// Models the office may choose (ids of the Claude API)
+export const ASSISTANT_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] as const;
+
+const assistantSchema = z.object({
+    enabled: z.boolean(),
+    provider: z.enum(["anthropic", "fake"]), // fake = canned answers (development and tests)
+    model: z.enum(ASSISTANT_MODELS),
+    dailyLimit: z.int("Whole number").min(1, "At least 1").max(200, "At most 200"), // messages per resident and day
+    tone: z.string().trim().max(2000, "Maximum 2000 characters"), // "tone and extra rules", added to the fixed rules
+    showAmounts: z.boolean(), // may it tell a resident their own rent?
+});
+
+const ASSISTANT_DEFAULTS: z.infer<typeof assistantSchema> = { enabled: false, provider: "anthropic", model: "claude-haiku-5-5", dailyLimit: 30, tone: "", showAmounts: false };
+
+// ---------- "whatsapp" (Step 44, module "whatsapp") ----------
+
+const templateName = z.string().trim().max(512).regex(/^[a-z0-9_]*$/, "Small letters, numbers and _ only");
+
+const whatsappSchema = z.object({
+    enabled: z.boolean(),
+    provider: z.enum(["meta", "fake"]), // fake = /dev/whatsapp (development and tests)
+    phoneNumberId: z.string().trim().max(50).regex(/^\d*$/, "Digits only"),
+    displayNumber: z.string().trim().max(30), // shown to residents, "+974 44123456"
+    notifications: z.boolean(), // tell the requester about status changes on WhatsApp
+    // Approved template names of the WhatsApp Business account; "" = no message of this kind outside the 24-hour window
+    templates: z.object({ approved: templateName, converted: templateName, done: templateName, rejected: templateName }),
+    templateLanguage: z.string().trim().min(2).max(10),
+});
+
+const WHATSAPP_DEFAULTS: z.infer<typeof whatsappSchema> = {
+    enabled: false,
+    provider: "meta",
+    phoneNumberId: "",
+    displayNumber: "",
+    notifications: false,
+    templates: { approved: "", converted: "", done: "", rejected: "" },
+    templateLanguage: "en",
+};
+
 // ---------- Registry ----------
 
 // "module" = the sellable module a key belongs to (data, no module code): GET / PUT answer 403 without it
@@ -295,6 +350,9 @@ export const SETTINGS = {
     ratings: { schema: ratingsSchema, defaults: RATINGS_DEFAULTS, module: undefined },
     services: { schema: servicesSchema, defaults: SERVICES_DEFAULTS, module: "services" },
     inspections: { schema: inspectionsSchema, defaults: INSPECTIONS_DEFAULTS, module: "services" },
+    notifications: { schema: notificationsSchema, defaults: NOTIFICATIONS_DEFAULTS, module: undefined },
+    assistant: { schema: assistantSchema, defaults: ASSISTANT_DEFAULTS, module: "assistant" },
+    whatsapp: { schema: whatsappSchema, defaults: WHATSAPP_DEFAULTS, module: "whatsapp" },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

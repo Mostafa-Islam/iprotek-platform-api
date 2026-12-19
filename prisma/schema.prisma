@@ -85,6 +85,11 @@ model Company {
   // Logo on printed documents (Settings → General, Step 41): stored name in StorageService, PNG / JPG
   logoFile String?
 
+  // Resident app (Step 44): public key of the app's manifest, icon and WhatsApp webhook address (random: says nothing about the code)
+  brandKey    String  @unique @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  appColor    String? // "#1D4ED8"; null = iProtek blue
+  appIconFile String? // square PNG, 512 px (StorageService); null = the iProtek icon
+
   suspendedAt     DateTime?
   suspendedReason String?
   createdById     String? // platform user who created it (no relation: platform users may be removed)
@@ -126,6 +131,13 @@ model Company {
   // Core: ratings of finished jobs (Step 43)
   ratings     Rating[]
   ratingStaff RatingStaff[]
+
+  // Core: secrets of external services, notifications, push devices (Step 44)
+  secrets                 CompanySecret[]
+  notifications           Notification[]
+  notificationDeliveries  NotificationDelivery[]
+  notificationPreferences NotificationPreference[]
+  pushSubscriptions       PushSubscription[]
 
   // Maintenance module
   categories        Category[]
@@ -178,6 +190,28 @@ model Company {
   inspectionKeys       InspectionKey[]
   inspectionPhotos     InspectionPhoto[]
   inspectionSignatures InspectionSignature[]
+
+  // Privileges module (Step 44)
+  privilegeTiers    PrivilegeTier[]
+  privilegeCards    PrivilegeCard[]
+  privilegePartners PrivilegePartner[]
+  privilegeOffers   PrivilegeOffer[]
+  offerRedemptions  OfferRedemption[]
+  communityClasses  CommunityClass[]
+  classSessions     ClassSession[]
+  classBookings     ClassBooking[]
+
+  // Assistant module (Step 44)
+  knowledgeDocuments     KnowledgeDocument[]
+  knowledgeChunks        KnowledgeChunk[]
+  assistantConversations AssistantConversation[]
+  assistantMessages      AssistantMessage[]
+  assistantActions       AssistantAction[]
+  assistantUsage         AssistantUsage[]
+
+  // WhatsApp module (Step 44)
+  whatsAppContacts WhatsAppContact[]
+  whatsAppMessages WhatsAppMessage[]
 
   // Leasing & Contracts module (Step 38)
   leasableUnits        LeasableUnit[]
@@ -233,34 +267,38 @@ model Building {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  company          Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  levels           Level[]
-  units            Unit[]
-  admins           User[] // admins with access to this building ("assigned" scope)
-  residents        Resident[]
-  residentStays    ResidentStay[] // move-in / move-out history of its units
-  staff            Staff[]           @relation("StaffBuildings") // staff who work in this building
-  assets           Asset[]
-  workOrders       WorkOrder[]
-  workRequests     WorkRequest[]
-  ppmPlans         PpmPlan[]
-  stores           Store[] // store rooms in this building
-  appointments     Appointment[] // visits to its units (Step 35)
-  dlpPeriods       DlpPeriod[] // contractor defect liability periods (Step 36)
-  defects          Defect[]
-  facilities       Facility[]        @relation("FacilityBuilding") // shared facilities (Step 37)
-  facilityBookings FacilityBooking[] @relation("FacilityBookingBuilding")
-  facilityClosures FacilityClosure[] @relation("FacilityClosureBuilding") // building-wide closures
-  leaseEnquiries   LeaseEnquiry[] // leasing enquiries for this building (Step 38)
-  leaseOffers      LeaseOffer[]
-  contracts        Contract[] // tenant leases and owner management agreements
-  emailMessages    EmailMessage[] // emails about this building (Step 41)
-  ownerReports     OwnerReport[]
-  audienceTargets  AudienceTarget[] // announcements, newsletters, events for this building (Step 42)
-  ratings          Rating[] // Step 43
-  services         Service[]         @relation("ServiceBuildings") // services offered only in some buildings (Step 43)
-  serviceRequests  ServiceRequest[]
-  inspections      Inspection[]
+  company                Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  levels                 Level[]
+  units                  Unit[]
+  admins                 User[] // admins with access to this building ("assigned" scope)
+  residents              Resident[]
+  residentStays          ResidentStay[] // move-in / move-out history of its units
+  staff                  Staff[]                 @relation("StaffBuildings") // staff who work in this building
+  assets                 Asset[]
+  workOrders             WorkOrder[]
+  workRequests           WorkRequest[]
+  ppmPlans               PpmPlan[]
+  stores                 Store[] // store rooms in this building
+  appointments           Appointment[] // visits to its units (Step 35)
+  dlpPeriods             DlpPeriod[] // contractor defect liability periods (Step 36)
+  defects                Defect[]
+  facilities             Facility[]              @relation("FacilityBuilding") // shared facilities (Step 37)
+  facilityBookings       FacilityBooking[]       @relation("FacilityBookingBuilding")
+  facilityClosures       FacilityClosure[]       @relation("FacilityClosureBuilding") // building-wide closures
+  leaseEnquiries         LeaseEnquiry[] // leasing enquiries for this building (Step 38)
+  leaseOffers            LeaseOffer[]
+  contracts              Contract[] // tenant leases and owner management agreements
+  emailMessages          EmailMessage[] // emails about this building (Step 41)
+  ownerReports           OwnerReport[]
+  audienceTargets        AudienceTarget[] // announcements, newsletters, events for this building (Step 42)
+  ratings                Rating[] // Step 43
+  services               Service[]               @relation("ServiceBuildings") // services offered only in some buildings (Step 43)
+  serviceRequests        ServiceRequest[]
+  inspections            Inspection[]
+  privilegeTiers         PrivilegeTier[]         @relation("PrivilegeTierBuildings") // tiers given by themselves here (Step 44)
+  privilegeCards         PrivilegeCard[]
+  communityClasses       CommunityClass[]
+  assistantConversations AssistantConversation[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -335,6 +373,7 @@ model Unit {
   ratings          Rating[] // Step 43
   serviceRequests  ServiceRequest[]
   inspections      Inspection[] // move-in / move-out forms (Step 43)
+  communityClasses CommunityClass[] // classes held in this common area (Step 44)
 
   @@unique([buildingId, number])
   @@index([companyId])
@@ -388,31 +427,35 @@ model User {
   activationTokenHash String?       @unique // sha256 of the one-time link token
   activationExpiresAt DateTime?
   platformRole        PlatformRole? // only for iProtek staff (companyId null): Super Admin portal role
+  locale              String? // "en" | "ar": language of the resident app, push and WhatsApp; null = not chosen (English)
   createdAt           DateTime      @default(now())
   updatedAt           DateTime      @updatedAt
 
-  company              Company?            @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  role                 Role?               @relation(fields: [roleId], references: [id], onDelete: SetNull)
-  buildings            Building[] // building access (many-to-many, Prisma creates the join table)
-  staff                Staff? // optional: this login belongs to a staff member (no UI yet)
-  settingsUpdated      CompanySetting[] // settings this admin saved last
-  workOrdersCreated    WorkOrder[]         @relation("WorkOrderCreatedBy")
-  workOrdersClosed     WorkOrder[]         @relation("WorkOrderClosedBy")
-  workOrderActivity    WorkOrderActivity[]
-  resident             Resident?           @relation("ResidentLogin") // login of a resident (portal access)
-  workRequestsMade     WorkRequest[]       @relation("WorkRequestRequestedBy")
-  workRequestsReviewed WorkRequest[]       @relation("WorkRequestReviewedBy")
-  ppmPlansCreated      PpmPlan[]           @relation("PpmPlanCreatedBy")
-  ppmPlansPaused       PpmPlan[]           @relation("PpmPlanPausedBy")
-  workOrderTasksDone   WorkOrderTask[]     @relation("WorkOrderTaskDoneBy")
-  partMovements        PartMovement[] // stock movements this user made
-  workOrderPartsIssued WorkOrderPart[]     @relation("WorkOrderPartIssuedBy")
-  importJobs           ImportJob[] // bulk imports this user uploaded
-  supportSessions      SupportSession[] // companies this platform user entered
-  modulesUpdated       CompanyModule[] // subscriptions this platform user changed last
-  workOrderPhotos      WorkOrderPhoto[] // work-order photos this user uploaded
-  assetFiles           AssetFile[] // asset photos / documents this user uploaded
-  residentDocuments    ResidentDocument[] // resident documents this user uploaded
+  company                 Company?                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role                    Role?                    @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  buildings               Building[] // building access (many-to-many, Prisma creates the join table)
+  staff                   Staff? // optional: this login belongs to a staff member (no UI yet)
+  settingsUpdated         CompanySetting[] // settings this admin saved last
+  workOrdersCreated       WorkOrder[]              @relation("WorkOrderCreatedBy")
+  workOrdersClosed        WorkOrder[]              @relation("WorkOrderClosedBy")
+  workOrderActivity       WorkOrderActivity[]
+  resident                Resident?                @relation("ResidentLogin") // login of a resident (portal access)
+  workRequestsMade        WorkRequest[]            @relation("WorkRequestRequestedBy")
+  workRequestsReviewed    WorkRequest[]            @relation("WorkRequestReviewedBy")
+  ppmPlansCreated         PpmPlan[]                @relation("PpmPlanCreatedBy")
+  ppmPlansPaused          PpmPlan[]                @relation("PpmPlanPausedBy")
+  workOrderTasksDone      WorkOrderTask[]          @relation("WorkOrderTaskDoneBy")
+  partMovements           PartMovement[] // stock movements this user made
+  workOrderPartsIssued    WorkOrderPart[]          @relation("WorkOrderPartIssuedBy")
+  importJobs              ImportJob[] // bulk imports this user uploaded
+  supportSessions         SupportSession[] // companies this platform user entered
+  modulesUpdated          CompanyModule[] // subscriptions this platform user changed last
+  workOrderPhotos         WorkOrderPhoto[] // work-order photos this user uploaded
+  assetFiles              AssetFile[] // asset photos / documents this user uploaded
+  residentDocuments       ResidentDocument[] // resident documents this user uploaded
+  notifications           Notification[] // Step 44
+  notificationPreferences NotificationPreference[]
+  pushSubscriptions       PushSubscription[]
 
   @@index([companyId])
 }
@@ -466,20 +509,28 @@ model Resident {
   building Building @relation(fields: [buildingId], references: [id], onDelete: NoAction)
   unit     Unit     @relation(fields: [unitId], references: [id], onDelete: NoAction)
 
-  workOrdersRequested WorkOrder[] // work orders this resident asked for
-  workRequests        WorkRequest[] // work requests this resident sent
-  stays               ResidentStay[] // one row per stay in a unit (move-in → move-out)
-  documents           ResidentDocument[] // QID / passport / lease contract copies (Step 34)
-  appointments        Appointment[] // visits where this resident is the contact (Step 35)
-  facilityBookings    FacilityBooking[] // facility bookings made for this resident (Step 37)
-  contracts           Contract[] // tenant leases where this resident is the Master Tenant (Step 38)
-  announcementReads   AnnouncementRead[] // Step 42
-  newsletters         NewsletterRecipient[] // the "Messages" inbox
-  eventRsvps          EventRsvp[]
-  ratings             Rating[] // Step 43
-  serviceRequests     ServiceRequest[]
-  inspections         Inspection[] // move-in / move-out forms
-  user                User?                 @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
+  workOrdersRequested    WorkOrder[] // work orders this resident asked for
+  workRequests           WorkRequest[] // work requests this resident sent
+  stays                  ResidentStay[] // one row per stay in a unit (move-in → move-out)
+  documents              ResidentDocument[] // QID / passport / lease contract copies (Step 34)
+  appointments           Appointment[] // visits where this resident is the contact (Step 35)
+  facilityBookings       FacilityBooking[] // facility bookings made for this resident (Step 37)
+  contracts              Contract[] // tenant leases where this resident is the Master Tenant (Step 38)
+  announcementReads      AnnouncementRead[] // Step 42
+  newsletters            NewsletterRecipient[] // the "Messages" inbox
+  eventRsvps             EventRsvp[]
+  ratings                Rating[] // Step 43
+  serviceRequests        ServiceRequest[]
+  inspections            Inspection[] // move-in / move-out forms
+  notifications          Notification[] // Step 44
+  privilegeCards         PrivilegeCard[]
+  offerRedemptions       OfferRedemption[]
+  classBookings          ClassBooking[]
+  assistantConversations AssistantConversation[]
+  assistantActions       AssistantAction[]
+  assistantUsage         AssistantUsage[]
+  whatsAppContacts       WhatsAppContact[]
+  user                   User?                   @relation("ResidentLogin", fields: [userId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, email])
   @@index([companyId])
@@ -583,14 +634,15 @@ model Staff {
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
 
-  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  user            User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
-  buildings       Building[]       @relation("StaffBuildings") // where they work (many-to-many)
-  workOrders      WorkOrder[]      @relation("WorkOrderAssignees") // work orders assigned to them
-  workRequests    WorkRequest[] // work requests this staff member sent
-  ppmPlans        PpmPlan[]        @relation("PpmPlanAssignees") // PPM plans naming them
-  ratings         RatingStaff[] // ratings of jobs they did (Step 43)
-  serviceRequests ServiceRequest[] // service requests assigned to them
+  company          Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user             User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  buildings        Building[]        @relation("StaffBuildings") // where they work (many-to-many)
+  workOrders       WorkOrder[]       @relation("WorkOrderAssignees") // work orders assigned to them
+  workRequests     WorkRequest[] // work requests this staff member sent
+  ppmPlans         PpmPlan[]         @relation("PpmPlanAssignees") // PPM plans naming them
+  ratings          RatingStaff[] // ratings of jobs they did (Step 43)
+  serviceRequests  ServiceRequest[] // service requests assigned to them
+  whatsAppContacts WhatsAppContact[] // Step 44
 
   @@unique([companyId, employeeId])
   @@unique([companyId, email])
@@ -906,6 +958,20 @@ enum WorkRequestStatus {
   CANCELLED
 }
 
+// Step 44. ENQUIRY = a question for the office ("Talk to the office"), not a repair
+enum WorkRequestKind {
+  PROBLEM
+  ENQUIRY
+}
+
+// Where the request came from. Rows before Step 44 are PORTAL
+enum WorkRequestSource {
+  PORTAL // the form, by the requester
+  OFFICE // sent by the office for a resident
+  ASSISTANT // the AI chat, confirmed by the resident
+  WHATSAPP
+}
+
 // Work request = a problem reported by a requester (resident or staff with a login).
 // A reviewer approves / rejects it or converts it into ONE work order.
 model WorkRequest {
@@ -917,6 +983,8 @@ model WorkRequest {
   categoryId          String? // Category of type WORK_ORDER
   priority            WorkOrderPriority? // the requester's suggestion
   status              WorkRequestStatus  @default(SUBMITTED)
+  kind                WorkRequestKind    @default(PROBLEM)
+  source              WorkRequestSource  @default(PORTAL)
   buildingId          String
   levelId             String?
   unitId              String? // their unit or a common area
@@ -3783,4 +3851,645 @@ model DepositClaim {
   @@unique([sourceType, sourceId]) // an item is sent once
   @@index([companyId])
   @@index([contractId])
+}
+
+// ============================================================
+// Core: secrets, notifications, push (Step 44)
+// ============================================================
+
+// A key of an external service (Anthropic, WhatsApp). Written and read ONLY by SecretsService: AES-256-GCM with INTEGRATIONS_KEY.
+// The value never leaves the API; the browser only learns "set / not set / needs re-entry" (the .env key changed or is missing)
+model CompanySecret {
+  id            String   @id @default(uuid())
+  companyId     String
+  name          String // "assistant.apiKey", "whatsapp.accessToken"… (src/secrets/secret-names.ts)
+  cipherText    String // base64: iv + auth tag + data
+  updatedById   String? // no relation
+  updatedByName String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, name])
+}
+
+// One message for one person, written only by NotificationService in the caller's transaction. The row IS the in-app bell;
+// other channels are NotificationDelivery rows. Both languages are stored: the person may switch later
+model Notification {
+  id          String    @id @default(uuid())
+  companyId   String
+  userId      String? // null = a resident without a login (WhatsApp / email only)
+  residentId  String?
+  type        String // "request-status", "booking-decision"… (src/notifications/notification-types.ts)
+  title       String
+  body        String
+  titleAr     String?
+  bodyAr      String?
+  href        String? // page inside the app, e.g. /work-requests/<id>
+  relatedType String? // no relation, like EmailMessage
+  relatedId   String?
+  dedupeKey   String? // automatic ones: never twice ("event-reminder:<event>:<user>")
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  company    Company                @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user       User?                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  resident   Resident?              @relation(fields: [residentId], references: [id], onDelete: Cascade)
+  deliveries NotificationDelivery[]
+
+  @@unique([companyId, dedupeKey])
+  @@index([userId, readAt, createdAt])
+  @@index([residentId])
+  @@index([relatedType, relatedId])
+}
+
+enum NotificationChannel {
+  PUSH
+  WHATSAPP // sent by the whatsapp module, registered as a channel
+}
+
+enum NotificationDeliveryStatus {
+  QUEUED
+  SENT
+  SKIPPED // no device, no phone, module off…
+  FAILED
+}
+
+// Outbox of one channel (same idea as EmailMessage; emails keep their own outbox)
+model NotificationDelivery {
+  id             String                     @id @default(uuid())
+  companyId      String
+  notificationId String
+  channel        NotificationChannel
+  status         NotificationDeliveryStatus @default(QUEUED)
+  attempts       Int                        @default(0)
+  nextAttemptAt  DateTime?                  @default(now()) // null = finished
+  lastError      String?
+  sentAt         DateTime?
+  createdAt      DateTime                   @default(now())
+
+  company      Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@unique([notificationId, channel])
+  @@index([companyId])
+  @@index([status, nextAttemptAt]) // what the job picks up
+}
+
+// What a person wants to get. No row = the defaults of the type. The in-app bell is always on
+model NotificationPreference {
+  id        String   @id @default(uuid())
+  companyId String
+  userId    String
+  type      String
+  push      Boolean
+  whatsapp  Boolean
+  email     Boolean
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, type])
+  @@index([companyId])
+}
+
+// One browser / phone that agreed to push messages. Another user on the same device takes the endpoint over
+model PushSubscription {
+  id         String    @id @default(uuid())
+  companyId  String
+  userId     String
+  endpoint   String    @unique
+  p256dh     String
+  auth       String
+  device     String? // short text from the user agent, "Chrome on Android"
+  lastSentAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([userId])
+}
+
+// ============================================================
+// Privileges module (Step 44): cards, partners, offers (#26), classes
+// ============================================================
+
+// A card level. Who gets it by itself: every rule that is filled in must match (tier-rules.ts); the highest rank wins
+model PrivilegeTier {
+  id            String         @id @default(uuid())
+  companyId     String
+  name          String
+  nameAr        String?
+  color         String // "#C0C0C0"
+  benefits      String
+  rank          Int // higher = better
+  validMonths   Int            @default(12)
+  automatic     Boolean        @default(false) // false = given by hand only
+  autoTypes     ResidentType[] // empty = every type
+  autoMinRent   Decimal?       @db.Decimal(12, 2) // yearly rent of the lease, QAR; needs the leasing module
+  status        RecordStatus   @default(ACTIVE) // INACTIVE = no new cards
+  createdById   String? // no relation
+  createdByName String
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  company       Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  autoBuildings Building[]       @relation("PrivilegeTierBuildings") // none = every building
+  cards         PrivilegeCard[]
+  offers        PrivilegeOffer[] @relation("PrivilegeOfferTiers")
+  classes       CommunityClass[] @relation("CommunityClassTiers")
+
+  @@unique([companyId, name])
+  @@unique([companyId, rank])
+}
+
+enum PrivilegeCardSource {
+  AUTO
+  MANUAL // given by the office: the automatic rule never changes it
+}
+
+// A resident's card. The QR holds a signed token (card id + version), never the resident id. Expired = validUntil is past
+model PrivilegeCard {
+  id            String              @id @default(uuid())
+  companyId     String
+  code          String // PRV-000001 (unique per company)
+  tierId        String
+  residentId    String? // SetNull: redemptions keep their card
+  residentName  String // copies
+  unitNumber    String
+  buildingId    String? // data scope (SetNull)
+  source        PrivilegeCardSource
+  tokenVersion  Int                 @default(1) // +1 = every QR shown before stops working
+  validFrom     DateTime            @db.Date
+  validUntil    DateTime            @db.Date // last day included
+  endedAt       DateTime? // moved out, replaced or cancelled; null = the resident's current card
+  endReason     String?
+  createdById   String? // no relation; null = System
+  createdByName String
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  company     Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  tier        PrivilegeTier     @relation(fields: [tierId], references: [id], onDelete: NoAction)
+  resident    Resident?         @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  building    Building?         @relation(fields: [buildingId], references: [id], onDelete: SetNull)
+  redemptions OfferRedemption[]
+
+  @@unique([companyId, code])
+  // At most one current card per resident
+  @@unique([residentId], map: "PrivilegeCard_one_current", where: raw("\"endedAt\" IS NULL"))
+  @@index([tierId])
+  @@index([buildingId])
+  @@index([companyId, validUntil])
+}
+
+enum PartnerCategory {
+  DINING
+  SHOPPING
+  HEALTH
+  FITNESS
+  BEAUTY
+  ENTERTAINMENT
+  HOME_SERVICES
+  OTHER
+}
+
+// A merchant that gives offers to card holders. Its staff use /redeem/<token> without a login
+model PrivilegePartner {
+  id              String          @id @default(uuid())
+  companyId       String
+  code            String // PTR-0001 (unique per company)
+  name            String
+  nameAr          String?
+  category        PartnerCategory
+  logoStored      String? // StorageService
+  logoName        String?
+  logoMime        String?
+  contactName     String?
+  contactPhone    String?
+  contactEmail    String?
+  address         String?
+  startsOn        DateTime        @db.Date
+  endsOn          DateTime?       @db.Date // last day included; null = open
+  status          RecordStatus    @default(ACTIVE)
+  redeemTokenHash String?         @unique // sha256 of the link's token (shown once); a new link replaces it
+  redeemTokenAt   DateTime?
+  createdById     String? // no relation
+  createdByName   String
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  company     Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  offers      PrivilegeOffer[]
+  redemptions OfferRedemption[]
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+}
+
+model PrivilegeOffer {
+  id             String       @id @default(uuid())
+  companyId      String
+  partnerId      String
+  title          String
+  titleAr        String?
+  description    String
+  discountText   String // "20% off"
+  terms          String?
+  imageStored    String?
+  imageName      String?
+  imageMime      String?
+  startsOn       DateTime     @db.Date
+  endsOn         DateTime?    @db.Date // last day included
+  maxPerResident Int? // null = no limit. Counted after locking this row (offer-rules.ts)
+  status         RecordStatus @default(ACTIVE)
+  createdById    String? // no relation
+  createdByName  String
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  company     Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  partner     PrivilegePartner  @relation(fields: [partnerId], references: [id], onDelete: NoAction)
+  tiers       PrivilegeTier[]   @relation("PrivilegeOfferTiers") // none = every tier
+  redemptions OfferRedemption[]
+
+  @@index([companyId, status])
+  @@index([partnerId])
+}
+
+// One use of an offer at the partner. Never edited. A used offer / partner is deactivated, not deleted (NoAction)
+model OfferRedemption {
+  id         String   @id @default(uuid())
+  companyId  String
+  offerId    String
+  partnerId  String
+  cardId     String
+  residentId String? // the limit counts per resident, also over a replaced card
+  tierName   String // copy
+  requestKey String // made by the partner's page: pressing Confirm twice counts once
+  day        DateTime @db.Date // company time zone (reports)
+  createdAt  DateTime @default(now())
+
+  company  Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  offer    PrivilegeOffer   @relation(fields: [offerId], references: [id], onDelete: NoAction)
+  partner  PrivilegePartner @relation(fields: [partnerId], references: [id], onDelete: NoAction)
+  card     PrivilegeCard    @relation(fields: [cardId], references: [id], onDelete: NoAction)
+  resident Resident?        @relation(fields: [residentId], references: [id], onDelete: SetNull)
+
+  @@unique([partnerId, requestKey])
+  @@index([offerId, residentId])
+  @@index([companyId, day])
+  @@index([cardId])
+  @@index([residentId])
+}
+
+enum ClassKind {
+  GYM
+  YOGA
+  KIDS
+  SWIMMING
+  OTHER
+}
+
+enum ClassRepeat {
+  ONCE
+  WEEKLY
+}
+
+// A class with its timetable; the dates themselves are ClassSession rows, made when the class is saved
+model CommunityClass {
+  id              String       @id @default(uuid())
+  companyId       String
+  code            String // CLS-0001 (unique per company)
+  kind            ClassKind
+  title           String
+  titleAr         String?
+  description     String?
+  instructor      String?
+  buildingId      String? // only its residents; null = every building
+  placeUnitId     String? // a common area (Unit AREA); null = free text only
+  placeText       String // always filled: the free text, or a copy of the area's name
+  repeat          ClassRepeat
+  weekdays        Int[] // WEEKLY: 0 = Sunday … 6
+  startsOn        DateTime     @db.Date
+  endsOn          DateTime     @db.Date // ONCE: the same day
+  startTime       String // "18:00", company time zone
+  durationMinutes Int
+  capacity        Int
+  price           Decimal?     @db.Decimal(12, 2) // QAR, recorded only; null = free
+  cutoffHours     Int          @default(0) // residents book and cancel until N hours before the start
+  status          RecordStatus @default(ACTIVE)
+  createdById     String? // no relation
+  createdByName   String
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  // Building NoAction: SetNull would show the class to every building (UnitsService blocks the delete)
+  company   Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  building  Building?       @relation(fields: [buildingId], references: [id], onDelete: NoAction)
+  placeUnit Unit?           @relation(fields: [placeUnitId], references: [id], onDelete: SetNull)
+  tiers     PrivilegeTier[] @relation("CommunityClassTiers") // none = every resident, also without a card
+  sessions  ClassSession[]
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@index([buildingId])
+  @@index([placeUnitId])
+}
+
+model ClassSession {
+  id              String    @id @default(uuid())
+  companyId       String
+  classId         String
+  startsAt        DateTime
+  endsAt          DateTime
+  day             DateTime  @db.Date // local day of startsAt
+  capacity        Int // seats — checked after locking this row (class-rules.ts)
+  cancelledAt     DateTime?
+  cancelledByName String?
+  cancelReason    String? // shown to residents
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  company  Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  class    CommunityClass @relation(fields: [classId], references: [id], onDelete: Cascade)
+  bookings ClassBooking[]
+
+  @@unique([classId, startsAt])
+  @@index([companyId, day])
+}
+
+enum ClassBookingStatus {
+  BOOKED
+  WAITLISTED // promoted by itself, first come first served, when a seat gets free
+  CANCELLED
+}
+
+model ClassBooking {
+  id            String             @id @default(uuid())
+  companyId     String
+  sessionId     String
+  residentId    String? // SetNull: the attendance history stays
+  residentName  String // copies at booking time
+  unitNumber    String
+  buildingName  String
+  status        ClassBookingStatus
+  queuedAt      DateTime           @default(now()) // order of the waitlist
+  promotedAt    DateTime?
+  attended      Boolean? // null = not marked
+  price         Decimal?           @db.Decimal(12, 2) // copy
+  createdById   String? // no relation
+  createdByName String
+  cancelledAt   DateTime? // null = active
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  // Session NoAction: a class with bookings is deactivated, not deleted
+  company  Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  session  ClassSession @relation(fields: [sessionId], references: [id], onDelete: NoAction)
+  resident Resident?    @relation(fields: [residentId], references: [id], onDelete: SetNull)
+
+  // One active booking per resident and session
+  @@unique([sessionId, residentId], map: "ClassBooking_one_active", where: raw("\"cancelledAt\" IS NULL"))
+  @@index([sessionId, status, queuedAt])
+  @@index([companyId])
+  @@index([residentId])
+}
+
+// ============================================================
+// Assistant module (Step 44): AI chat for residents (#23)
+// ============================================================
+
+enum KnowledgeKind {
+  FAQ // title = the question, content = the answer
+  FILE // content = the text taken out of the uploaded file
+}
+
+// What the assistant may answer from. It is DATA for the model, never instructions (assistant-prompt.ts)
+model KnowledgeDocument {
+  id            String        @id @default(uuid())
+  companyId     String
+  kind          KnowledgeKind
+  title         String
+  content       String
+  fileName      String?
+  storedName    String?
+  mimeType      String? // application/pdf | text/plain
+  size          Int?
+  status        RecordStatus  @default(ACTIVE) // INACTIVE = not used for answers
+  createdById   String? // no relation
+  createdByName String
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  company Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  chunks  KnowledgeChunk[]
+
+  @@index([companyId, status])
+}
+
+// A searchable piece of a document (PostgreSQL text search at query time, no index column)
+model KnowledgeChunk {
+  id         String @id @default(uuid())
+  companyId  String
+  documentId String
+  position   Int
+  text       String
+
+  company  Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  document KnowledgeDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, position])
+  @@index([companyId])
+}
+
+enum AssistantChannel {
+  APP
+  WHATSAPP
+}
+
+// A chat of one resident. Personal data: the office reads it only with assistant-transcripts.view, every opening is audited
+model AssistantConversation {
+  id              String           @id @default(uuid())
+  companyId       String
+  channel         AssistantChannel
+  residentId      String? // SetNull
+  residentName    String // copy
+  buildingId      String? // data scope (SetNull)
+  handedOffAt     DateTime? // "Talk to the office"
+  workRequestId   String? // the enquiry made by the hand-off; no relation (maintenance table)
+  workRequestCode String?
+  lastMessageAt   DateTime         @default(now())
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  company  Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  resident Resident?          @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  building Building?          @relation(fields: [buildingId], references: [id], onDelete: SetNull)
+  messages AssistantMessage[]
+  actions  AssistantAction[]
+
+  @@index([companyId, lastMessageAt])
+  @@index([residentId, lastMessageAt])
+  @@index([buildingId])
+}
+
+enum AssistantRole {
+  RESIDENT
+  ASSISTANT
+  SYSTEM // "Request WR-000012 created", "The office will answer you"
+}
+
+model AssistantMessage {
+  id              String        @id @default(uuid())
+  companyId       String
+  conversationId  String
+  role            AssistantRole
+  text            String
+  model           String? // ASSISTANT only, like the numbers below (usage page)
+  inputTokens     Int           @default(0)
+  outputTokens    Int           @default(0)
+  cacheReadTokens Int           @default(0)
+  toolsUsed       String[]
+  failed          Boolean       @default(false) // the provider failed or refused: a fixed text was shown
+  createdAt       DateTime      @default(now())
+
+  company      Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversation AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@index([companyId, createdAt])
+}
+
+enum AssistantActionStatus {
+  PENDING
+  RUNNING // claimed by one Confirm: pressing twice runs it once
+  DONE
+  DECLINED
+  EXPIRED
+  FAILED
+}
+
+// Something the assistant PREPARED. Only the server runs it, after the same resident confirmed it in the same conversation within
+// 15 minutes (action-rules.ts). The confirm card shows "details", built by the server — never the model's own wording
+model AssistantAction {
+  id             String                @id @default(uuid())
+  companyId      String
+  conversationId String
+  residentId     String
+  tool           String // "create_work_request", "book_facility"… (src/resident-tools/)
+  payload        Json // the checked input
+  details        Json // [{ label, value }] for the confirm card
+  status         AssistantActionStatus @default(PENDING)
+  expiresAt      DateTime
+  decidedAt      DateTime?
+  resultId       String? // no relation
+  resultCode     String? // WR-000012
+  error          String?
+  createdAt      DateTime              @default(now())
+
+  company      Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversation AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  resident     Resident              @relation(fields: [residentId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, status])
+  @@index([companyId])
+  @@index([residentId])
+}
+
+// Messages of one resident on one day: the daily limit (a conditional update, so parallel messages can't pass it)
+model AssistantUsage {
+  id         String   @id @default(uuid())
+  companyId  String
+  residentId String
+  day        DateTime @db.Date // company time zone
+  messages   Int      @default(0)
+
+  company  Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  resident Resident @relation(fields: [residentId], references: [id], onDelete: Cascade)
+
+  @@unique([residentId, day])
+  @@index([companyId, day])
+}
+
+// ============================================================
+// WhatsApp module (Step 44): messages → work requests (#28)
+// ============================================================
+
+// One phone number that wrote to the company, with the state of its conversation (conversation-rules.ts)
+model WhatsAppContact {
+  id            String    @id @default(uuid())
+  companyId     String
+  phone         String // "+97455123456", digits without spaces (phone-match.ts)
+  profileName   String? // what WhatsApp sent; not trusted
+  residentId    String? // who it is now (SetNull); checked again on every message
+  staffId       String?
+  state         String    @default("IDLE")
+  stateData     Json      @default("{}") // the answers so far
+  stateAt       DateTime  @default(now()) // an old half-finished conversation starts again
+  lastInboundAt DateTime? // free text is allowed for 24 hours after it, then only templates
+  needsReply    Boolean   @default(false) // asked for the office
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  company  Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  resident Resident?         @relation(fields: [residentId], references: [id], onDelete: SetNull)
+  staff    Staff?            @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  messages WhatsAppMessage[]
+
+  @@unique([companyId, phone])
+  @@index([companyId, needsReply])
+  @@index([residentId])
+  @@index([staffId])
+}
+
+enum WhatsAppDirection {
+  IN
+  OUT
+}
+
+enum WhatsAppMessageStatus {
+  RECEIVED // IN: waits for the job
+  PROCESSED // IN
+  QUEUED // OUT: waits for the job
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+// Every message in and out (the log and the outbox). metaId is unique: the same webhook twice = one message
+model WhatsAppMessage {
+  id              String                @id @default(uuid())
+  companyId       String
+  contactId       String
+  direction       WhatsAppDirection
+  metaId          String? // WhatsApp's message id; null until an outgoing one is accepted
+  kind            String // "text", "image", "button", "template", "other"
+  body            String
+  payload         Json? // IN: button / media id · OUT: buttons or template name and values
+  mediaStored     String? // StorageService
+  mediaMime       String?
+  status          WhatsAppMessageStatus
+  attempts        Int                   @default(0)
+  nextAttemptAt   DateTime?             @default(now()) // null = finished
+  error           String?
+  workRequestId   String? // the request it made; no relation (maintenance table)
+  workRequestCode String?
+  sentById        String? // office reply; no relation
+  sentByName      String?
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  company Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contact WhatsAppContact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, metaId])
+  @@index([contactId, createdAt])
+  @@index([status, nextAttemptAt]) // what the job picks up
 }

@@ -85,6 +85,23 @@ export const PERMISSION_FEATURES: Record<string, Record<string, readonly string[
         inspections: ["view", "create", "edit", "approve"],
         "my-inspections": ["view"],
     },
+    // Privileges (Step 44). privileges = tiers, cards, partners, offers, redemptions: create / edit / delete, edit = also give, cancel
+    // and renew cards and make a new partner link, export = the reports · classes: edit = also attendees, attendance, cancel a date,
+    // export = the attendee list. Residents use "my-privileges": view = card, offers, classes, create = book / cancel a seat.
+    privileges: {
+        privileges: CRUD,
+        classes: CRUD,
+        "my-privileges": ["view", "create"],
+    },
+    // Assistant (Step 44): the AI chat. assistant: view = knowledge, usage numbers, edit = knowledge · assistant-transcripts = read the
+    // residents' conversations (personal data, every opening is audited). Residents use "my-assistant": create = write a message.
+    assistant: {
+        assistant: ["view", "edit"],
+        "assistant-transcripts": ["view"],
+        "my-assistant": ["view", "create"],
+    },
+    // WhatsApp (Step 44): the inbox and the message log (personal data); edit = reply as the office
+    whatsapp: { whatsapp: ["view", "edit"] },
     reports: { reports: ["view", "export"] },
     audit: { "audit-log": ["view", "export"] },
     settings: {
@@ -112,6 +129,9 @@ export const PERSONAL_DATA_PERMISSIONS: readonly string[] = [
     "inspections.create",
     "inspections.edit",
     "inspections.approve",
+    "assistant-transcripts.view", // Step 44: what residents wrote to the assistant
+    "whatsapp.view", // Step 44: phone numbers and messages
+    "whatsapp.edit",
 ];
 
 // "*" (everything) or a name from the list

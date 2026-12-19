@@ -14,9 +14,10 @@ import { DataScopeService } from "../../../auth/data-scope.js";
 import { dateText } from "../../../common/date-text.js";
 import { EmailRegistry } from "../../../email/email-registry.js";
 import { inSendingHours } from "../../../email/email-rules.js";
-import { EmailService } from "../../../email/email.service.js";
+import { EmailService, type NewEmail } from "../../../email/email.service.js";
 import { rentNoticeEmail } from "../../../email/templates/rent-notice.js";
 import type { Prisma } from "../../../generated/prisma/client.js";
+import { NotificationService } from "../../../notifications/notification.service.js";
 import { PrismaService } from "../../../prisma/prisma.service.js";
 import { SettingsService } from "../../../settings/settings.service.js";
 import { SubscriptionsService } from "../../../subscriptions/subscriptions.service.js";
@@ -36,6 +37,7 @@ const LEASE_SELECT = {
     id: true,
     companyId: true,
     code: true,
+    residentId: true,
     buildingId: true,
     building: { select: { name: true } },
     resident: { select: { name: true, email: true } },
@@ -66,6 +68,7 @@ export class RentNoticesService implements OnModuleInit {
         private readonly emails: EmailService,
         private readonly registry: EmailRegistry,
         private readonly rent: RentService, // company name and phone
+        private readonly notifications: NotificationService, // core (Step 44)
     ) { }
 
     onModuleInit() {
@@ -170,7 +173,7 @@ export class RentNoticesService implements OnModuleInit {
             if (!to) return false;
 
             const notice = await tx.rentNotice.create({ data: { companyId: i.companyId, contractId: i.contractId, installmentId: i.id, stage, balance: balanceOf(i), toEmail: to.email }, select: { id: true } });
-            await this.emails.queue(tx, {
+            const email: NewEmail = {
                 companyId: i.companyId,
                 buildingId: lease.buildingId,
                 type: "rent-notice",
@@ -191,6 +194,16 @@ export class RentNoticesService implements OnModuleInit {
                 dedupeKey: `rent-notice:${i.id}:${stage}`,
                 places: lease.units.map((u) => ({ buildingId: lease.buildingId, unitId: u.unit.id })),
                 createdBy: null,
+            };
+            // Bell and push for the Master Tenant too (Step 44). No amount: a locked phone shows it to everybody
+            await this.notifications.notify(tx, {
+                companyId: i.companyId,
+                type: "rent-overdue",
+                to: lease.residentId ? { residentId: lease.residentId } : null,
+                text: { title: "Rent is overdue", body: `The rent due on ${dateText(plain(i.dueDate)!)} isn't paid yet. The email has the details.`, titleAr: "الإيجار متأخر", bodyAr: `لم يُسدد الإيجار المستحق في ${dateText(plain(i.dueDate)!)} بعد. التفاصيل في البريد الإلكتروني.` },
+                related: { type: RELATED, id: notice.id },
+                dedupeKey: `rent-notice:${i.id}:${stage}`,
+                email,
             });
             return true;
         });
@@ -203,7 +216,7 @@ export class RentNoticesService implements OnModuleInit {
         const resident = c.residentId ? await tx.resident.findUnique({ where: { id: c.residentId }, select: LEASE_SELECT.resident.select }) : null;
         const tenantParty = c.tenantPartyId ? await tx.leaseParty.findUnique({ where: { id: c.tenantPartyId }, select: LEASE_SELECT.tenantParty.select }) : null;
         const units = await tx.contractUnit.findMany({ where: { contractId: id }, select: LEASE_SELECT.units.select });
-        return { id: c.id, companyId: c.companyId, code: c.code, buildingId: c.buildingId, building, resident, tenantParty, units };
+        return { id: c.id, companyId: c.companyId, code: c.code, buildingId: c.buildingId, residentId: c.residentId, building, resident, tenantParty, units };
     }
 
     // Asked by the outbox just before sending

@@ -21,6 +21,7 @@ import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
 import { removeInspections } from "./inspection-cleanup.js";
+import { removeCards } from "./step44-cleanup.js";
 
 type Event = { id: string; type: string; at: string; code?: string | null; cost?: number | null };
 
@@ -85,6 +86,7 @@ describe("Unit / building history (e2e)", () => {
         await removeInspections(prisma, { stayIds: temp.stayIds });
         await prisma.residentStay.deleteMany({ where: { id: { in: temp.stayIds } } });
         await prisma.auditLog.deleteMany({ where: { id: { in: temp.auditIds } } });
+        if (temp.residentId) await removeCards(prisma, [temp.residentId]);
         if (temp.residentId) await prisma.resident.deleteMany({ where: { id: temp.residentId } });
         if (temp.workOrderId) await prisma.workOrder.delete({ where: { id: temp.workOrderId } });
         await prisma.staff.deleteMany({ where: { id: temp.staffId } });

@@ -38,6 +38,9 @@ const LIST_SELECT = {
     _count: { select: { users: true, buildings: true } },
 } satisfies Prisma.CompanySelect;
 
+// Also read by the Assistant module (assistant-chat.service.ts PLATFORM_KEY_SETTING): the Super Admin portal imports no module code
+const ASSISTANT_KEY_SETTING = "platform.assistant";
+
 @Injectable()
 export class CompaniesService {
     constructor(
@@ -113,6 +116,7 @@ export class CompaniesService {
         return {
             ...profile,
             timeZone: general.timezone,
+            assistantKeyAllowed: await this.assistantKeyAllowed(id),
             modules: SELLABLE_MODULES.map((m) => {
                 const row = modules.find((r) => r.module === m.key);
                 return {
@@ -241,6 +245,25 @@ export class CompaniesService {
 
     // Turn a sellable module on / off, with optional dates and notes. Off keeps every record and the role
     // permissions; on again restores them.
+    // May this company's assistant answer with iProtek's own API key when it has none? (Step 44). Kept apart from the settings registry:
+    // the company can neither see nor change it
+    async setAssistantKey(platformUserId: string, id: string, allowed: boolean) {
+        const company = await this.findCompany(id);
+        const before = await this.assistantKeyAllowed(id);
+        if (before !== allowed) {
+            await this.prisma.$transaction(async (tx) => {
+                await tx.companySetting.upsert({ where: { companyId_key: { companyId: id, key: ASSISTANT_KEY_SETTING } }, create: { companyId: id, key: ASSISTANT_KEY_SETTING, value: { allowed }, updatedById: platformUserId }, update: { value: { allowed }, updatedById: platformUserId } });
+                await this.audit.log(tx, { companyId: id, action: "UPDATE", entityType: AUDIT_ENTITY.company, entityId: id, entityCode: company.code, summary: `iProtek's AI key is ${allowed ? "allowed" : "not allowed"} for the assistant`, changes: { assistantPlatformAccess: { from: before, to: allowed } } });
+            });
+        }
+        return this.findOne(id);
+    }
+
+    private async assistantKeyAllowed(companyId: string): Promise<boolean> {
+        const row = await this.prisma.companySetting.findUnique({ where: { companyId_key: { companyId, key: ASSISTANT_KEY_SETTING } }, select: { value: true } });
+        return (row?.value as { allowed?: boolean } | undefined)?.allowed === true;
+    }
+
     async setModule(platformUserId: string, id: string, module: string, dto: ModuleDto) {
         const company = await this.findCompany(id);
         this.assertSellable([module], dto.enabled);

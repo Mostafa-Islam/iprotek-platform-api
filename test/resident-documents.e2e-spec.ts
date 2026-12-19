@@ -21,6 +21,7 @@ import { AppModule } from "../src/app.module.js";
 import { StorageService } from "../src/common/storage/storage.service.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
 import { removeInspections } from "./inspection-cleanup.js";
+import { removeCards } from "./step44-cleanup.js";
 import { SettingsService } from "../src/settings/settings.service.js";
 
 // Tiny files with real magic bytes (the API never trusts the name or the MIME type)
@@ -103,6 +104,7 @@ describe("Resident documents (e2e)", () => {
         const docs = await prisma.residentDocument.findMany({ where: { residentId }, select: { storedName: true } });
         await storage.removeQuietly(docs.map((d) => d.storedName));
         temp.stayIds.push(...(await prisma.residentStay.findMany({ where: { residentId }, select: { id: true } })).map((s) => s.id));
+        if (residentId) await removeCards(prisma, [residentId]);
         await prisma.resident.deleteMany({ where: { id: residentId } }); // documents cascade
         await removeInspections(prisma, { stayIds: temp.stayIds });
         await prisma.residentStay.deleteMany({ where: { id: { in: temp.stayIds } } });

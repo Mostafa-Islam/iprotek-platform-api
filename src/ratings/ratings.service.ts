@@ -19,6 +19,7 @@ import { EmailService } from "../email/email.service.js";
 import { lowRatingEmail } from "../email/templates/low-rating.js";
 import type { Prisma } from "../generated/prisma/client.js";
 import { ModuleLinks } from "../module-links/module-links.js";
+import { NotificationService } from "../notifications/notification.service.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { SettingsService } from "../settings/settings.service.js";
 import { SubscriptionsService } from "../subscriptions/subscriptions.service.js";
@@ -84,6 +85,9 @@ export function ratingListWhere(filter: Partial<RatingFilterDto>): Prisma.Rating
     ];
 }
 
+// The alert is an email to an office address: no login, so no bell or push text
+const NO_TEXT = { title: "", body: "", titleAr: "", bodyAr: "" };
+
 @Injectable()
 export class RatingsService {
     constructor(
@@ -94,7 +98,8 @@ export class RatingsService {
         private readonly subscriptions: SubscriptionsService,
         private readonly registry: RatingRegistry, // what the modules let residents rate
         private readonly links: ModuleLinks, // a new work request, when the company has maintenance
-        private readonly email: EmailService,
+        private readonly email: EmailService, // is sending switched on?
+        private readonly notifications: NotificationService, // the alert goes through it (Step 44; the email is the same)
     ) { }
 
     // ---------- Residents (ratings.create) ----------
@@ -165,7 +170,7 @@ export class RatingsService {
                         select: { id: true },
                     });
                     if (job.staff.length) await tx.ratingStaff.createMany({ data: job.staff.map((s) => ({ companyId: me.companyId, ratingId: rating.id, staffId: s.id, staffName: s.name })) });
-                    if (alert) await this.email.queueMany(tx, [{ ...alert, companyId: me.companyId, related: { type: "rating", id: rating.id } }]);
+                    if (alert) await this.notifications.notifyMany(tx, [{ companyId: me.companyId, type: "low-rating", to: null, text: NO_TEXT, email: { ...alert, companyId: me.companyId, related: { type: "rating", id: rating.id } } }]);
                     await this.audit.log(tx, {
                         action: "CREATE",
                         entityType: AUDIT_ENTITY.rating,

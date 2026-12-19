@@ -7,12 +7,12 @@
  *          - free = not dismissed and not used by a settlement that isn't rejected (freeClaimWhere, the ONE rule)
  *          - dismiss (rent.edit, reason): the office decided not to deduct it
  */
-import { ConflictException, Injectable, NotFoundException, type OnModuleInit } from "@nestjs/common";
+import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { AuditService } from "../../audit/audit.service.js";
 import { AUDIT_ENTITY } from "../../audit/audit.types.js";
 import { DataScopeService } from "../../auth/data-scope.js";
 import type { Prisma } from "../../generated/prisma/client.js";
-import { ModuleLinks, type DeductionProposal, type LeasingLink } from "../../module-links/module-links.js";
+import type { DeductionProposal } from "../../module-links/module-links.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { contractScopeFilter } from "../leasing-scope.js";
 import type { ReasonDto } from "../leasing.schema.js";
@@ -24,17 +24,12 @@ type Tx = Prisma.TransactionClient;
 export const freeClaimWhere: Prisma.DepositClaimWhereInput = { dismissedAt: null, deductions: { none: { settlement: { is: { status: { not: "REJECTED" } } } } } };
 
 @Injectable()
-export class DepositClaimsService implements LeasingLink, OnModuleInit {
+export class DepositClaimsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly audit: AuditService,
         private readonly scopes: DataScopeService,
-        private readonly links: ModuleLinks,
     ) { }
-
-    onModuleInit() {
-        this.links.register("leasing", this);
-    }
 
     async proposeDeduction(tx: Tx, p: DeductionProposal) {
         const lease = p.residentId

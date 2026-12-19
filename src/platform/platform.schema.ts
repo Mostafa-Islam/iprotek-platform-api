@@ -52,6 +52,9 @@ const profile = z.object({
 export const updateCompanySchema = profile.superRefine((d, ctx) => checkPhone(d.phone, ctx));
 
 // One module in the create form / PUT …/modules/:module ("YYYY-MM-DD" dates; expiry = last day included)
+// PUT /platform/companies/:id/assistant-key (Step 44)
+export const assistantKeySchema = z.object({ allowed: z.boolean() });
+
 export const moduleSchema = z
     .object({
         enabled: z.boolean(),

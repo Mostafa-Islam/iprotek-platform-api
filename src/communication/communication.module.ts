@@ -26,9 +26,14 @@ import { NewsletterJob } from "./newsletters/newsletter.job.js";
 import { NewslettersController } from "./newsletters/newsletters.controller.js";
 import { NewslettersService } from "./newsletters/newsletters.service.js";
 
+import { ResidentToolsModule } from "../resident-tools/resident-tools.module.js";
+import { NotificationsModule } from "../notifications/notifications.module.js";
+import { CommunityToolsService } from "./links/community-tools.service.js";
+import { CommunityNoticesService } from "./notices/community-notices.service.js";
+
 @Module({
-    imports: [AuthModule, SettingsModule, SubscriptionsModule, StorageModule, EmailModule],
+    imports: [AuthModule, SettingsModule, SubscriptionsModule, StorageModule, EmailModule, ResidentToolsModule, NotificationsModule],
     controllers: [AudienceController, AnnouncementsController, NewslettersController, EventsController, MyCommunityController],
-    providers: [CommunicationContext, AudienceService, AnnouncementsService, NewslettersService, NewsletterSenderService, NewsletterJob, EventsService, MyCommunityService],
+    providers: [CommunicationContext, AudienceService, AnnouncementsService, NewslettersService, NewsletterSenderService, NewsletterJob, EventsService, MyCommunityService, CommunityToolsService, CommunityNoticesService],
 })
 export class CommunicationModule { }

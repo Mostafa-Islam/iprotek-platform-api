@@ -6,7 +6,7 @@
  *          findBuilding, assertNumbersFree, assertNoResidents, refreshOccupancy,
  *          assertPlace, assertNoAssets, assertNoWorkOrders, assertNoPpmPlans, assertNoStores and assertNoDlp
  *          (Maintenance module tables, read only), assertNoFacilities (Facility Booking tables, read only — Step 37),
- *          assertNoServices (Resident Services tables, read only — Step 43),
+ *          assertNoServices (Resident Services tables, read only — Step 43), assertNoClasses (Privileges, read only — Step 44),
  *          assertNoLeasing (Leasing tables, read only — Step 38; no module code is imported, CLAUDE.md §3.1-3).
  *          create / findBuilding / assertNumbersFree / assertPlace take an optional `db` (a caller's transaction,
  *          used by bulk import — src/common/db.ts).
@@ -311,6 +311,12 @@ export class UnitsService {
         const requests = await this.prisma.serviceRequest.count({ where: { unit: { is: units } } });
         const forms = await this.prisma.inspection.count({ where: { unit: { is: units } } });
         if (requests + forms > 0) throw new ConflictException(`${requests} service request(s) and ${forms} move-in / move-out form(s) belong here — they are kept as history, so this place can't be deleted`);
+    }
+
+    // A class of one building would be shown to every building without it (Step 44)
+    async assertNoClasses(buildingId: string) {
+        const classes = await this.prisma.communityClass.findMany({ where: { buildingId }, select: { code: true }, orderBy: { code: "asc" } });
+        if (classes.length > 0) throw new ConflictException(`${classes.length} class(es) belong to this building (${listNumbers(classes.map((c) => c.code), 3)}) — delete them or change their building first`);
     }
 
     async assertNoDlp(defects: Prisma.DefectWhereInput, periods: Prisma.DlpPeriodWhereInput) {

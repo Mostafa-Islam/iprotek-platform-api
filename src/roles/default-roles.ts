@@ -17,6 +17,8 @@
  *            and the Email log (email-log.*, Step 41 — personal data, never the Auditor)
  *          - Resident Services (Step 43): Partial Access Admin everything; Technician the service requests assigned to them; Requester
  *            "My Services", "My Forms" and rating finished jobs; the Auditor never sees inspections (personal data)
+ *          - Step 44: Partial Access Admin everything of Privileges, Assistant (incl. transcripts) and WhatsApp; Requester the residents'
+ *            side (my-privileges.*, my-assistant.*); the Auditor no transcripts and no WhatsApp (personal data)
  *          Names come from src/auth/permission-list.ts (default-roles.spec.ts checks it).
  *          "own" = work orders assigned to my staff record / work requests I sent (src/auth/data-scope.ts).
  */
@@ -60,6 +62,9 @@ export const DEFAULT_ROLES: DefaultRole[] = [
             ...modulePermissions("leasing"), // Leasing & Contracts (Step 38): leasing.* + contract-documents.*
             ...modulePermissions("communication"), // Communication (Step 42): announcements, newsletters, events (+ community.*, harmless: not a resident → empty)
             ...modulePermissions("services"), // Resident Services (Step 43): catalogue, requests, inspections (+ my-*, harmless: not a resident → empty)
+            ...modulePermissions("privileges"), // Step 44 (+ my-privileges.* / my-assistant.*, harmless: not a resident → empty)
+            ...modulePermissions("assistant"),
+            ...modulePermissions("whatsapp"),
             "reports.view",
             "reports.export",
         ],
@@ -86,7 +91,7 @@ export const DEFAULT_ROLES: DefaultRole[] = [
         description: "Residents and others who report problems: sends work requests and sees only their own",
         scope: "own",
         locked: false,
-        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create", "community.view", "community.edit", "my-services.view", "my-services.create", "my-inspections.view", "ratings.create"],
+        permissions: ["work-requests.view", "work-requests.create", "appointments.view", "appointments.edit", "bookings.view", "bookings.create", "community.view", "community.edit", "my-services.view", "my-services.create", "my-inspections.view", "ratings.create", "my-privileges.view", "my-privileges.create", "my-assistant.view", "my-assistant.create"],
     },
 ];
 

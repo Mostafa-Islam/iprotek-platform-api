@@ -8,6 +8,7 @@
  *          PATCH  /platform/companies/:id                                   → edit profile              (platform.companies.edit)
  *          PATCH  /platform/companies/:id/status                            → suspend / activate        (platform.companies.suspend)
  *          PUT    /platform/companies/:id/modules/:module                   → subscription of a module  (platform.companies.modules)
+ *          PUT    /platform/companies/:id/assistant-key {allowed}           → may use iProtek's AI key  (platform.companies.modules)
  *          POST   /platform/companies/:id/admins/:userId/activation-link    → new link (pending admin)  (platform.companies.edit)
  *          POST   /platform/companies/:id/support-sessions                  → "Enter company"           (platform.companies.enter)
  *          GET    /platform/companies/:id/support-log                       → support visits + requests (platform.companies.view)
@@ -21,6 +22,7 @@ import { PlatformRoute, RequirePlatformPermission } from "../auth/portal.decorat
 import { ZodValidationPipe } from "../common/zod-validation.pipe.js";
 import { CompaniesService } from "./companies.service.js";
 import {
+    assistantKeySchema,
     companyFilterSchema,
     companyStatusSchema,
     createCompanySchema,
@@ -93,6 +95,12 @@ export class PlatformController {
         @Body(new ZodValidationPipe(moduleSchema)) dto: ModuleDto,
     ) {
         return this.companies.setModule(user.sub, id, module, dto);
+    }
+
+    @RequirePlatformPermission("platform.companies.modules")
+    @Put("companies/:id/assistant-key")
+    setAssistantKey(@CurrentUser() user: JwtPayload, @Param("id", ParseUUIDPipe) id: string, @Body(new ZodValidationPipe(assistantKeySchema)) dto: { allowed: boolean }) {
+        return this.companies.setAssistantKey(user.sub, id, dto.allowed);
     }
 
     @RequirePlatformPermission("platform.companies.edit")

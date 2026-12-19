@@ -14,6 +14,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import type { AuditService } from "../../audit/audit.service.js";
 import type { Actor, DataScope, DataScopeService } from "../../auth/data-scope.js";
 import type { UnitRestrictionsService } from "../../locations/restrictions/unit-restrictions.service.js";
+import type { NotificationService } from "../../notifications/notification.service.js";
 import type { PrismaService } from "../../prisma/prisma.service.js";
 import type { SettingsService } from "../../settings/settings.service.js";
 import type { FacilitiesService } from "../facilities/facilities.service.js";
@@ -111,6 +112,7 @@ function setup(scope: DataScope = { kind: "all" }, permissions = ["*"]) {
         { actor: vi.fn(async () => actor) } as unknown as DataScopeService,
         audit as unknown as AuditService,
         restrictions as unknown as UnitRestrictionsService,
+        { notify: vi.fn(async () => undefined) } as unknown as NotificationService,
     );
     return { service, prisma, audit, facilities, restrictions };
 }

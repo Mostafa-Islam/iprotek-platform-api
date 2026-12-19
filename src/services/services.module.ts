@@ -14,6 +14,9 @@ import { HistoryModule } from "../history/history.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { ModuleLinksModule } from "../module-links/module-links.module.js";
 import { RatingsModule } from "../ratings/ratings.module.js";
+import { NotificationsModule } from "../notifications/notifications.module.js";
+import { ResidentToolsModule } from "../resident-tools/resident-tools.module.js";
+import { ServiceToolsService } from "./links/service-tools.service.js";
 import { ResidentsModule } from "../residents/residents.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
@@ -28,8 +31,8 @@ import { ServiceRequestsController } from "./requests/service-requests.controlle
 import { ServiceRequestsService } from "./requests/service-requests.service.js";
 
 @Module({
-    imports: [LocationsModule, ResidentsModule, SettingsModule, SubscriptionsModule, AuthModule, StorageModule, EmailModule, HistoryModule, RatingsModule, ModuleLinksModule],
+    imports: [LocationsModule, ResidentsModule, SettingsModule, SubscriptionsModule, AuthModule, StorageModule, EmailModule, HistoryModule, RatingsModule, ModuleLinksModule, ResidentToolsModule, NotificationsModule],
     controllers: [CatalogueController, ServiceRequestsController, MyServicesController, InspectionsController, MyInspectionsController, ServiceDashboardController],
-    providers: [CatalogueService, ServiceRequestsService, InspectionsService, ServiceDashboardService, ServiceHistorySource],
+    providers: [CatalogueService, ServiceRequestsService, InspectionsService, ServiceDashboardService, ServiceHistorySource, ServiceToolsService],
 })
 export class ServicesModule { }

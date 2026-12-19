@@ -58,6 +58,8 @@
  *          Resident Services (Step 43, seedServices): the "services" module for IMS; 4 services, requests in every state (one of the
  *          resident login is done and waits for a rating, one today for Rajesh), ratings (one low), an open move-in form ready to sign
  *          and an open move-out form.
+ *          Resident experience (Step 44): prisma/seed-resident-experience.ts — privilege cards & classes, AI assistant and WhatsApp, both with
+ *          the DEMO provider (no network, no real account).
  */
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -97,6 +99,7 @@ import { SETTINGS, type SettingKey } from "../src/settings/settings.registry.js"
 import type { SettingsService } from "../src/settings/settings.service.js";
 import type { SubscriptionsService } from "../src/subscriptions/subscriptions.service.js";
 import type { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeSeedFiles, seedResidentExperience } from "./seed-resident-experience.js";
 // Same connection setup as PrismaService
 const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }),
@@ -433,6 +436,13 @@ async function main() {
     // units, roles, users, staff, categories, parts, stores, vendors, modules, support visits)
     for (const code of ["TNT-0001", DEMO_COMPANY.code]) {
         const where = { company: { code } };
+        // Privileges (Step 44): redemptions → cards → tiers, offers → partners, seats → dates are NoAction; the rest goes with the company
+        await removeSeedFiles(prisma, code);
+        await prisma.offerRedemption.deleteMany({ where });
+        await prisma.privilegeOffer.deleteMany({ where });
+        await prisma.privilegeCard.deleteMany({ where });
+        await prisma.classBooking.deleteMany({ where });
+        await prisma.communityClass.deleteMany({ where });
         await prisma.partMovement.deleteMany({ where });
         await prisma.workRequest.deleteMany({ where });
         // Owner reports and rent notices (Step 41) point to contracts / installments (NoAction); emails go with the company
@@ -599,6 +609,7 @@ async function main() {
     const owner = await seedOwnerBilling(company.id);
     const community = await seedCommunication(company.id, resident);
     const services = await seedServices(company.id, resident);
+    const extra = await seedResidentExperience(prisma, company.id, resident);
 
     console.log(
         `Seeded ${company.name}: ${BUILDINGS.length} buildings, ${unitCount} units, ` +
@@ -619,6 +630,10 @@ async function main() {
     console.log(`Owner billing (Step 40): ${owner.invoices} owner invoices, ${owner.remittances} remittance, ${owner.commissions} commissions, ${owner.blocked} unit(s) blocked for overdue rent`);
     console.log(`Communication (Step 42): ${community.announcements} announcements, ${community.newsletters} newsletters (1 sent to ${community.recipients} residents), ${community.events} events, ${community.answers} answers`);
     console.log(`Resident Services (Step 43): ${services.services} services, ${services.requests} service requests, ${services.ratings} ratings (1 low, waiting for the office), ${services.forms} open move-in / move-out forms`);
+    console.log(
+        `Resident experience (Step 44): ${extra.tiers} card tiers, ${extra.cards} cards, ${extra.partners} partners with ${extra.offers} offers (${extra.redemptions} uses), ${extra.classes} weekly classes (${extra.seats} seats taken), ` +
+            `${extra.documents} assistant documents, ${extra.contacts} WhatsApp conversations (+${extra.requests} work requests) — assistant and WhatsApp use the demo provider`,
+    );
     console.log(`Logins: admin@ims.qa / Admin@123 · rajesh.kumar@ims.qa / Tech@1234 · ${resident.email} / Resident@123 (resident, Requester)`);
 
     // ---------- Super Admin portal ----------

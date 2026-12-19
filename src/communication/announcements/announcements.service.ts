@@ -16,6 +16,7 @@ import { StorageService } from "../../common/storage/storage.service.js";
 import { withSavedUploads, type UploadedFile } from "../../common/storage/uploads.js";
 import type { AuditAction, Prisma } from "../../generated/prisma/client.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
+import { CommunityNoticesService } from "../notices/community-notices.service.js";
 import type { AudienceShape } from "../audience/audience-rules.js";
 import { AUDIENCE_SELECT, audienceLabel, audiencePlaces, audienceScope, AudienceService, countPeople, toAudience, type Person } from "../audience/audience.service.js";
 import { checkCover, CommunicationContext, plainDate, toDateCol } from "../communication-context.js";
@@ -95,6 +96,7 @@ export class AnnouncementsService {
         private readonly audit: AuditService,
         private readonly audiences: AudienceService,
         private readonly context: CommunicationContext,
+        private readonly notices: CommunityNoticesService, // important ones are told at once (Step 44)
     ) { }
 
     // ---------- Reads ----------
@@ -167,7 +169,8 @@ export class AnnouncementsService {
         await this.prisma.$transaction(async (tx) => {
             await this.claim(tx, a, { status: "PUBLISHED", publishedAt: new Date(), publishedById: actor.userId, publishedByName: actor.name });
             await this.log(tx, id, a.audience, "STATUS_CHANGE", `Published announcement "${a.title}" for ${audienceLabel(a.audience)}`, { status: { from: "DRAFT", to: "PUBLISHED" } });
-        });
+            await this.notices.announcementStarted(tx, id, today); // important + starts today → told at once (Step 44)
+        }, { timeout: 60_000 });
         return { ok: true };
     }
 

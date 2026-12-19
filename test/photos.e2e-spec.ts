@@ -21,6 +21,7 @@ import { AppModule } from "../src/app.module.js";
 import type { Prisma } from "../src/generated/prisma/client.js";
 import { StorageService } from "../src/common/storage/storage.service.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeNotices } from "./step44-cleanup.js";
 
 // Tiny files with real magic bytes (the API never trusts the name or the MIME type)
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -124,6 +125,7 @@ describe("Photos and files (e2e)", () => {
             ...(await prisma.assetFile.findMany({ where: { assetId: { in: assets } }, select: { storedName: true } })),
         ];
         await storage.removeQuietly(files.map((f) => f.storedName));
+        await removeNotices(prisma, requests);
         await prisma.workRequest.deleteMany({ where: { id: { in: requests } } });
         await prisma.workOrder.deleteMany({ where: { id: { in: workOrders } } });
         await prisma.asset.deleteMany({ where: { id: { in: assets } } });

@@ -3,11 +3,16 @@
  * Purpose: How one module asks another one for something (CORE, Step 43) without importing it — same idea as HistoryRegistry: a
  *          module registers what it offers when it starts; the asker gets null when the company doesn't have that module.
  *          - maintenance offers: the vendor list, the work-order categories, a new work order, a new work request
- *          - leasing offers: a proposed deposit deduction (no money moves: it is a suggested line of the settlement)
+ *          - leasing offers: a proposed deposit deduction (no money moves: it is a suggested line of the settlement), the yearly rent of
+ *            residents' active leases (Step 44: card tiers)
+ *          - facilities offers: the open bookings of a common area (Step 44: clash warning of classes)
+ *          - assistant offers: an answer to a resident's message (Step 44: WhatsApp)
  *          The offering module applies its OWN rules, permissions and audit rows.
  */
 import { Injectable } from "@nestjs/common";
 import type { Prisma } from "../generated/prisma/client.js";
+import type { Detail } from "../resident-tools/resident-tools.js";
+import type { ResidentHome } from "../residents/resident-home.js";
 import { SubscriptionsService } from "../subscriptions/subscriptions.service.js";
 
 type Tx = Prisma.TransactionClient;
@@ -24,6 +29,11 @@ export type NewWorkRequest = LinkPlace & {
     description: string;
     resident: { id: string; name: string; userId: string | null } | null;
     requesterName: string; // when the resident's record is gone
+    // Step 44 (defaults: the office, a problem)
+    source?: "OFFICE" | "ASSISTANT" | "WHATSAPP";
+    kind?: "PROBLEM" | "ENQUIRY";
+    staff?: { id: string; userId: string | null }; // a staff member reported it (WhatsApp) instead of a resident
+    photo?: { fileName: string; storedName: string; mimeType: string; size: number }; // already stored and checked
 };
 
 export interface MaintenanceLink {
@@ -50,9 +60,37 @@ export type DeductionProposal = {
 export interface LeasingLink {
     // The tenant's lease of this unit must hold a deposit that isn't settled (409). Writes its own audit row
     proposeDeduction(tx: Tx, input: DeductionProposal): Promise<{ id: string; contractCode: string }>;
+    // Resident id → QAR per year of their active lease(s); nobody without one
+    yearlyRents(companyId: string, residentIds: string[], tx?: Tx): Promise<Map<string, number>>;
 }
 
-type Links = { maintenance: MaintenanceLink; leasing: LeasingLink };
+export type AreaBooking = { code: string; facilityName: string; startsAt: Date; endsAt: Date };
+
+export interface FacilitiesLink {
+    // Open bookings of the facility in this common area that overlap one of the windows
+    bookingsAt(companyCode: string, areaUnitId: string, windows: { startsAt: Date; endsAt: Date }[]): Promise<AreaBooking[]>;
+}
+
+// A resident's message from another channel (WhatsApp, Step 44). homes = matched by the SERVER from the phone number
+export type AssistantAsk = {
+    companyCode: string;
+    homes: ResidentHome[];
+    userId: string | null;
+    permissions: string[] | null;
+    locale: "en" | "ar";
+    text: string;
+    photo?: { fileName: string; storedName: string; mimeType: string; size: number };
+};
+export type AssistantReply = { conversationId: string | null; text: string; action: { id: string; tool: string; details: Detail[] } | null };
+
+export interface AssistantLink {
+    ready(companyCode: string): Promise<boolean>; // switched on and set up
+    answer(input: AssistantAsk): Promise<AssistantReply>;
+    // Runs a prepared action after the resident confirmed it (same checks as in the app)
+    confirm(input: Omit<AssistantAsk, "text">, conversationId: string, actionId: string): Promise<{ code: string; text: string }>;
+}
+
+type Links = { maintenance: MaintenanceLink; leasing: LeasingLink; facilities: FacilitiesLink; assistant: AssistantLink };
 
 @Injectable()
 export class ModuleLinks {

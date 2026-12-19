@@ -23,6 +23,7 @@ import { checkUploads, withSavedUploads, type UploadedFile } from "../../common/
 import type { Prisma, Service, ServiceActorType, ServiceRequestEventType, ServiceRequestStatus } from "../../generated/prisma/client.js";
 import { UnitRestrictionsService } from "../../locations/restrictions/unit-restrictions.service.js";
 import { ModuleLinks } from "../../module-links/module-links.js";
+import { NotificationService, type NoticeText } from "../../notifications/notification.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { RatingRegistry, type RateableJob, type RatingJobs } from "../../ratings/rating-registry.js";
 import { SettingsService } from "../../settings/settings.service.js";
@@ -84,6 +85,18 @@ const toMine = (r: Row, now: Date) => ({
 
 type Order = { service: Service; home: Omit<Home, "unitNumber" | "buildingName"> & { unitNumber: string }; dto: MyOrderDto; officeNotes: string | null; by: By; clock: ServiceClock };
 
+// What the resident hears (Step 44); null = nothing (the work has started)
+function stepText(service: string, to: ServiceRequestStatus, note: string | null): NoticeText | null {
+    const why = note ? `: ${note}` : "";
+    const same = (title: string, titleAr: string, body: string, bodyAr = body): NoticeText => ({ title, titleAr, body, bodyAr });
+    if (to === "APPROVED") return same("Service approved", "تمت الموافقة على الخدمة", service);
+    if (to === "REJECTED") return same("Service not approved", "لم تتم الموافقة على الخدمة", `${service}${why}`);
+    if (to === "SCHEDULED") return same("Service planned", "تم تحديد موعد الخدمة", `${service} — ${note} will come`, `${service} — سيحضر ${note}`);
+    if (to === "DONE") return same("Service done", "اكتملت الخدمة", `${service}. Please tell us how it was.`, `${service}. يسعدنا أن تخبرنا برأيك.`);
+    if (to === "CANCELLED") return same("Service cancelled by the office", "ألغى المكتب الخدمة", `${service}${why}`);
+    return null;
+}
+
 @Injectable()
 export class ServiceRequestsService implements RatingJobs, OnModuleInit {
     readonly source = "SERVICE_REQUEST" as const;
@@ -99,6 +112,7 @@ export class ServiceRequestsService implements RatingJobs, OnModuleInit {
         private readonly restrictions: UnitRestrictionsService, // core: overdue rent
         private readonly links: ModuleLinks, // core: the vendors of Asset & Maintenance
         private readonly ratings: RatingRegistry, // core: this module's jobs can be rated
+        private readonly notifications: NotificationService, // core: the resident hears about each step (Step 44)
     ) { }
 
     onModuleInit() {
@@ -469,6 +483,11 @@ export class ServiceRequestsService implements RatingJobs, OnModuleInit {
                 status: { from: current.status, to },
                 ...(to === "SCHEDULED" ? { assignee: { from: current.assigneeName, to: note } } : {}),
             });
+            const text = stepText(current.serviceName, to, note);
+            if (text && current.residentId) {
+                // Assigned to somebody else = told again (the name is in the key)
+                await this.notifications.notify(tx, { companyId: current.companyId, type: "service-status", to: { residentId: current.residentId }, text, href: "/my-services", related: { type: "ServiceRequest", id }, dedupeKey: `service:${id}:${to}${to === "SCHEDULED" ? `:${note}` : ""}` });
+            }
         });
         return { ok: true };
     }

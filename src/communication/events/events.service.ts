@@ -21,6 +21,7 @@ import { localToInstant } from "../../common/time-zone.js";
 import { EmailService, type NewEmail } from "../../email/email.service.js";
 import { eventCancelledEmail } from "../../email/templates/event-cancelled.js";
 import type { AuditAction, Prisma } from "../../generated/prisma/client.js";
+import { NotificationService } from "../../notifications/notification.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import type { ReportResult } from "../../reports/report.types.js";
 import { buildReportWorkbook } from "../../reports/reports-xlsx.js";
@@ -109,6 +110,7 @@ export class EventsService {
         private readonly emails: EmailService,
         private readonly audiences: AudienceService,
         private readonly context: CommunicationContext,
+        private readonly notifications: NotificationService, // core (Step 44)
     ) { }
 
     // ---------- Reads ----------
@@ -263,7 +265,20 @@ export class EventsService {
                               : [],
                       )
                     : [];
-                if (emails.length) await this.emails.queueMany(tx, emails);
+                // Everybody who was going: bell and push (Step 44); the email exactly as before, with the company's own switch
+                await this.notifications.notifyMany(
+                    tx,
+                    going.map(({ resident: r }) => ({
+                        companyId: e.companyId,
+                        type: "event-cancelled" as const,
+                        to: { residentId: r.id },
+                        text: { title: `Cancelled: ${e.title}`, body: `${instantText(e.startsAt, company.tz)}: ${reason}`, titleAr: `أُلغيت: ${e.title}`, bodyAr: `${instantText(e.startsAt, company.tz)}: ${reason}` },
+                        href: "/my-events",
+                        related: { type: "CommunityEvent", id },
+                        dedupeKey: `event-cancelled:${id}:${r.id}`,
+                        email: emails.find((m) => m.dedupeKey === `event-cancelled:${id}:${r.id}`),
+                    })),
+                );
                 await this.log(tx, id, e.audience, "STATUS_CHANGE", `Cancelled event "${e.title}": ${reason} (${going.length} going, ${emails.length} told by email)`, { status: { from: "PUBLISHED", to: "CANCELLED" } });
                 return { ok: true, going: going.length, notified: emails.length };
             },

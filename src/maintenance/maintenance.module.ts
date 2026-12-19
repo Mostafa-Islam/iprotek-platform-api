@@ -16,6 +16,9 @@ import { HistoryModule } from "../history/history.module.js";
 import { ImportModule } from "../import/import.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { ModuleLinksModule } from "../module-links/module-links.module.js";
+import { NotificationsModule } from "../notifications/notifications.module.js";
+import { ResidentToolsModule } from "../resident-tools/resident-tools.module.js";
+import { RequestToolsService } from "./links/request-tools.service.js";
 import { RatingsModule } from "../ratings/ratings.module.js";
 import { SettingsModule } from "../settings/settings.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
@@ -62,7 +65,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
     // SubscriptionsModule = the PPM scheduler skips companies without this module
     // ModuleLinksModule + RatingsModule (core, Step 43) = what other modules may ask, and which work orders can be rated
     // HistoryModule = unit / building history (this module registers its source there)
-    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule, ModuleLinksModule, RatingsModule],
+    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, ImportModule, SubscriptionsModule, HistoryModule, ModuleLinksModule, RatingsModule, ResidentToolsModule, NotificationsModule],
     controllers: [CategoriesController, AssetsController, WorkOrdersController, WorkRequestsController, PpmController, VendorsController, StoresController, PartsController, ReportsController, MaintenanceDashboardController, AppointmentsController, MyAppointmentsController, DlpPeriodsController, DefectsController],
     providers: [
         CategoriesService,
@@ -90,6 +93,7 @@ import { WorkRequestsService } from "./work-requests/work-requests.service.js";
         // Unit / building history (Step 31): work orders, PPM, requests, assets, parts
         MaintenanceHistorySource,
         MaintenanceLinksService, // registers itself in ModuleLinks and RatingRegistry (Step 43)
+        RequestToolsService, // what residents' chats may ask and prepare (Step 44)
     ],
 })
 export class MaintenanceModule { }

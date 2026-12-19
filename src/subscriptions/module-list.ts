@@ -22,6 +22,9 @@ export const SELLABLE_MODULES = [
     { key: "leasing", label: "Leasing & Contracts", built: true },
     { key: "communication", label: "Communication", built: true }, // Step 42 — no company used it before, so no data step
     { key: "services", label: "Resident Services", built: true }, // Step 43 — no company used it before, so no data step
+    { key: "privileges", label: "Privileges & Classes", built: true }, // Step 44 — new, so no data step (also the two below)
+    { key: "assistant", label: "AI Assistant", built: true },
+    { key: "whatsapp", label: "WhatsApp", built: true },
 ] as const;
 
 export type SellableModule = (typeof SELLABLE_MODULES)[number]["key"];

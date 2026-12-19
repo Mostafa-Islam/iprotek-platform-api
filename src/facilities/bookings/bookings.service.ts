@@ -26,6 +26,7 @@ import { actorCan, DataScopeService, type Actor, type DataScope } from "../../au
 import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { addDays, zonedMidnight } from "../../common/time-zone.js";
 import { UnitRestrictionsService } from "../../locations/restrictions/unit-restrictions.service.js";
+import { NotificationService } from "../../notifications/notification.service.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { facilityRules, FacilitiesService, type VisibleFacility } from "../facilities/facilities.service.js";
 import type { AvailabilityDto } from "../facilities/facility.schema.js";
@@ -98,6 +99,7 @@ const CURRENT_SELECT = {
     endsAt: true,
     updatedAt: true,
     unitId: true,
+    residentId: true,
     residentName: true,
     closureFlag: true,
     facility: { select: { id: true, code: true, name: true, buildingId: true, unitId: true, cancelCutoffHours: true } },
@@ -157,6 +159,7 @@ export class BookingsService {
         private readonly scopes: DataScopeService, // core: data scope
         private readonly audit: AuditService, // core audit log
         private readonly restrictions: UnitRestrictionsService, // core: "bookings blocked" (by hand / rent overdue)
+        private readonly notifications: NotificationService, // core: the resident hears the decision (Step 44)
     ) { }
 
     // ---------- Read (office) ----------
@@ -266,6 +269,7 @@ export class BookingsService {
             await this.claim(tx, current, { status: "CONFIRMED", decidedById: by.id, decidedByName: by.name, decidedAt: new Date() });
             await this.event(tx, current, "APPROVED", by, dto.note || null);
             await this.auditRow(tx, current, "STATUS_CHANGE", `${current.code}: approved ${current.facility.name} ${windowLabel(current, clock.tz)} for ${current.residentName}`, { status: { from: "REQUESTED", to: "CONFIRMED" } });
+            await this.tellResident(tx, current, "CONFIRMED", clock.tz, null);
         });
         return { ok: true };
     }
@@ -590,8 +594,21 @@ export class BookingsService {
             await this.auditRow(tx, current, action, `${current.code}: ${verb} ${current.facility.name} ${windowLabel(current, clock.tz)} of ${current.residentName}${note ? ` — ${note}` : ""}`, {
                 status: { from: current.status, to },
             });
+            if (to === "REJECTED" || to === "CANCELLED") await this.tellResident(tx, current, to, clock.tz, note);
         });
         return { ok: true };
+    }
+
+    // The office decided → the resident is told (core notifications, same transaction)
+    private async tellResident(tx: Tx, b: Current, to: "CONFIRMED" | "REJECTED" | "CANCELLED", tz: string, reason: string | null) {
+        if (!b.residentId) return;
+        const when = `${b.facility.name}, ${windowLabel(b, tz)}`;
+        const text = {
+            CONFIRMED: { title: "Booking approved", body: when, titleAr: "تمت الموافقة على الحجز", bodyAr: when },
+            REJECTED: { title: "Booking not approved", body: `${when}${reason ? `: ${reason}` : ""}`, titleAr: "لم تتم الموافقة على الحجز", bodyAr: `${when}${reason ? `: ${reason}` : ""}` },
+            CANCELLED: { title: "Booking cancelled by the office", body: `${when}${reason ? `: ${reason}` : ""}`, titleAr: "ألغى المكتب الحجز", bodyAr: `${when}${reason ? `: ${reason}` : ""}` },
+        }[to];
+        await this.notifications.notify(tx, { companyId: b.companyId, type: "booking-decision", to: { residentId: b.residentId }, text, href: "/my-bookings", related: { type: "FacilityBooking", id: b.id }, dedupeKey: `booking:${b.id}:${to}` });
     }
 
     // The grid of 1–7 days from "from" (default today): cells + (office) the bookings of each day

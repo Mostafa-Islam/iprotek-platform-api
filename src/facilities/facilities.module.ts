@@ -29,10 +29,16 @@ import { FacilityPhotosService } from "./facilities/facility-photos.service.js";
 import { UnitBlocksController } from "./unit-blocks/unit-blocks.controller.js";
 import { UnitBlocksService } from "./unit-blocks/unit-blocks.service.js";
 
+import { ModuleLinksModule } from "../module-links/module-links.module.js";
+import { FacilityLinksService } from "./links/facility-links.service.js";
+import { FacilityToolsService } from "./links/facility-tools.service.js";
+import { NotificationsModule } from "../notifications/notifications.module.js";
+import { ResidentToolsModule } from "../resident-tools/resident-tools.module.js";
+
 @Module({
-    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, HistoryModule],
+    imports: [LocationsModule, SettingsModule, AuthModule, StorageModule, HistoryModule, ModuleLinksModule, ResidentToolsModule, NotificationsModule],
     controllers: [FacilitiesController, BookingsController, MyBookingsController, ClosuresController, UnitBlocksController, FacilityReportsController, FacilityDashboardController],
-    providers: [
+    providers: [FacilityLinksService, FacilityToolsService, 
         FacilitiesService,
         FacilityPhotosService,
         BookingsService,

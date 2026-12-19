@@ -16,6 +16,7 @@ import request from "supertest";
 import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeCards } from "./step44-cleanup.js";
 
 describe("Qatar rules in the API schemas (e2e)", () => {
     let app: INestApplication<App>;
@@ -72,6 +73,7 @@ describe("Qatar rules in the API schemas (e2e)", () => {
     afterAll(async () => {
         // ONLY the records this test made, by id (never by name — other e2e files use the same database)
         await prisma.staff.deleteMany({ where: { id: { in: made["/staff"] } } });
+        await removeCards(prisma, made["/residents"]);
         await prisma.resident.deleteMany({ where: { id: { in: made["/residents"] } } });
         await prisma.user.deleteMany({ where: { id: { in: made["/admins"] } } });
         await prisma.vendor.deleteMany({ where: { id: { in: made["/vendors"] } } });

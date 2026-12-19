@@ -48,6 +48,8 @@ import { nextCode, withCodeRetry } from "../../common/codes.js";
 import { zonedMidnight } from "../../common/time-zone.js";
 import { UnitsService } from "../../locations/units/units.service.js";
 import { StorageService } from "../../common/storage/storage.service.js";
+import { NotificationService } from "../../notifications/notification.service.js";
+import { requestNotice } from "../work-requests/request-notice.js";
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { workOrderScopeFilter } from "./work-order-scope.js";
 import type { SettingValue } from "../../settings/settings.registry.js";
@@ -213,6 +215,7 @@ export class WorkOrdersService {
         private readonly audit: AuditService, // core audit log
         private readonly storage: StorageService, // core: photo files (removed after a delete)
         private readonly appointments: AppointmentsService, // same module: tenant visits (Step 35)
+        private readonly notifications: NotificationService, // core: "the work is done" to the requester (Step 44)
     ) { }
 
     // ---------- Read ----------
@@ -536,8 +539,14 @@ export class WorkOrdersService {
             if (to === "CANCELLED") await this.returnAllParts(tx, current, actor);
             // In progress → asset Under Maintenance; nothing busy left → asset Active again (PPM: every listed asset)
             await this.logAssetChanges(tx, id, await this.assets.refreshStatus(tx, [current.assetId, ...current.ppmAssets.map((a) => a.id)]));
+            // It came from a work request → the person who sent it hears that it is done
+            if (to === "COMPLETED") {
+                const request = await tx.workRequest.findFirst({ where: { workOrderId: id }, select: { id: true, companyId: true, requestNumber: true, title: true, requesterResidentId: true, requestedById: true } });
+                const notice = request && requestNotice(request, "done");
+                if (notice) await this.notifications.notify(tx, notice);
+            }
         });
-        // TODO (notifications): notifyRequesterOnUpdates, notifyRequesterOnComplete, notifyOnClosedUpdates, notifyDueBefore
+        // TODO (notifications): notifyRequesterOnUpdates, notifyRequesterOnComplete (the settings), notifyOnClosedUpdates, notifyDueBefore
         return { ok: true };
     }
 

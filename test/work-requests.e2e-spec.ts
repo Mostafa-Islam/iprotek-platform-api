@@ -15,6 +15,7 @@ import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { StorageService } from "../src/common/storage/storage.service.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeNotices } from "./step44-cleanup.js";
 
 describe("Work requests (e2e)", () => {
     let app: INestApplication<App>;
@@ -66,6 +67,7 @@ describe("Work requests (e2e)", () => {
         const photos = await prisma.workRequestPhoto.findMany({ where: { workRequestId: { in: createdRequests } }, select: { storedName: true } });
         const storage = app.get(StorageService);
         await Promise.all(photos.map((p) => storage.remove(p.storedName)));
+        await removeNotices(prisma, createdRequests);
         await prisma.workRequest.deleteMany({ where: { id: { in: createdRequests } } });
         await prisma.workOrder.deleteMany({ where: { id: { in: createdWorkOrders } } });
         await app.close();

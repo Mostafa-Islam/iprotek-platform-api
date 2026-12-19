@@ -24,6 +24,10 @@ import { StorageModule } from "../common/storage/storage.module.js";
 import { EmailModule } from "../email/email.module.js";
 import { LocationsModule } from "../locations/locations.module.js";
 import { ModuleLinksModule } from "../module-links/module-links.module.js";
+import { LeaseToolsService } from "./links/lease-tools.service.js";
+import { LeasingLinksService } from "./links/leasing-links.service.js";
+import { NotificationsModule } from "../notifications/notifications.module.js";
+import { ResidentToolsModule } from "../resident-tools/resident-tools.module.js";
 import { SubscriptionsModule } from "../subscriptions/subscriptions.module.js";
 import { ResidentsModule } from "../residents/residents.module.js";
 import { HistoryModule } from "../history/history.module.js";
@@ -75,7 +79,7 @@ import { LeasableUnitsService } from "./units/leasable-units.service.js";
 import { LeasingController } from "./units/leasing.controller.js";
 
 @Module({
-    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule, EmailModule, ModuleLinksModule],
+    imports: [LocationsModule, SubscriptionsModule, ResidentsModule, SettingsModule, AuthModule, StorageModule, HistoryModule, EmailModule, ModuleLinksModule, ResidentToolsModule, NotificationsModule],
     controllers: [
         LeasingController,
         PartiesController,
@@ -96,7 +100,9 @@ import { LeasingController } from "./units/leasing.controller.js";
         MonthlyReportsController, // Step 41
     ],
     providers: [
-        DepositClaimsService, // Step 43: deductions proposed by other modules (registers itself in ModuleLinks)
+        DepositClaimsService, // Step 43: deductions proposed by other modules
+        LeaseToolsService, // what residents' chats may ask (Step 44)
+        LeasingLinksService, // registers itself in ModuleLinks (deductions, yearly rent)
         LeasableUnitsService,
         PartiesService,
         EnquiriesService,

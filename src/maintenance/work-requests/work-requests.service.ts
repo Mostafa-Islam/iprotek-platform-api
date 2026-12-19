@@ -39,6 +39,8 @@ import type { WorkOrderDto } from "../work-orders/work-order.schema.js";
 import { WorkOrdersService } from "../work-orders/work-orders.service.js";
 import type { DefectFromRequestDto } from "../defects/defect.schema.js";
 import { DefectsService } from "../defects/defects.service.js";
+import { NotificationService } from "../../notifications/notification.service.js";
+import { requestNotice, type RequestStep } from "./request-notice.js";
 import { canMoveRequest, requestMoveError } from "./work-request-status.js";
 import { MAX_PHOTO_BYTES, MAX_PHOTOS, type WorkRequestDto, type WorkRequestFilterDto } from "./work-request.schema.js";
 
@@ -68,6 +70,9 @@ const DETAIL_INCLUDE = {
     defect: { select: { id: true, defectNumber: true, status: true, targetDate: true, rectifiedAt: true, closedAt: true, updatedAt: true } },
 } satisfies Prisma.WorkRequestInclude;
 
+// Audit text of a request that wasn't typed into the form by its requester
+const SOURCE_VERB = { OFFICE: "Sent work request", ASSISTANT: "Sent through the assistant: work request", WHATSAPP: "Sent on WhatsApp: work request" } as const;
+
 // Who the requester is (from their login)
 type Requester = {
     resident: { id: string; buildingId: string; unitId: string } | null;
@@ -93,6 +98,7 @@ export class WorkRequestsService {
         private readonly workOrders: WorkOrdersService, // same module: convert
         private readonly defects: DefectsService, // same module: convert to a DLP defect (Step 36)
         private readonly audit: AuditService, // core audit log
+        private readonly notifications: NotificationService, // core: tells the requester (Step 44)
     ) { }
 
     // ---------- Read ----------
@@ -229,9 +235,13 @@ export class WorkRequestsService {
                 buildingId: input.buildingId,
                 levelId: input.levelId,
                 unitId: input.unitId,
-                requestedById: input.resident?.userId ?? null,
+                requestedById: input.resident?.userId ?? input.staff?.userId ?? null,
                 requesterName: input.resident?.name ?? input.requesterName,
                 requesterResidentId: input.resident?.id ?? null,
+                requesterStaffId: input.staff?.id ?? null,
+                source: input.source ?? "OFFICE",
+                kind: input.kind ?? "PROBLEM",
+                ...(input.photo ? { photos: { create: input.photo } } : {}),
             },
             select: { id: true, requestNumber: true },
         });
@@ -241,7 +251,8 @@ export class WorkRequestsService {
             entityType: AUDIT_ENTITY.workRequest,
             entityId: request.id,
             entityCode: request.requestNumber,
-            summary: `Sent work request ${request.requestNumber} for ${input.requesterName}: ${input.title}`,
+            summary: `${SOURCE_VERB[input.source ?? "OFFICE"]} ${request.requestNumber} for ${input.requesterName}: ${input.title}`,
+            places: [{ buildingId: input.buildingId, unitId: input.unitId }],
         });
         return { id: request.id, code: request.requestNumber };
     }
@@ -273,14 +284,14 @@ export class WorkRequestsService {
     async approve(companyCode: string, userId: string, id: string) {
         const actor = await this.scopes.actor(userId);
         const current = await this.findVisible(companyCode, actor, id);
-        await this.moveStatus(current, "APPROVED", { reviewedById: actor.userId, reviewedAt: new Date() }, "STATUS_CHANGE", `Approved work request ${current.requestNumber}`);
+        await this.moveStatus(current, "APPROVED", { reviewedById: actor.userId, reviewedAt: new Date() }, "STATUS_CHANGE", `Approved work request ${current.requestNumber}`, { step: "approved" });
         return { ok: true };
     }
 
     async reject(companyCode: string, userId: string, id: string, reason: string) {
         const actor = await this.scopes.actor(userId);
         const current = await this.findVisible(companyCode, actor, id);
-        await this.moveStatus(current, "REJECTED", { reviewedById: actor.userId, reviewedAt: new Date(), rejectionReason: reason }, "REJECT", `Rejected work request ${current.requestNumber} — ${reason}`);
+        await this.moveStatus(current, "REJECTED", { reviewedById: actor.userId, reviewedAt: new Date(), rejectionReason: reason }, "REJECT", `Rejected work request ${current.requestNumber} — ${reason}`, { step: "rejected", reason });
         return { ok: true };
     }
 
@@ -307,6 +318,7 @@ export class WorkRequestsService {
                 summary: `Converted work request ${current.requestNumber} to work order ${wo.woNumber}`,
                 changes: { status: { from: current.status, to: "CONVERTED" }, workOrder: { from: null, to: wo.woNumber } },
             });
+            await this.tellRequester(tx, id, "converted");
         });
         return { workOrderId: created.id, woNumber: created.woNumber };
     }
@@ -344,6 +356,7 @@ export class WorkRequestsService {
                 summary: `Converted work request ${current.requestNumber} to defect ${defect.defectNumber}`,
                 changes: { status: { from: current.status, to: "CONVERTED" }, defect: { from: null, to: defect.defectNumber } },
             });
+            await this.tellRequester(tx, id, "converted");
         });
         return { defectId: created.id, defectNumber: created.defectNumber };
     }
@@ -427,6 +440,7 @@ export class WorkRequestsService {
         data: Prisma.WorkRequestUncheckedUpdateManyInput,
         action: AuditAction,
         summary: string,
+        tell?: { step: RequestStep; reason?: string }, // the requester hears about it
     ) {
         if (!canMoveRequest(current.status, to)) throw new ConflictException(requestMoveError(current.requestNumber, current.status, to));
         await this.prisma.$transaction(async (tx) => {
@@ -440,8 +454,15 @@ export class WorkRequestsService {
                 summary,
                 changes: { status: { from: current.status, to } },
             });
+            if (tell) await this.tellRequester(tx, current.id, tell.step, tell.reason);
         });
-        // TODO (notifications): tell the requester (approved / rejected with the reason / converted)
+    }
+
+    // Bell, push, WhatsApp or email — as the person chose (core NotificationService), in the same transaction
+    private async tellRequester(tx: Prisma.TransactionClient, id: string, step: RequestStep, reason?: string) {
+        const request = await tx.workRequest.findUniqueOrThrow({ where: { id }, select: { id: true, companyId: true, requestNumber: true, title: true, requesterResidentId: true, requestedById: true } });
+        const notice = requestNotice(request, step, reason);
+        if (notice) await this.notifications.notify(tx, notice);
     }
 
     // Is the login a resident or a staff member? (ACTIVE records only)

@@ -19,6 +19,7 @@ import request from "supertest";
 import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
+import { removeNotices } from "./step44-cleanup.js";
 
 describe("DLP defects (e2e)", () => {
     let app: INestApplication<App>;
@@ -78,6 +79,7 @@ describe("DLP defects (e2e)", () => {
             // photos, timeline), the work orders it converted, the period
             const ids = [...temp.defectIds, ...temp.workOrderIds, ...temp.requestIds, temp.periodId].filter(Boolean);
             await prisma.auditLog.deleteMany({ where: { companyId: imsId, entityId: { in: ids } } });
+            await removeNotices(prisma, temp.requestIds);
             await prisma.workRequest.deleteMany({ where: { id: { in: temp.requestIds } } });
             await prisma.defect.deleteMany({ where: { id: { in: temp.defectIds } } });
             await prisma.workOrder.deleteMany({ where: { id: { in: temp.workOrderIds } } });

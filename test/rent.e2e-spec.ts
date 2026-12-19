@@ -24,6 +24,7 @@ import type { App } from "supertest/types.js";
 import { AppModule } from "../src/app.module.js";
 import { PrismaService } from "../src/prisma/prisma.service.js";
 import { removeInspections } from "./inspection-cleanup.js";
+import { removeCards } from "./step44-cleanup.js";
 
 const TZ = "Asia/Qatar";
 
@@ -144,6 +145,7 @@ describe("Rent, cheques and deposits (e2e)", () => {
                 await prisma.leaseEnquiry.deleteMany({ where: { id: { in: temp.enquiryIds } } });
                 await prisma.leaseParty.deleteMany({ where: { id: { in: temp.partyIds } } });
                 await removeInspections(prisma, { unitIds: unitId.in });
+                await removeCards(prisma, residentIds);
                 await prisma.residentStay.deleteMany({ where: { unitId } });
                 await prisma.resident.deleteMany({ where: { id: { in: residentIds } } });
                 await prisma.unit.deleteMany({ where: { id: unitId } });

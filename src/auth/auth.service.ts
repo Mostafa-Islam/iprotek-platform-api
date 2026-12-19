@@ -94,9 +94,11 @@ export class AuthService {
                 name: true,
                 email: true,
                 platformRole: true,
-                company: { select: { code: true, name: true } },
+                company: { select: { code: true, name: true, brandKey: true, appColor: true, appIconFile: true } },
                 role: { select: { name: true, scope: true, permissions: true } },
                 staff: { select: { id: true } }, // staff portal login → "My work orders"
+                resident: { select: { id: true, status: true } }, // resident login → the resident app (Step 44)
+                locale: true,
             },
         });
 
@@ -109,7 +111,7 @@ export class AuthService {
         if (kind === "platform") {
             const role = user.platformRole!; // checked by PortalGuard
             return {
-                ...base, company: null, role: null, staffId: null, support: null,
+                ...base, company: null, role: null, staffId: null, residentId: null, locale: null, support: null,
                 platform: { role, permissions: [...PLATFORM_ROLE_PERMISSIONS[role]] },
             };
         }
@@ -129,6 +131,8 @@ export class AuthService {
                     permissions: supportPermissions(session.mode),
                 },
                 staffId: null,
+                residentId: null,
+                locale: null,
                 platform: null,
                 support: {
                     sessionId: session.id, mode: session.mode, reason: session.reason, expiresAt: session.expiresAt,
@@ -138,12 +142,14 @@ export class AuthService {
         }
 
         // ---------- Company user ----------
-        const { company, role, staff } = user;
+        const { company, role, staff, resident } = user;
         return {
             ...base,
-            company: company && (await this.companyInfo(company.code, company.name)),
+            company: company && { ...(await this.companyInfo(company.code, company.name)), app: { key: company.brandKey, color: company.appColor, hasIcon: !!company.appIconFile } },
             role,
             staffId: staff?.id ?? null,
+            residentId: resident?.status === "ACTIVE" ? resident.id : null, // moved out → no resident app
+            locale: user.locale,
             platform: null,
             support: null,
         };
